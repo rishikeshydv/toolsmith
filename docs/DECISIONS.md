@@ -131,3 +131,15 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 ## Blanket approval to MVP (2026-12-09)
 
 - The owner approved building M3 through GATE-MVP, including the plan's independent verifier runs, without per-step confirmation. Things the plan reserves for a human and that I cannot create myself (AWS staging, an Anthropic API key for Try Chat, a first CI run on the right GitHub account) stay open and are reported rather than faked.
+
+## M2 third verification: fixes (all eight findings)
+
+- `$ref` expansion stops at depth 300 and skips that operation with "nested too deeply" (was a stack overflow and a 500).
+- Docstring `Args:` entry pattern made linear (was quadratic on long whitespace lines, causing a 60 s importer hang).
+- Tool-name cleanup trims underscores with a loop instead of a backtracking pattern.
+- A body property never overwrites a parameter: `body`, then `request_body`, then `request_body_2`, and so on.
+- YAML merge keys (`<<`) are applied, as other YAML readers do.
+- A path with no operations is reported as skipped; an empty `paths` gives a warning; `webhooks` or `additionalOperations` that are not mappings are refused.
+- `__all__` follows Python: last assignment wins, `+=`, `.extend`, `.append` and annotated assignments are read; anything unreadable falls back to the underscore rule.
+- Descriptions are cut at 1024 characters without splitting an emoji.
+- A default that is not a plain JSON literal now produces a warning instead of vanishing.

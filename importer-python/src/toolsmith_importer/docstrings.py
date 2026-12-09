@@ -7,7 +7,7 @@ _SECTION = re.compile(
     r'^(Args|Arguments|Parameters|Returns?|Yields?|Raises?|Examples?|Notes?'
     r'|Attributes|See Also|Todo|Warnings?):\s*$')
 _ARGS_SECTIONS = frozenset({'Args', 'Arguments', 'Parameters'})
-_ENTRY = re.compile(r'^(\*{0,2}\w+)\s*(?:\([^)]*\))?\s*:\s*(.*)$')
+_ENTRY = re.compile(r'^(\*{0,2}\w+)(?:\s*\([^)]*\))?\s*:\s*(.*)$')
 
 
 @dataclasses.dataclass(frozen=True)

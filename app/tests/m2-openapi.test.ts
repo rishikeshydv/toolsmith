@@ -768,3 +768,118 @@ describe("M2-D3 invalid specs fail with a location", () => {
     expect(rejection(text).issues[0]!.path).toBe(where);
   });
 });
+
+describe("M2 verification round 3", () => {
+  const spec = (extra: Record<string, unknown>) => ({
+    openapi: "3.0.0",
+    info: { title: "t", version: "1" },
+    ...extra,
+  });
+  const ok = { responses: { "200": { description: "ok" } } };
+  const run = (doc: unknown) => parseOpenApi(JSON.stringify(doc));
+
+  test("test_M2_D3_a_very_long_ref_chain_is_skipped_not_a_500", () => {
+    const schemas: Record<string, unknown> = {};
+    for (let i = 0; i < 7000; i++) {
+      schemas[`S${i}`] = { $ref: `#/components/schemas/S${i + 1}` };
+    }
+    schemas["S7000"] = { type: "string" };
+    const report = run(
+      spec({
+        components: { schemas },
+        paths: {
+          "/a": {
+            get: {
+              ...ok,
+              parameters: [
+                {
+                  name: "q",
+                  in: "query",
+                  schema: { $ref: "#/components/schemas/S0" },
+                },
+              ],
+            },
+          },
+        },
+      }),
+    );
+    expect(report.definitions).toHaveLength(0);
+    expect(report.skipped[0]?.reason).toMatch(/nested too deeply/);
+  });
+
+  test("test_M2_D3_a_huge_operation_id_is_quick", () => {
+    const id = `a${"_".repeat(300_000)}b`;
+    const start = Date.now();
+    run(spec({ paths: { "/a": { get: { ...ok, operationId: id } } } }));
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  test("test_M2_D4_a_parameter_named_request_body_is_not_overwritten", () => {
+    const report = run(
+      spec({
+        paths: {
+          "/a": {
+            post: {
+              ...ok,
+              parameters: [
+                { name: "body", in: "query", schema: { type: "integer" } },
+                {
+                  name: "request_body",
+                  in: "query",
+                  schema: { type: "boolean" },
+                },
+              ],
+              requestBody: {
+                content: { "application/json": { schema: { type: "object" } } },
+              },
+            },
+          },
+        },
+      }),
+    );
+    const props = report.definitions[0]!.inputSchema["properties"] as Record<
+      string,
+      { type?: string }
+    >;
+    expect(props["request_body"]?.type).toBe("boolean");
+    expect(props["request_body_2"]?.type).toBe("object");
+  });
+
+  test("test_M2_D4_yaml_merge_keys_are_applied", () => {
+    const yaml = `openapi: 3.0.0
+info: {title: t, version: "1"}
+x-common: &common
+  parameters:
+    - {name: limit, in: query, required: true, schema: {type: integer}}
+paths:
+  /a:
+    get:
+      <<: *common
+      responses: {"200": {description: ok}}
+`;
+    const report = parseOpenApi(yaml);
+    expect(report.definitions[0]!.inputSchema["required"]).toEqual(["limit"]);
+  });
+
+  test("test_M2_D4_a_path_with_no_operations_is_reported", () => {
+    const report = run(
+      spec({ paths: { "/empty": { summary: "x" }, "/ok": { get: ok } } }),
+    );
+    expect(report.skipped.map((s) => s.item)).toContain("path /empty");
+    expect(run(spec({ paths: {} })).warnings.join(" ")).toMatch(
+      /paths is empty/,
+    );
+  });
+
+  test("test_M2_D4_webhooks_that_are_a_list_are_refused", () => {
+    expect(() => run(spec({ paths: {}, webhooks: ["a"] }))).toThrow(/webhooks/);
+  });
+
+  test("test_M2_V2_truncation_never_splits_an_emoji", () => {
+    const description = `${"a".repeat(1023)}😀${"b".repeat(100)}`;
+    const report = run(
+      spec({ paths: { "/a": { get: { ...ok, description } } } }),
+    );
+    expect(report.definitions).toHaveLength(1);
+  });
+});
