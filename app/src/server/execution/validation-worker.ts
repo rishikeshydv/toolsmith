@@ -3,7 +3,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { AppError } from "../errors";
 // The worker loads re2 by name from a string, which the build cannot see.
 // Importing it here makes the production build copy it into its output.
-import "re2";
+import RE2 from "re2";
 
 /**
  * Checking arguments against a tool's input schema runs code whose cost is
@@ -33,6 +33,7 @@ const makeAjv = () =>
   new Ctor({
     strict: false,
     allErrors: true,
+    validateFormats: false,
     code: {
       regExp: Object.assign((pattern, flags) => new RE2(pattern, flags), {
         code: 'new (require("re2"))',
@@ -271,6 +272,7 @@ const CHEAP_KEYWORDS = new Set([
   "allOf",
   "not",
   "format",
+  "pattern",
   "nullable",
   "$schema",
   "description",
@@ -284,25 +286,31 @@ const CHEAP_KEYWORDS = new Set([
   "$comment",
 ]);
 const DATA_ONLY = new Set(["default", "examples", "example", "const"]);
-const MAX_CHEAP_SCHEMA_NODES = 500;
-const MAX_CHEAP_ARGUMENT_NODES = 5000;
+/** `pattern` is cheap when it is short, the data is short, and RE2 runs it. */
+const MAX_CHEAP_PATTERN = 200;
+const MAX_CHEAP_TEXT_WITH_PATTERN = 10_000;
+// Each side is small, so the work (and the number of errors a check can
+// collect) is at most about their product: 300 x 300 = 90,000.
+const MAX_CHEAP_SCHEMA_NODES = 300;
+const MAX_CHEAP_ARGUMENT_NODES = 300;
 const MAX_CHEAP_LIST = 100;
 
+/** Counts every value (objects, arrays, strings, numbers, booleans), up to `limit` + 1. */
 function countNodes(value: unknown, limit: number): number {
   let count = 0;
   const stack: unknown[] = [value];
   while (stack.length > 0) {
     const node = stack.pop();
-    if (typeof node !== "object" || node === null) continue;
     count += 1;
     if (count > limit) return count;
+    if (typeof node !== "object" || node === null) continue;
     for (const child of Object.values(node)) stack.push(child);
   }
   return count;
 }
 
 /** Tells whether the schema uses only cheap keywords and both sides are small. */
-function isCheap(
+export function isCheap(
   schema: Record<string, unknown>,
   args: Record<string, unknown>,
 ): boolean {
@@ -312,6 +320,7 @@ function isCheap(
   if (countNodes(schema, MAX_CHEAP_SCHEMA_NODES) > MAX_CHEAP_SCHEMA_NODES) {
     return false;
   }
+  let usesPattern = false;
   // Each entry: a schema node, and whether it maps names to schemas.
   const stack: Array<[unknown, boolean]> = [[schema, false]];
   while (stack.length > 0) {
@@ -327,6 +336,13 @@ function isCheap(
         continue;
       }
       if (!CHEAP_KEYWORDS.has(key)) return false;
+      if (key === "pattern") {
+        if (typeof value !== "string" || value.length > MAX_CHEAP_PATTERN) {
+          return false;
+        }
+        usesPattern = true;
+        continue;
+      }
       if (key === "enum") {
         if (!Array.isArray(value) || value.length > MAX_CHEAP_LIST)
           return false;
@@ -341,10 +357,39 @@ function isCheap(
       stack.push([value, key === "properties"]);
     }
   }
-  return true;
+  return !usesPattern || textLength(args) <= MAX_CHEAP_TEXT_WITH_PATTERN;
 }
 
-let inlineAjv = new Ajv2020({ strict: false, allErrors: true });
+/** Total characters of all strings (and property names) in a value. */
+function textLength(value: unknown): number {
+  let total = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node === "string") total += node.length;
+    else if (typeof node === "object" && node !== null) {
+      for (const [key, child] of Object.entries(node)) {
+        total += key.length;
+        stack.push(child);
+      }
+    }
+  }
+  return total;
+}
+
+const re2Engine = {
+  regExp: Object.assign(
+    (pattern: string, flags: string) => new RE2(pattern, flags),
+    { code: 'new (require("re2"))' },
+  ),
+};
+
+let inlineAjv = new Ajv2020({
+  strict: false,
+  allErrors: true,
+  validateFormats: false,
+  code: re2Engine,
+});
 
 const cutText = (text: string | undefined) =>
   typeof text === "string" ? text.slice(0, 200) : text;
@@ -357,7 +402,12 @@ function runInline(
   try {
     validate = inlineAjv.compile(schema);
   } catch (e) {
-    inlineAjv = new Ajv2020({ strict: false, allErrors: true });
+    inlineAjv = new Ajv2020({
+      strict: false,
+      allErrors: true,
+      validateFormats: false,
+      code: re2Engine,
+    });
     return {
       kind: "bad_schema",
       message: cutText(e instanceof Error ? e.message : String(e)) ?? "",

@@ -2,6 +2,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { executeRest } from "../src/server/execution/rest";
+import { isCheap } from "../src/server/execution/validation-worker";
 import { scrubAndCut, scrubText } from "../src/server/scrub";
 import { toolDefinitionSchema } from "../src/shared/tool-definition";
 import { restTool } from "./helpers";
@@ -191,4 +192,102 @@ describe("M3-D3 the scrubber's cost does not depend on the body", () => {
     expect(out.text.length).toBeLessThanOrEqual(text.length - 300);
     expect(out.text).not.toContain("QK9x");
   });
+});
+
+describe("M3 the on-the-spot check only takes small work", () => {
+  test("test_M3_executor_a_typical_tool_schema_is_checked_on_the_spot", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "The id.", pattern: "^[a-z0-9-]+$" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["id"],
+    };
+    expect(isCheap(schema, { id: "abc", limit: 5, tags: ["a", "b"] })).toBe(
+      true,
+    );
+  });
+
+  test("test_M3_executor_big_data_or_big_schemas_go_to_the_workers", () => {
+    const nested = {
+      type: "object",
+      properties: {
+        a: {
+          type: "array",
+          items: {
+            items: {
+              allOf: Array.from({ length: 60 }, () => ({ type: "string" })),
+            },
+          },
+        },
+      },
+    };
+    const zeros = { a: [Array.from({ length: 100_000 }, () => 0)] };
+    expect(isCheap(nested, zeros)).toBe(false);
+    const manyFalse = {
+      type: "object",
+      anyOf: Array.from({ length: 1000 }, () => false),
+    };
+    expect(isCheap(manyFalse, {})).toBe(false);
+    const longPattern = {
+      type: "object",
+      properties: { a: { type: "string", pattern: "a".repeat(500) } },
+    };
+    expect(isCheap(longPattern, { a: "x" })).toBe(false);
+    const pattern = {
+      type: "object",
+      properties: { a: { type: "string", pattern: "^a+$" } },
+    };
+    expect(isCheap(pattern, { a: "a".repeat(20_000) })).toBe(false);
+  });
+
+  test("test_M3_executor_one_megabyte_of_zeros_against_a_nested_schema_does_not_crash", async () => {
+    const def = toolDefinitionSchema.parse({
+      ...restTool(baseUrl, "/x"),
+      inputSchema: {
+        type: "object",
+        properties: {
+          a: {
+            type: "array",
+            items: {
+              type: "array",
+              items: {
+                allOf: Array.from({ length: 60 }, () => ({ type: "string" })),
+              },
+            },
+          },
+        },
+      },
+    });
+    const zeros = { a: [Array.from({ length: 200_000 }, () => 0)] };
+    const started = Date.now();
+    let outcome = "resolved";
+    try {
+      await executeRest(def, zeros, null, {
+        owner: "zeros",
+        allowPrivate: true,
+      });
+    } catch (e) {
+      outcome = (e as { code?: string }).code ?? "error";
+    }
+    expect([
+      "resolved",
+      "invalid_arguments",
+      "validation_failed",
+      "validation_timeout",
+      "arguments_array_too_long",
+    ]).toContain(outcome);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // The server is still alive and checks still work.
+    reply = Buffer.from("fine");
+    const again = await executeRest(
+      toolDefinitionSchema.parse(restTool(baseUrl, "/x")),
+      {},
+      null,
+      { owner: "zeros", allowPrivate: true },
+    );
+    expect(again.body).toBe("fine");
+  }, 30_000);
 });

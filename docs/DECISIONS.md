@@ -222,3 +222,10 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 - Not done (minor, recorded): `!!bool yes`, `!!int 017`, `1_000` and similar tagged-scalar readings differ from PyYAML; a `$id` that scopes an inner `$ref` is refused.
 
 - **Tool definition size limit raised to 1 MB** (was 512 KB) so it matches the importer's per-tool limit; a real Kubernetes Pod body is 559 KB expanded. Call arguments stay at 1 MB and request bodies at 10 MB.
+
+## M3 seventh verification: fixes
+
+- **The on-the-spot check is now truly small.** The size test counted only objects and arrays, so a 1.4 KB schema against 1 MB of zeros (or 140,000 `false` branches) could make millions of error records on the main thread, and two such calls crashed the server. It now counts every value (strings, numbers, booleans too) and allows at most 300 on each side, so the work and the number of errors are bounded by about 90,000. Anything bigger goes to the workers, which have time and memory limits and are killed (not the server) when they overrun.
+- **Short `pattern`s are cheap too** (so imported tools, which often have patterns, are not refused during a flood): a pattern of at most 200 characters, with at most 10,000 characters of text in the arguments, runs on RE2 in the main thread. The on-the-spot checker uses RE2, the same engine as the workers (a test showed it was missing there: a catastrophic pattern took 56 s).
+- Formats are not checked, and Ajv no longer logs about unknown ones on every call (`validateFormats: false`), so a user cannot fill the log with long format strings.
+- Still open (deployment): the sign-up limit can be bypassed with a fake `X-Forwarded-For` header; to settle with M1-D4. Numeric credentials can still turn redacted JSON into invalid JSON.
