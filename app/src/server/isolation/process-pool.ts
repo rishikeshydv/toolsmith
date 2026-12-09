@@ -66,6 +66,8 @@ interface Job<Q, R> {
   request: Q;
   timeoutMs: number;
   queuedAt: number;
+  /** Refuses the job if it is still waiting after `maxWaitMs`. */
+  waitTimer?: ReturnType<typeof setTimeout>;
   resolve: (result: PoolResult<R>) => void;
 }
 
@@ -99,6 +101,8 @@ export class ProcessPool<Q, R> {
   private queued = 0;
   private nextId = 1;
   private readonly penalties = new Map<string, { score: number; at: number }>();
+  private readonly usage = new Map<string, { secs: number; at: number }>();
+  private dispatches = 0;
   private file: string | null = null;
 
   constructor(private readonly options: PoolOptions) {
@@ -131,6 +135,15 @@ export class ProcessPool<Q, R> {
         queuedAt: Date.now(),
         resolve,
       };
+      // A waiting job is refused when its time is up, even if nobody is ever
+      // picked: the limit does not depend on the queue moving.
+      job.waitTimer = setTimeout(() => {
+        if (this.dropWaiting(job)) {
+          this.release(job.owner);
+          job.resolve({ kind: "expired" });
+        }
+      }, this.options.maxWaitMs);
+      job.waitTimer.unref();
       const jobs = this.waiting.get(owner);
       if (jobs) jobs.push(job);
       else {
@@ -148,77 +161,99 @@ export class ProcessPool<Q, R> {
   }
 
   /**
-   * How many recent timeouts or crashes this caller's jobs have caused, fading
-   * by half every minute. A caller whose jobs keep running out of time or
-   * killing their child is served after everyone else, and is the first to
-   * lose a place when the queue is full.
+   * How much a caller should wait behind others, from what its recent jobs
+   * have cost the pool: the seconds its jobs held a child (fading by half every
+   * 30 seconds) plus five for each timeout or crash (fading by half every
+   * minute). A caller whose jobs are cheap is served first, however many
+   * accounts are sending slow work; a caller that keeps children busy, or keeps
+   * killing them, is served last and is the first to lose a place when the
+   * queue is full. Small values count as zero, so an old failure stops
+   * mattering after a few minutes.
    */
-  private penaltyOf(owner: string): number {
-    const entry = this.penalties.get(owner);
-    if (!entry) return 0;
-    return entry.score * 0.5 ** ((Date.now() - entry.at) / 60_000);
+  private priorityOf(owner: string): number {
+    const now = Date.now();
+    const penalty = this.penalties.get(owner);
+    const used = this.usage.get(owner);
+    const failures = penalty
+      ? penalty.score * 0.5 ** ((now - penalty.at) / 60_000)
+      : 0;
+    const seconds = used ? used.secs * 0.5 ** ((now - used.at) / 30_000) : 0;
+    const total = seconds + 5 * failures;
+    return total < 0.05 ? 0 : total;
+  }
+
+  /** Counts a failure against a caller (used for failures the pool itself cannot see). */
+  penalize(owner: string) {
+    this.punish(owner);
   }
 
   private punish(owner: string) {
     if (this.penalties.size > 10_000) this.penalties.clear();
-    this.penalties.set(owner, {
-      score: this.penaltyOf(owner) + 1,
-      at: Date.now(),
-    });
+    const now = Date.now();
+    const old = this.penalties.get(owner);
+    const score = old ? old.score * 0.5 ** ((now - old.at) / 60_000) : 0;
+    this.penalties.set(owner, { score: score + 1, at: now });
+  }
+
+  private charge(owner: string, seconds: number) {
+    if (this.usage.size > 10_000) this.usage.clear();
+    const now = Date.now();
+    const old = this.usage.get(owner);
+    const before = old ? old.secs * 0.5 ** ((now - old.at) / 30_000) : 0;
+    this.usage.set(owner, { secs: before + seconds, at: now });
+  }
+
+  /** Removes a job that is still waiting; true if it was there. */
+  private dropWaiting(job: Job<Q, R>): boolean {
+    const jobs = this.waiting.get(job.owner);
+    const at = jobs ? jobs.indexOf(job) : -1;
+    if (!jobs || at < 0) return false;
+    jobs.splice(at, 1);
+    if (jobs.length === 0) {
+      this.waiting.delete(job.owner);
+      const turnAt = this.turn.indexOf(job.owner);
+      if (turnAt >= 0) this.turn.splice(turnAt, 1);
+    }
+    this.queued -= 1;
+    clearTimeout(job.waitTimer);
+    return true;
   }
 
   private nextJob(): Job<Q, R> | undefined {
-    while (this.turn.length > 0) {
-      // The waiting caller with the lowest penalty; ties keep their turn order.
-      let at = 0;
-      let best = Infinity;
-      for (let i = 0; i < this.turn.length; i++) {
-        const penalty = this.penaltyOf(this.turn[i]!);
-        if (penalty < best) {
-          best = penalty;
-          at = i;
-        }
+    if (this.turn.length === 0) return undefined;
+    this.dispatches += 1;
+    // Every fifth job goes to whoever has waited longest, so no caller can be
+    // starved for ever; the rest go to the caller with the lowest priority.
+    const fair = this.dispatches % 5 === 0;
+    let chosen: Job<Q, R> | undefined;
+    let best = Infinity;
+    for (const owner of this.turn) {
+      const job = this.waiting.get(owner)![0]!;
+      const key = fair ? job.queuedAt : this.priorityOf(owner);
+      if (key < best) {
+        best = key;
+        chosen = job;
       }
-      const owner = this.turn.splice(at, 1)[0]!;
-      const jobs = this.waiting.get(owner);
-      const job = jobs?.shift();
-      if (!jobs || !job) {
-        this.waiting.delete(owner);
-        continue;
-      }
-      if (jobs.length > 0) this.turn.push(owner);
-      else this.waiting.delete(owner);
-      this.queued -= 1;
-      if (Date.now() - job.queuedAt > this.options.maxWaitMs) {
-        this.release(job.owner);
-        job.resolve({ kind: "expired" });
-        continue;
-      }
-      return job;
     }
-    return undefined;
+    if (chosen) this.dropWaiting(chosen);
+    return chosen;
   }
 
-  /** Makes room by dropping the newest waiting job of the most penalised caller, if that is worse than `owner`. */
+  /** Makes room by dropping the newest waiting job of the costliest caller, if that is clearly worse than `owner`. */
   private makeRoomFor(owner: string): boolean {
     let worst: string | null = null;
-    let worstPenalty = this.penaltyOf(owner) + 0.5;
+    let worstPriority = this.priorityOf(owner) + 0.5;
     for (const waitingOwner of this.waiting.keys()) {
-      const penalty = this.penaltyOf(waitingOwner);
-      if (penalty > worstPenalty) {
+      const priority = this.priorityOf(waitingOwner);
+      if (priority > worstPriority) {
         worst = waitingOwner;
-        worstPenalty = penalty;
+        worstPriority = priority;
       }
     }
     if (worst === null) return false;
     const jobs = this.waiting.get(worst)!;
-    const evicted = jobs.pop()!;
-    if (jobs.length === 0) {
-      this.waiting.delete(worst);
-      const at = this.turn.indexOf(worst);
-      if (at >= 0) this.turn.splice(at, 1);
-    }
-    this.queued -= 1;
+    const evicted = jobs[jobs.length - 1]!;
+    this.dropWaiting(evicted);
     this.release(evicted.owner);
     evicted.resolve({ kind: "expired" });
     return true;
@@ -336,6 +371,7 @@ export class ProcessPool<Q, R> {
       throw new Error("child process could not be started");
     }
     const id = this.nextId++;
+    const startedAt = Date.now();
     let finished = false;
     const finish = (result: PoolResult<R>, discard: boolean) => {
       if (finished) return;
@@ -352,6 +388,7 @@ export class ProcessPool<Q, R> {
       }
       slot.busy = false;
       this.release(job.owner);
+      this.charge(job.owner, (Date.now() - startedAt) / 1000);
       if (result.kind === "timeout" || result.kind === "crashed") {
         this.punish(job.owner);
       }

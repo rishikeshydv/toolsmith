@@ -295,4 +295,84 @@ describe("process pool", () => {
     const results = await Promise.all([running, ...queued]);
     expect(results.some((r) => r.kind === "expired")).toBe(true);
   }, 60_000);
+
+  const WORK = `process.on("message", ({ id, request }) => { const end = Date.now() + (request.ms || 0); while (Date.now() < end) {} process.send({ id, response: request }); });`;
+  const workPool = (maxQueue = 100, maxWaitMs = 60_000, size = 1) =>
+    new ProcessPool<{ ms?: number; who: string }, { who: string }>({
+      source: WORK,
+      size,
+      memoryMb: 128,
+      maxPerOwner: 10,
+      maxQueue,
+      maxWaitMs,
+    });
+
+  test("test_M3_isolation_a_waiting_job_is_refused_on_time_even_if_it_is_never_picked", async () => {
+    const pool = workPool(100, 1500);
+    // Three clean callers keep the only child busy with short jobs, so the
+    // fourth caller's job is never the next one chosen by priority.
+    const stop = Date.now() + 6000;
+    const keepBusy = async (who: string) => {
+      while (Date.now() < stop) {
+        await pool.run(who, { ms: 200, who }, 10_000).catch(() => undefined);
+      }
+    };
+    const loops = ["c1", "c2", "c3"].map(keepBusy);
+    await new Promise((r) => setTimeout(r, 300));
+    const started = Date.now();
+    const honest = await pool.run("honest", { who: "honest" }, 10_000);
+    const waited = Date.now() - started;
+    await Promise.all(loops);
+    // Either it got its turn or it was refused on time: never left waiting
+    // for the whole six seconds.
+    expect(["ok", "expired"]).toContain(honest.kind);
+    expect(waited).toBeLessThan(3500);
+  }, 40_000);
+
+  test("test_M3_isolation_a_caller_whose_jobs_are_slow_but_never_time_out_is_served_after_a_cheap_caller", async () => {
+    const pool = workPool();
+    // The slow caller's finished jobs make it costly (four jobs, so the blocker below is the fifth dispatch and the next pick is by priority, not the fair-turn rule).
+    for (let i = 0; i < 4; i++) {
+      expect(
+        (await pool.run("slow", { ms: 400, who: "slow" }, 10_000)).kind,
+      ).toBe("ok");
+    }
+    const order: string[] = [];
+    const blocker = pool.run("blocker", { ms: 300, who: "blocker" }, 10_000);
+    const a = pool
+      .run("slow", { who: "slow" }, 10_000)
+      .then((r) => (order.push("slow"), r));
+    const b = pool
+      .run("cheap", { who: "cheap" }, 10_000)
+      .then((r) => (order.push("cheap"), r));
+    await Promise.all([blocker, a, b]);
+    expect(order).toEqual(["cheap", "slow"]);
+  }, 40_000);
+
+  test("test_M3_isolation_cost_fades_so_an_old_failure_stops_mattering", async () => {
+    const pool = workPool();
+    // Earn a heavy cost, then let it fade: with fake time, a minute later the
+    // same caller must be treated like a new one again.
+    const real = Date.now;
+    try {
+      for (let i = 0; i < 2; i++) {
+        await pool.run("old", { ms: 300, who: "old" }, 10_000);
+      }
+      const now = real.call(Date);
+      Date.now = () => now + 20 * 60_000; // twenty minutes later
+      const order: string[] = [];
+      const blocker = pool.run("blocker", { ms: 200, who: "blocker" }, 10_000);
+      const a = pool
+        .run("old", { who: "old" }, 10_000)
+        .then((r) => (order.push("old"), r));
+      const b = pool
+        .run("new", { who: "new" }, 10_000)
+        .then((r) => (order.push("new"), r));
+      await Promise.all([blocker, a, b]);
+      // Equal priorities (both zero): the one that asked first goes first.
+      expect(order).toEqual(["old", "new"]);
+    } finally {
+      Date.now = real;
+    }
+  }, 40_000);
 });

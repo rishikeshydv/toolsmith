@@ -95,9 +95,17 @@ describe("M2 saving an import", () => {
 
   test("test_M2_D3_failure_part_way_rolls_everything_back", async () => {
     const e = await newServer("imp-e");
+    const pythonTool = (name: string, file: string) => ({
+      name,
+      description: "A tool defined in a Python file.",
+      inputSchema: { type: "object", properties: {} },
+      executionType: "python" as const,
+      authRef: null,
+      source: { kind: "python" as const, file, function: name },
+    });
     const first = { path: "a.py", content: "x = 1\n" };
     await importTools(env.db, e.caller, e.server.id, {
-      definitions: [],
+      definitions: [pythonTool("first_tool", "a.py")],
       skipped: [],
       warnings: [],
       files: [first],
@@ -106,7 +114,11 @@ describe("M2 saving an import", () => {
     // New file b.py comes first, then a.py with different content: the whole
     // import is refused, so b.py must not stay behind.
     const err = await importTools(env.db, e.caller, e.server.id, {
-      definitions: parseOpenApi(fixture("petstore.yaml")).definitions,
+      definitions: [
+        ...parseOpenApi(fixture("petstore.yaml")).definitions,
+        pythonTool("second_tool", "b.py"),
+        pythonTool("third_tool", "a.py"),
+      ],
       skipped: [],
       warnings: [],
       files: [
@@ -118,7 +130,11 @@ describe("M2 saving an import", () => {
     expect(err).toBeInstanceOf(AppError);
     expect((err as AppError).status).toBe(409);
     expect((await files(e.server.id)).map((f) => f.path)).toEqual(["a.py"]);
-    expect(await listTools(env.db, e.caller, e.server.id)).toEqual([]);
+    expect(
+      (await listTools(env.db, e.caller, e.server.id)).map(
+        (t) => t.definition.name,
+      ),
+    ).toEqual(["first_tool"]);
   });
 
   test("test_M2_import_is_refused_for_users_outside_the_workspace", async () => {
@@ -132,5 +148,17 @@ describe("M2 saving an import", () => {
     ).catch((x: unknown) => x);
     expect((err as AppError).status).toBe(404);
     expect(await listTools(env.db, owner.caller, owner.server.id)).toEqual([]);
+  });
+
+  test("test_M2_D3_an_import_that_creates_no_tool_stores_no_files", async () => {
+    const f = await newServer("imp-nofiles");
+    const report = await importTools(env.db, f.caller, f.server.id, {
+      definitions: [],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "comments.py", content: "# nothing here\n" }],
+    });
+    expect(report.created).toHaveLength(0);
+    expect(await files(f.server.id)).toHaveLength(0);
   });
 });
