@@ -302,17 +302,16 @@ paths:
     expect(err.message).toContain("DoesNotExist");
   });
 
-  test.each([
-    ["not a pointer at all"],
-    ["#notapointer"],
-    ["#/components/%E0%A4%A"],
-  ])("test_M2_D3_malformed_ref_%s_fails_the_whole_import", (ref) => {
-    const err = rejection(withBody(ref));
-    expect(err.status).toBe(400);
-    expect(err.issues[0]!.path).toBe("paths./b.post");
-    // Either way the reference is unusable and the whole import fails.
-    expect(err.message).toMatch(/not a valid JSON pointer|points at nothing/);
-  });
+  test.each([["not a pointer at all"], ["#"], ["#/components/%E0%A4%A"]])(
+    "test_M2_D3_malformed_ref_%s_fails_the_whole_import",
+    (ref) => {
+      const err = rejection(withBody(ref));
+      expect(err.status).toBe(400);
+      expect(err.issues[0]!.path).toBe("paths./b.post");
+      // Either way the reference is unusable and the whole import fails.
+      expect(err.message).toMatch(/not a valid JSON pointer|points at nothing/);
+    },
+  );
 
   test("test_M2_D4_a_ref_to_another_file_is_still_just_a_listed_skip", () => {
     const r = parseOpenApi(withBody("other.yaml#/Thing"));
