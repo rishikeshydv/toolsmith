@@ -10,7 +10,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 
 | Milestone | Title | Status |
 | --- | --- | --- |
-| M0 | Decisions | In progress |
+| M0 | Decisions | Ready for verification |
 | M1 | Foundation | Not started |
 | M2 | Import | Not started |
 | M3 | Shape and auth | Not started |
