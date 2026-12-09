@@ -14,8 +14,10 @@ export interface LintWarning {
   message: string;
 }
 
-const GENERIC_DESCRIPTION = /^(calls \w+\.?|(get|put|post|delete|patch|head|options|trace) \/\S*)$/i;
-const GENERIC_NAME = /^(op_.*|tool\d*|test\d*|foo|bar|baz|do_?it|run|call|func(tion)?\d*|untitled\d*)$/i;
+const GENERIC_DESCRIPTION =
+  /^(calls \w+\.?|(get|put|post|delete|patch|head|options|trace) \/\S*)$/i;
+const GENERIC_NAME =
+  /^(op_.*|tool\d*|test\d*|foo|bar|baz|do_?it|run|call|func(tion)?\d*|untitled\d*)$/i;
 const TYPE_HINTS = ["type", "anyOf", "oneOf", "allOf", "enum", "const", "$ref"];
 
 /**
@@ -38,7 +40,8 @@ export function lintTool(def: ToolDefinition): LintWarning[] {
     warnings.push({
       code: "short_description",
       field: "description",
-      message: "The description is very short. Say what the tool does, what it needs, and what it returns.",
+      message:
+        "The description is very short. Say what the tool does, what it needs, and what it returns.",
     });
   }
 
@@ -50,7 +53,10 @@ export function lintTool(def: ToolDefinition): LintWarning[] {
     });
   }
 
-  const properties = (def.inputSchema["properties"] ?? {}) as Record<string, unknown>;
+  const properties = (def.inputSchema["properties"] ?? {}) as Record<
+    string,
+    unknown
+  >;
   const names = Object.keys(properties);
   let undescribed = 0;
   for (const name of names) {
@@ -64,7 +70,11 @@ export function lintTool(def: ToolDefinition): LintWarning[] {
         message: `Input '${name}' has no type, so a model has to guess what to send.`,
       });
     }
-    if (!isObject || typeof (prop as { description?: unknown }).description !== "string" || !(prop as { description: string }).description.trim()) {
+    if (
+      !isObject ||
+      typeof (prop as { description?: unknown }).description !== "string" ||
+      !(prop as { description: string }).description.trim()
+    ) {
       undescribed += 1;
     }
   }
@@ -78,7 +88,9 @@ export function lintTool(def: ToolDefinition): LintWarning[] {
 
   if (def.executionType === "rest") {
     const source = def.source;
-    const ready = (source?.kind === "openapi" || source?.kind === "rest") && !!source.serverUrl;
+    const ready =
+      (source?.kind === "openapi" || source?.kind === "rest") &&
+      !!source.serverUrl;
     if (!ready) {
       warnings.push({
         code: "not_callable",
@@ -90,7 +102,8 @@ export function lintTool(def: ToolDefinition): LintWarning[] {
     warnings.push({
       code: "not_callable",
       field: "source",
-      message: "No Python file and function are set, so this tool cannot be called yet.",
+      message:
+        "No Python file and function are set, so this tool cannot be called yet.",
     });
   }
 

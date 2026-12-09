@@ -7,11 +7,20 @@ import type { ToolDefinition } from "./tool-definition";
  * tested without a browser.
  */
 
-export type InputType = "string" | "number" | "integer" | "boolean" | "array" | "object" | "custom";
+export type InputType =
+  "string" | "number" | "integer" | "boolean" | "array" | "object" | "custom";
 export type InputLocation = "path" | "query" | "body" | "none";
-export type Method = "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "trace";
+export type Method =
+  "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "trace";
 
-export const SIMPLE_TYPES: InputType[] = ["string", "number", "integer", "boolean", "array", "object"];
+export const SIMPLE_TYPES: InputType[] = [
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "array",
+  "object",
+];
 
 export interface InputRow {
   /** Stable key for the form; not stored. */
@@ -64,7 +73,15 @@ export function blankForm(): ToolForm {
 }
 
 export function blankInput(location: InputLocation = "query"): InputRow {
-  return { key: nextKey(), name: "", type: "string", required: false, description: "", location, schema: {} };
+  return {
+    key: nextKey(),
+    name: "",
+    type: "string",
+    required: false,
+    description: "",
+    location,
+    schema: {},
+  };
 }
 
 /** `/orders/{orderId}/items/{itemId}` gives `["orderId", "itemId"]`. */
@@ -74,8 +91,15 @@ export function pathPlaceholders(path: string): string[] {
 
 function typeOf(schema: Record<string, unknown>): InputType {
   const t = schema["type"];
-  const complex = ["anyOf", "oneOf", "allOf", "$ref", "not"].some((k) => k in schema);
-  if (typeof t === "string" && (SIMPLE_TYPES as string[]).includes(t) && !complex) return t as InputType;
+  const complex = ["anyOf", "oneOf", "allOf", "$ref", "not"].some(
+    (k) => k in schema,
+  );
+  if (
+    typeof t === "string" &&
+    (SIMPLE_TYPES as string[]).includes(t) &&
+    !complex
+  )
+    return t as InputType;
   return "custom";
 }
 
@@ -87,7 +111,8 @@ export function toForm(def: ToolDefinition): ToolForm {
   form.authRef = def.authRef;
 
   const source = def.source;
-  const rest = source?.kind === "openapi" || source?.kind === "rest" ? source : undefined;
+  const rest =
+    source?.kind === "openapi" || source?.kind === "rest" ? source : undefined;
   if (rest) {
     form.method = rest.method;
     form.serverUrl = rest.serverUrl ?? "";
@@ -98,16 +123,24 @@ export function toForm(def: ToolDefinition): ToolForm {
     form.preservedSource = source;
   }
 
-  const properties = (def.inputSchema["properties"] ?? {}) as Record<string, Record<string, unknown>>;
+  const properties = (def.inputSchema["properties"] ?? {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
   const required = new Set((def.inputSchema["required"] ?? []) as string[]);
   for (const [name, raw] of Object.entries(properties)) {
     const schema = typeof raw === "object" && raw !== null ? { ...raw } : {};
-    const description = typeof schema["description"] === "string" ? schema["description"] : "";
+    const description =
+      typeof schema["description"] === "string" ? schema["description"] : "";
     delete schema["description"];
     let location: InputLocation = "none";
     if (rest) {
       const param = rest.parameters.find((p) => p.name === name);
-      location = param ? param.in : rest.bodyProperty === name ? "body" : "query";
+      location = param
+        ? param.in
+        : rest.bodyProperty === name
+          ? "body"
+          : "query";
     }
     form.inputs.push({
       key: nextKey(),
@@ -126,7 +159,8 @@ function propertyOf(row: InputRow): Record<string, unknown> {
   const base: Record<string, unknown> = { ...row.schema };
   if (row.type !== "custom") {
     base["type"] = row.type;
-    if (row.type === "array" && base["items"] === undefined) base["items"] = { type: "string" };
+    if (row.type === "array" && base["items"] === undefined)
+      base["items"] = { type: "string" };
     if (row.type !== "array") delete base["items"];
     if (row.type !== "object") delete base["properties"];
   }
@@ -142,7 +176,9 @@ export function fromForm(form: ToolForm): Record<string, unknown> {
   const named = form.inputs.filter((r) => r.name.trim() !== "");
   const properties: Record<string, unknown> = {};
   for (const row of named) properties[row.name.trim()] = propertyOf(row);
-  const required = named.filter((r) => r.required || r.location === "path").map((r) => r.name.trim());
+  const required = named
+    .filter((r) => r.required || r.location === "path")
+    .map((r) => r.name.trim());
 
   const inputSchema: Record<string, unknown> = { type: "object", properties };
   if (required.length > 0) inputSchema["required"] = required;

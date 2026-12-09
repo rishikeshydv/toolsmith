@@ -8,7 +8,12 @@ import {
   listSecrets,
   rotateSecret,
 } from "../src/server/secrets-service";
-import { createServer, createTool, removeTool, updateTool } from "../src/server/services";
+import {
+  createServer,
+  createTool,
+  removeTool,
+  updateTool,
+} from "../src/server/services";
 import { makeEnv, restTool, startUpstream } from "./helpers";
 
 let env: Awaited<ReturnType<typeof makeEnv>>;
@@ -34,7 +39,9 @@ async function failure(p: Promise<unknown>): Promise<AppError> {
 
 async function setup(label: string) {
   const user = await env.signUpWithWorkspace(label);
-  const server = await createServer(env.db, user.caller, user.workspaceId, { name: "S" });
+  const server = await createServer(env.db, user.caller, user.workspaceId, {
+    name: "S",
+  });
   return { ...user, server };
 }
 
@@ -43,14 +50,34 @@ const CASES = [
   {
     label: "API key in a header",
     route: "/key-header",
-    right: { type: "apiKey", name: "X-Api-Key", in: "header", value: CREDENTIALS.header },
-    wrong: { type: "apiKey", name: "X-Api-Key", in: "header", value: "not-the-right-key" },
+    right: {
+      type: "apiKey",
+      name: "X-Api-Key",
+      in: "header",
+      value: CREDENTIALS.header,
+    },
+    wrong: {
+      type: "apiKey",
+      name: "X-Api-Key",
+      in: "header",
+      value: "not-the-right-key",
+    },
   },
   {
     label: "API key in the query string",
     route: "/key-query",
-    right: { type: "apiKey", name: "api_key", in: "query", value: CREDENTIALS.query },
-    wrong: { type: "apiKey", name: "api_key", in: "query", value: "not-the-right-key" },
+    right: {
+      type: "apiKey",
+      name: "api_key",
+      in: "query",
+      value: CREDENTIALS.query,
+    },
+    wrong: {
+      type: "apiKey",
+      name: "api_key",
+      in: "query",
+      value: "not-the-right-key",
+    },
   },
   {
     label: "bearer token",
@@ -61,15 +88,26 @@ const CASES = [
   {
     label: "basic auth",
     route: "/basic",
-    right: { type: "basic", username: CREDENTIALS.basicUser, password: CREDENTIALS.basicPass },
-    wrong: { type: "basic", username: CREDENTIALS.basicUser, password: "not-the-right-pass" },
+    right: {
+      type: "basic",
+      username: CREDENTIALS.basicUser,
+      password: CREDENTIALS.basicPass,
+    },
+    wrong: {
+      type: "basic",
+      username: CREDENTIALS.basicUser,
+      password: "not-the-right-pass",
+    },
   },
 ] as const;
 
 describe("M3-D2 each auth type works against an API that requires it", () => {
   test.each(CASES)("test_M3_D2_$label", async ({ route, right, wrong }) => {
     const a = await setup("auth");
-    await createSecret(env.db, a.caller, a.workspaceId, { name: "upstream", secret: right });
+    await createSecret(env.db, a.caller, a.workspaceId, {
+      name: "upstream",
+      secret: right,
+    });
     const tool = await createTool(
       env.db,
       a.caller,
@@ -77,13 +115,27 @@ describe("M3-D2 each auth type works against an API that requires it", () => {
       restTool(upstream.baseUrl, route, { authRef: "secret:upstream" }),
     );
 
-    const ok = await callTool(env.db, a.caller, tool.id, { arguments: {} }, local);
+    const ok = await callTool(
+      env.db,
+      a.caller,
+      tool.id,
+      { arguments: {} },
+      local,
+    );
     expect(ok.status).toBe(200);
     expect(JSON.parse(ok.body)).toHaveProperty("ok");
 
     // The wrong credential is refused by the API, so the credential really is what makes it work.
-    await rotateSecret(env.db, a.caller, a.workspaceId, "upstream", { secret: wrong });
-    const bad = await callTool(env.db, a.caller, tool.id, { arguments: {} }, local);
+    await rotateSecret(env.db, a.caller, a.workspaceId, "upstream", {
+      secret: wrong,
+    });
+    const bad = await callTool(
+      env.db,
+      a.caller,
+      tool.id,
+      { arguments: {} },
+      local,
+    );
     expect(bad.status).toBe(401);
   });
 
@@ -94,9 +146,13 @@ describe("M3-D2 each auth type works against an API that requires it", () => {
         env.db,
         a.caller,
         a.server.id,
-        restTool(upstream.baseUrl, route, { name: `t${route.replace(/\W/g, "_")}` }),
+        restTool(upstream.baseUrl, route, {
+          name: `t${route.replace(/\W/g, "_")}`,
+        }),
       );
-      expect((await callTool(env.db, a.caller, t.id, {}, local)).status).toBe(401);
+      expect((await callTool(env.db, a.caller, t.id, {}, local)).status).toBe(
+        401,
+      );
     }
   });
 
@@ -106,7 +162,11 @@ describe("M3-D2 each auth type works against an API that requires it", () => {
       ...restTool(upstream.baseUrl, "/items/{id}", { name: "get_item" }),
       inputSchema: {
         type: "object",
-        properties: { id: { type: "string" }, limit: { type: "array", items: { type: "integer" } }, tag: { type: "string" } },
+        properties: {
+          id: { type: "string" },
+          limit: { type: "array", items: { type: "integer" } },
+          tag: { type: "string" },
+        },
         required: ["id"],
       },
       source: {
@@ -123,14 +183,28 @@ describe("M3-D2 each auth type works against an API that requires it", () => {
         bodyContentType: null,
       },
     });
-    const r = await callTool(env.db, a.caller, tool.id, {
-      arguments: { id: "a/b c", limit: [1, 2], tag: "x&y" },
-    }, local);
-    expect(JSON.parse(r.body)).toEqual({ id: "a/b c", limit: ["1", "2"], tags: ["x&y"] });
+    const r = await callTool(
+      env.db,
+      a.caller,
+      tool.id,
+      {
+        arguments: { id: "a/b c", limit: [1, 2], tag: "x&y" },
+      },
+      local,
+    );
+    expect(JSON.parse(r.body)).toEqual({
+      id: "a/b c",
+      limit: ["1", "2"],
+      tags: ["x&y"],
+    });
 
     const post = await createTool(env.db, a.caller, a.server.id, {
       ...restTool(upstream.baseUrl, "/items", { name: "make_item" }),
-      inputSchema: { type: "object", properties: { body: { type: "object" } }, required: ["body"] },
+      inputSchema: {
+        type: "object",
+        properties: { body: { type: "object" } },
+        required: ["body"],
+      },
       source: {
         kind: "rest",
         method: "post",
@@ -141,11 +215,22 @@ describe("M3-D2 each auth type works against an API that requires it", () => {
         bodyContentType: "application/json",
       },
     });
-    const p = await callTool(env.db, a.caller, post.id, { arguments: { body: { n: 1 } } }, local);
-    expect(JSON.parse(p.body)).toEqual({ received: { n: 1 }, contentType: "application/json" });
+    const p = await callTool(
+      env.db,
+      a.caller,
+      post.id,
+      { arguments: { body: { n: 1 } } },
+      local,
+    );
+    expect(JSON.parse(p.body)).toEqual({
+      received: { n: 1 },
+      contentType: "application/json",
+    });
 
     // Missing required input is refused before any request is made.
-    const missing = await failure(callTool(env.db, a.caller, tool.id, { arguments: {} }, local));
+    const missing = await failure(
+      callTool(env.db, a.caller, tool.id, { arguments: {} }, local),
+    );
     expect(missing.status).toBe(400);
     expect(missing.code).toBe("invalid_arguments");
   });
@@ -172,14 +257,28 @@ describe("M3 vault rules", () => {
   });
 
   test.each([
-    ["line break in a header value", { type: "bearer", token: "abcdefgh\r\nX-Evil: 1" }],
-    ["space in a key", { type: "apiKey", name: "X-Key", in: "header", value: "has space 12345" }],
-    ["bad header name", { type: "apiKey", name: "X Key\r\n", in: "header", value: "abcdefgh12" }],
-    ["colon in basic username", { type: "basic", username: "a:b", password: "abcdefgh12" }],
+    [
+      "line break in a header value",
+      { type: "bearer", token: "abcdefgh\r\nX-Evil: 1" },
+    ],
+    [
+      "space in a key",
+      { type: "apiKey", name: "X-Key", in: "header", value: "has space 12345" },
+    ],
+    [
+      "bad header name",
+      { type: "apiKey", name: "X Key\r\n", in: "header", value: "abcdefgh12" },
+    ],
+    [
+      "colon in basic username",
+      { type: "basic", username: "a:b", password: "abcdefgh12" },
+    ],
     ["unknown type", { type: "oauth", token: "abcdefgh12" }],
   ])("test_M3_rejects_%s", async (_label, secret) => {
     const a = await setup("vault2");
-    const err = await failure(createSecret(env.db, a.caller, a.workspaceId, { name: "bad", secret }));
+    const err = await failure(
+      createSecret(env.db, a.caller, a.workspaceId, { name: "bad", secret }),
+    );
     expect(err.status).toBe(400);
   });
 
@@ -191,13 +290,23 @@ describe("M3 vault rules", () => {
       secret: { type: "bearer", token: "other-workspace-token" },
     });
     const own = await failure(
-      createTool(env.db, a.caller, a.server.id, restTool(upstream.baseUrl, "/bearer", { authRef: "secret:missing" })),
+      createTool(
+        env.db,
+        a.caller,
+        a.server.id,
+        restTool(upstream.baseUrl, "/bearer", { authRef: "secret:missing" }),
+      ),
     );
     expect(own.status).toBe(400);
     expect(own.code).toBe("unknown_secret");
     // A secret from a different workspace does not count.
     const cross = await failure(
-      createTool(env.db, a.caller, a.server.id, restTool(upstream.baseUrl, "/bearer", { authRef: "secret:theirs" })),
+      createTool(
+        env.db,
+        a.caller,
+        a.server.id,
+        restTool(upstream.baseUrl, "/bearer", { authRef: "secret:theirs" }),
+      ),
     );
     expect(cross.code).toBe("unknown_secret");
   });
@@ -208,22 +317,43 @@ describe("M3 vault rules", () => {
       name: "used",
       secret: { type: "bearer", token: "used-secret-token" },
     });
-    const tool = await createTool(env.db, a.caller, a.server.id, restTool(upstream.baseUrl, "/bearer", { authRef: "secret:used" }));
-    expect((await listSecrets(env.db, a.caller, a.workspaceId))[0]!.usedBy).toEqual(["call_upstream"]);
-    expect((await failure(deleteSecret(env.db, a.caller, a.workspaceId, "used"))).code).toBe("secret_in_use");
+    const tool = await createTool(
+      env.db,
+      a.caller,
+      a.server.id,
+      restTool(upstream.baseUrl, "/bearer", { authRef: "secret:used" }),
+    );
+    expect(
+      (await listSecrets(env.db, a.caller, a.workspaceId))[0]!.usedBy,
+    ).toEqual(["call_upstream"]);
+    expect(
+      (await failure(deleteSecret(env.db, a.caller, a.workspaceId, "used")))
+        .code,
+    ).toBe("secret_in_use");
 
     // A removed tool still points at it, so it stays protected.
     await removeTool(env.db, a.caller, tool.id);
-    expect((await failure(deleteSecret(env.db, a.caller, a.workspaceId, "used"))).status).toBe(409);
+    expect(
+      (await failure(deleteSecret(env.db, a.caller, a.workspaceId, "used")))
+        .status,
+    ).toBe(409);
 
     // Pointing the tool elsewhere frees it.
     await updateToolBack(a, tool.id);
   });
 
-  async function updateToolBack(a: Awaited<ReturnType<typeof setup>>, toolId: string) {
+  async function updateToolBack(
+    a: Awaited<ReturnType<typeof setup>>,
+    toolId: string,
+  ) {
     const { restoreTool } = await import("../src/server/services");
     await restoreTool(env.db, a.caller, toolId);
-    await updateTool(env.db, a.caller, toolId, restTool(upstream.baseUrl, "/bearer"));
+    await updateTool(
+      env.db,
+      a.caller,
+      toolId,
+      restTool(upstream.baseUrl, "/bearer"),
+    );
     await deleteSecret(env.db, a.caller, a.workspaceId, "used");
     expect(await listSecrets(env.db, a.caller, a.workspaceId)).toEqual([]);
   }
@@ -237,8 +367,15 @@ describe("M3 vault rules", () => {
     });
     for (const call of [
       () => listSecrets(env.db, b.caller, a.workspaceId),
-      () => createSecret(env.db, b.caller, a.workspaceId, { name: "x", secret: { type: "bearer", token: "stranger-token-1" } }),
-      () => rotateSecret(env.db, b.caller, a.workspaceId, "mine", { secret: { type: "bearer", token: "stranger-token-2" } }),
+      () =>
+        createSecret(env.db, b.caller, a.workspaceId, {
+          name: "x",
+          secret: { type: "bearer", token: "stranger-token-1" },
+        }),
+      () =>
+        rotateSecret(env.db, b.caller, a.workspaceId, "mine", {
+          secret: { type: "bearer", token: "stranger-token-2" },
+        }),
       () => deleteSecret(env.db, b.caller, a.workspaceId, "mine"),
     ]) {
       expect((await failure(call())).status).toBe(404);

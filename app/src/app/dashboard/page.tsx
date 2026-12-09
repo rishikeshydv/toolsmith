@@ -62,6 +62,9 @@ export default function Dashboard() {
               ))}
             </select>
           </label>
+          <p>
+            <Link href={`/workspaces/${selected}/secrets`}>Manage secrets</Link>
+          </p>
           <Servers workspaceId={selected} />
         </>
       )}

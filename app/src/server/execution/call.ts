@@ -31,7 +31,11 @@ export async function callTool(
   }
   const tool = await getTool(db, caller, toolId);
   if (tool.removed) {
-    throw new AppError(409, "tool_removed", "this tool is removed; restore it before calling it");
+    throw new AppError(
+      409,
+      "tool_removed",
+      "this tool is removed; restore it before calling it",
+    );
   }
   const def = tool.definition;
   if (def.executionType !== "rest") {
@@ -42,7 +46,9 @@ export async function callTool(
     );
   }
   const server = await getServer(db, caller, tool.serverId);
-  const secret = def.authRef ? await resolveSecret(db, server.workspaceId, def.authRef) : null;
+  const secret = def.authRef
+    ? await resolveSecret(db, server.workspaceId, def.authRef)
+    : null;
   const result = await executeRest(def, parsed.data.arguments, secret, options);
   return { ...result, tool: def.name, version: tool.version };
 }

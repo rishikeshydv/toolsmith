@@ -96,7 +96,10 @@ function makeAgent(allowPrivate: boolean) {
           const first = list[0];
           if (!first) return callback(new Error("no address"), "", 0);
           if (options.all) {
-            return (callback as unknown as (e: null, l: typeof list) => void)(null, list);
+            return (callback as unknown as (e: null, l: typeof list) => void)(
+              null,
+              list,
+            );
           }
           callback(null, first.address, first.family);
         });
@@ -116,13 +119,18 @@ function validateArguments(def: ToolDefinition, args: Record<string, unknown>) {
   const validate = ajv.compile(def.inputSchema);
   if (validate(args)) return;
   const issues = (validate.errors ?? []).map((e) => ({
-    path: e.instancePath.replace(/^\//, "").replace(/\//g, ".") || (e.params["missingProperty"] as string | undefined) || "",
+    path:
+      e.instancePath.replace(/^\//, "").replace(/\//g, ".") ||
+      (e.params["missingProperty"] as string | undefined) ||
+      "",
     message: e.message ?? "invalid",
   }));
   throw new AppError(
     400,
     "invalid_arguments",
-    issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; "),
+    issues
+      .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
+      .join("; "),
     issues,
   );
 }
@@ -153,7 +161,11 @@ function buildRequest(
 ): Built {
   const source = def.source;
   if (source?.kind !== "openapi" && source?.kind !== "rest") {
-    throw new AppError(400, "not_a_rest_tool", "this tool has no REST request settings");
+    throw new AppError(
+      400,
+      "not_a_rest_tool",
+      "this tool has no REST request settings",
+    );
   }
   if (!source.serverUrl || !/^https?:\/\//i.test(source.serverUrl)) {
     throw new AppError(
@@ -164,12 +176,21 @@ function buildRequest(
   }
 
   // Fill {placeholders} in the path from the path inputs.
-  const pathInputs = new Set(source.parameters.filter((p) => p.in === "path").map((p) => p.name));
+  const pathInputs = new Set(
+    source.parameters.filter((p) => p.in === "path").map((p) => p.name),
+  );
   const path = source.path.replace(/\{([^}]+)\}/g, (_whole, name: string) => {
-    if (!pathInputs.has(name) || args[name] === undefined || args[name] === null) {
-      throw new AppError(400, "invalid_arguments", `path: missing value for {${name}}`, [
-        { path: name, message: "required for the URL path" },
-      ]);
+    if (
+      !pathInputs.has(name) ||
+      args[name] === undefined ||
+      args[name] === null
+    ) {
+      throw new AppError(
+        400,
+        "invalid_arguments",
+        `path: missing value for {${name}}`,
+        [{ path: name, message: "required for the URL path" }],
+      );
     }
     return encodeURIComponent(String(args[name]));
   });
@@ -178,10 +199,18 @@ function buildRequest(
   try {
     url = new URL(source.serverUrl.replace(/\/+$/, "") + path);
   } catch {
-    throw new AppError(400, "invalid_url", "the base URL and path do not make a valid URL");
+    throw new AppError(
+      400,
+      "invalid_url",
+      "the base URL and path do not make a valid URL",
+    );
   }
   if (url.username || url.password) {
-    throw new AppError(400, "invalid_url", "put credentials in the vault, not in the URL");
+    throw new AppError(
+      400,
+      "invalid_url",
+      "put credentials in the vault, not in the URL",
+    );
   }
 
   const query = new URLSearchParams(url.search);
@@ -197,7 +226,8 @@ function buildRequest(
   // Credentials from the vault.
   const displayQuery = new URLSearchParams(query);
   if (secret?.type === "apiKey") {
-    if (secret.in === "header") headers[secret.name.toLowerCase()] = secret.value;
+    if (secret.in === "header")
+      headers[secret.name.toLowerCase()] = secret.value;
     else {
       query.set(secret.name, secret.value);
       displayQuery.set(secret.name, REDACTED);
@@ -206,7 +236,8 @@ function buildRequest(
     headers["authorization"] = `Bearer ${secret.token}`;
   } else if (secret?.type === "basic") {
     headers["authorization"] =
-      "Basic " + Buffer.from(`${secret.username}:${secret.password}`).toString("base64");
+      "Basic " +
+      Buffer.from(`${secret.username}:${secret.password}`).toString("base64");
   }
 
   let body: string | undefined;
@@ -227,14 +258,24 @@ function buildRequest(
       body = String(value);
       headers["content-type"] = type;
     } else {
-      throw new AppError(400, "unsupported_body", `request bodies of type ${type} are not supported yet`);
+      throw new AppError(
+        400,
+        "unsupported_body",
+        `request bodies of type ${type} are not supported yet`,
+      );
     }
   }
 
   const base = new URL(url);
   url.search = query.toString();
   base.search = displayQuery.toString();
-  return { url, displayUrl: base.toString(), method: source.method.toUpperCase(), headers, body };
+  return {
+    url,
+    displayUrl: base.toString(),
+    method: source.method.toUpperCase(),
+    headers,
+    body,
+  };
 }
 
 // --- Output hygiene ---
@@ -255,7 +296,12 @@ async function readCapped(response: Awaited<ReturnType<typeof undiciFetch>>) {
   for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
     size += chunk.length;
     if (size > MAX_RESPONSE_BYTES) {
-      chunks.push(Buffer.from(chunk).subarray(0, chunk.length - (size - MAX_RESPONSE_BYTES)));
+      chunks.push(
+        Buffer.from(chunk).subarray(
+          0,
+          chunk.length - (size - MAX_RESPONSE_BYTES),
+        ),
+      );
       truncated = true;
       break;
     }
@@ -280,12 +326,17 @@ export async function executeRest(
 ): Promise<RestResult> {
   validateArguments(def, args);
   const request = buildRequest(def, args, secret);
-  const allowPrivate = options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
+  const allowPrivate =
+    options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
   const needles = secret ? sensitiveStrings(secret) : [];
 
   // A literal IP address skips name lookup, so check it directly.
-  if (net.isIP(request.url.hostname.replace(/^\[|\]$/g, "")) !== 0 && !allowPrivate) {
-    if (isBlockedAddress(request.url.hostname.replace(/^\[|\]$/g, ""))) throw blockedError();
+  if (
+    net.isIP(request.url.hostname.replace(/^\[|\]$/g, "")) !== 0 &&
+    !allowPrivate
+  ) {
+    if (isBlockedAddress(request.url.hostname.replace(/^\[|\]$/g, "")))
+      throw blockedError();
   }
 
   const { agent, state } = makeAgent(allowPrivate);
@@ -317,8 +368,15 @@ export async function executeRest(
     if (e instanceof AppError) throw e;
     const cause = (e as { cause?: { message?: string; code?: string } }).cause;
     if (state.sawBlocked) throw blockedError();
-    if ((e as Error).name === "TimeoutError" || (e as Error).name === "AbortError") {
-      throw new AppError(502, "upstream_timeout", "the upstream did not answer within 30 seconds");
+    if (
+      (e as Error).name === "TimeoutError" ||
+      (e as Error).name === "AbortError"
+    ) {
+      throw new AppError(
+        502,
+        "upstream_timeout",
+        "the upstream did not answer within 30 seconds",
+      );
     }
     // Never include the URL or message text here: either could carry a credential.
     throw new AppError(

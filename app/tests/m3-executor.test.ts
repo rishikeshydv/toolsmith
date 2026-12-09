@@ -11,8 +11,11 @@ beforeAll(async () => {
 });
 afterAll(() => upstream.close());
 
-const def = (baseUrl: string, path: string, over: Record<string, unknown> = {}) =>
-  toolDefinitionSchema.parse(restTool(baseUrl, path, over));
+const def = (
+  baseUrl: string,
+  path: string,
+  over: Record<string, unknown> = {},
+) => toolDefinitionSchema.parse(restTool(baseUrl, path, over));
 
 async function failure(p: Promise<unknown>): Promise<AppError> {
   try {
@@ -35,7 +38,9 @@ describe("M3 executor: calls to internal addresses are blocked by default", () =
     ["IPv4 written as IPv6", "http://[::ffff:127.0.0.1]:1"],
     ["unspecified address", "http://0.0.0.0:1"],
   ])("test_M3_blocks_%s", async (_label, base) => {
-    const err = await failure(executeRest(def(base, "/x"), {}, null, { allowPrivate: false }));
+    const err = await failure(
+      executeRest(def(base, "/x"), {}, null, { allowPrivate: false }),
+    );
     expect(err.status).toBe(400);
     expect(err.code).toBe("blocked_address");
   });
@@ -43,17 +48,33 @@ describe("M3 executor: calls to internal addresses are blocked by default", () =
   test("test_M3_a_name_that_resolves_to_loopback_is_blocked_even_though_a_server_is_listening", async () => {
     // The test API really is listening on this port, so only the block stops the call.
     const port = new URL(upstream.baseUrl).port;
-    const err = await failure(executeRest(def(`http://localhost:${port}`, "/echo"), {}, null, { allowPrivate: false }));
+    const err = await failure(
+      executeRest(def(`http://localhost:${port}`, "/echo"), {}, null, {
+        allowPrivate: false,
+      }),
+    );
     expect(err.status).toBe(400);
     expect(err.code).toBe("blocked_address");
-    const allowed = await executeRest(def(`http://localhost:${port}`, "/echo"), {}, null, { allowPrivate: true });
+    const allowed = await executeRest(
+      def(`http://localhost:${port}`, "/echo"),
+      {},
+      null,
+      { allowPrivate: true },
+    );
     expect(allowed.status).toBe(200);
   });
 
   test("test_M3_private_addresses_are_blocked_unless_explicitly_allowed", async () => {
-    const blocked = await failure(executeRest(def(upstream.baseUrl, "/echo"), {}, null));
+    const blocked = await failure(
+      executeRest(def(upstream.baseUrl, "/echo"), {}, null),
+    );
     expect(blocked.code).toBe("blocked_address");
-    const allowed = await executeRest(def(upstream.baseUrl, "/echo"), {}, null, { allowPrivate: true });
+    const allowed = await executeRest(
+      def(upstream.baseUrl, "/echo"),
+      {},
+      null,
+      { allowPrivate: true },
+    );
     expect(allowed.status).toBe(200);
   });
 });
@@ -62,7 +83,12 @@ describe("M3 executor behaviour", () => {
   const local = { allowPrivate: true };
 
   test("test_M3_redirects_are_reported_not_followed", async () => {
-    const r = await executeRest(def(upstream.baseUrl, "/redirect"), {}, null, local);
+    const r = await executeRest(
+      def(upstream.baseUrl, "/redirect"),
+      {},
+      null,
+      local,
+    );
     expect(r.status).toBe(302);
     expect(r.headers["location"]).toBe("/echo");
   });
@@ -75,13 +101,22 @@ describe("M3 executor behaviour", () => {
 
   test("test_M3_credentials_in_the_url_are_refused", async () => {
     const err = await failure(
-      executeRest(def("http://user:pass12345@127.0.0.1:1", "/x"), {}, null, local),
+      executeRest(
+        def("http://user:pass12345@127.0.0.1:1", "/x"),
+        {},
+        null,
+        local,
+      ),
     );
     expect(err.code).toBe("invalid_url");
   });
 
   test("test_M3_non_http_base_urls_are_refused", async () => {
-    for (const base of ["ftp://example.com", "file:///etc/passwd", "javascript:alert(1)"]) {
+    for (const base of [
+      "ftp://example.com",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+    ]) {
       const err = await failure(executeRest(def(base, "/x"), {}, null, local));
       expect(["no_server_url", "invalid_url"]).toContain(err.code);
     }
@@ -94,7 +129,12 @@ describe("M3 executor behaviour", () => {
     const closedPort = (probe.address() as { port: number }).port;
     await new Promise<void>((r) => probe.close(() => r()));
     const err = await failure(
-      executeRest(def(`http://127.0.0.1:${closedPort}`, "/secret-path-xyz"), {}, null, local),
+      executeRest(
+        def(`http://127.0.0.1:${closedPort}`, "/secret-path-xyz"),
+        {},
+        null,
+        local,
+      ),
     );
     expect(err.status).toBe(502);
     expect(err.code).toBe("upstream_unreachable");
@@ -105,7 +145,12 @@ describe("M3 executor behaviour", () => {
     const r = await executeRest(
       def(upstream.baseUrl, "/key-query"),
       {},
-      { type: "apiKey", name: "api_key", in: "query", value: "query-key-12345" },
+      {
+        type: "apiKey",
+        name: "api_key",
+        in: "query",
+        value: "query-key-12345",
+      },
       local,
     );
     expect(r.status).toBe(200);
@@ -127,7 +172,12 @@ describe("M3 executor behaviour", () => {
         bodyContentType: "application/x-www-form-urlencoded",
       },
     });
-    const r = await executeRest(tool, { body: { a: "1", b: "x y" } }, null, local);
+    const r = await executeRest(
+      tool,
+      { body: { a: "1", b: "x y" } },
+      null,
+      local,
+    );
     expect(JSON.parse(r.body)).toEqual({
       fields: { a: "1", b: "x y" },
       contentType: "application/x-www-form-urlencoded",

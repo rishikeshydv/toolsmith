@@ -163,7 +163,12 @@ async function assertAuthRefExists(
       400,
       "unknown_secret",
       `authRef: no secret named '${name}' exists in this workspace`,
-      [{ path: "authRef", message: `no secret named '${name}' in this workspace` }],
+      [
+        {
+          path: "authRef",
+          message: `no secret named '${name}' in this workspace`,
+        },
+      ],
     );
   }
 }
@@ -487,8 +492,15 @@ export async function restoreTool(
           ),
         );
       if (clash) throw nameTaken(tool.name);
-      await assertAuthRefExists(tx, server.workspaceId, current.definition.authRef);
-      await tx.update(tools).set({ removedAt: null }).where(eq(tools.id, toolId));
+      await assertAuthRefExists(
+        tx,
+        server.workspaceId,
+        current.definition.authRef,
+      );
+      await tx
+        .update(tools)
+        .set({ removedAt: null })
+        .where(eq(tools.id, toolId));
     }
     // `current` was read before the flag was cleared, so report the new state.
     return { ...current, removed: false };
@@ -557,13 +569,18 @@ export async function copyTool(
         .select()
         .from(serverFiles)
         .where(
-          and(eq(serverFiles.serverId, sourceServer.id), eq(serverFiles.path, file)),
+          and(
+            eq(serverFiles.serverId, sourceServer.id),
+            eq(serverFiles.path, file),
+          ),
         );
       if (from) {
         const [there] = await tx
           .select()
           .from(serverFiles)
-          .where(and(eq(serverFiles.serverId, serverId), eq(serverFiles.path, file)));
+          .where(
+            and(eq(serverFiles.serverId, serverId), eq(serverFiles.path, file)),
+          );
         if (there && there.content !== from.content) {
           throw new AppError(
             409,

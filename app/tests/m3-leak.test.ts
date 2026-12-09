@@ -1,10 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { getTableName, is } from "drizzle-orm";
 import { PgTable } from "drizzle-orm/pg-core";
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+  vi,
+} from "vitest";
 import { schema } from "../src/server/db";
 import { callTool } from "../src/server/execution/call";
-import { createSecret, listSecrets, resolveSecret } from "../src/server/secrets-service";
+import {
+  createSecret,
+  listSecrets,
+  resolveSecret,
+} from "../src/server/secrets-service";
 import {
   createServer,
   createTool,
@@ -28,7 +40,11 @@ afterEach(() => vi.restoreAllMocks());
 
 /** Every way a planted credential could be written down: raw, URL-encoded, base64. */
 function variants(plain: string) {
-  return [plain, encodeURIComponent(plain), Buffer.from(plain).toString("base64")];
+  return [
+    plain,
+    encodeURIComponent(plain),
+    Buffer.from(plain).toString("base64"),
+  ];
 }
 
 describe("M3-D3 a credential exists only in the vault", () => {
@@ -36,7 +52,11 @@ describe("M3-D3 a credential exists only in the vault", () => {
     const logged: string[] = [];
     for (const level of ["log", "info", "warn", "error", "debug"] as const) {
       vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
-        logged.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+        logged.push(
+          args
+            .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+            .join(" "),
+        );
       });
     }
 
@@ -50,17 +70,31 @@ describe("M3-D3 a credential exists only in the vault", () => {
     };
     const user = await env.signUpWithWorkspace("leak");
     const { caller, workspaceId } = user;
-    const server = await createServer(env.db, caller, workspaceId, { name: "S" });
+    const server = await createServer(env.db, caller, workspaceId, {
+      name: "S",
+    });
 
     const secretInputs = {
-      hdr: { type: "apiKey", name: "X-Api-Key", in: "header", value: planted.header },
-      qry: { type: "apiKey", name: "api_key", in: "query", value: planted.query },
+      hdr: {
+        type: "apiKey",
+        name: "X-Api-Key",
+        in: "header",
+        value: planted.header,
+      },
+      qry: {
+        type: "apiKey",
+        name: "api_key",
+        in: "query",
+        value: planted.query,
+      },
       bea: { type: "bearer", token: planted.bearer },
       bas: { type: "basic", username: planted.user, password: planted.pass },
     } as const;
     const everything: unknown[] = [];
     for (const [name, secret] of Object.entries(secretInputs)) {
-      everything.push(await createSecret(env.db, caller, workspaceId, { name, secret }));
+      everything.push(
+        await createSecret(env.db, caller, workspaceId, { name, secret }),
+      );
     }
 
     // Tools that use each secret, including calls to /echo, which hands the credential straight back.
@@ -71,11 +105,16 @@ describe("M3-D3 a credential exists only in the vault", () => {
           env.db,
           caller,
           server.id,
-          restTool(upstream.baseUrl, path, { name: `t_${name}_${path.slice(1).replace("-", "_")}`, authRef: `secret:${name}` }),
+          restTool(upstream.baseUrl, path, {
+            name: `t_${name}_${path.slice(1).replace("-", "_")}`,
+            authRef: `secret:${name}`,
+          }),
         );
         toolIds.push(tool.id);
         everything.push(tool);
-        everything.push(await callTool(env.db, caller, tool.id, {}, { allowPrivate: true }));
+        everything.push(
+          await callTool(env.db, caller, tool.id, {}, { allowPrivate: true }),
+        );
       }
     }
 
@@ -87,7 +126,10 @@ describe("M3-D3 a credential exists only in the vault", () => {
       await listWorkspaceTools(env.db, caller, workspaceId),
     );
     for (const id of toolIds) {
-      everything.push(await getTool(env.db, caller, id), await listToolVersions(env.db, caller, id));
+      everything.push(
+        await getTool(env.db, caller, id),
+        await listToolVersions(env.db, caller, id),
+      );
     }
 
     // Errors must not carry credentials either.
@@ -95,16 +137,33 @@ describe("M3-D3 a credential exists only in the vault", () => {
     for (const attempt of [
       () => callTool(env.db, caller, toolIds[0]!, { arguments: "nope" }),
       () => callTool(env.db, caller, "no-such-tool", {}),
-      () => createSecret(env.db, caller, workspaceId, { name: "hdr", secret: secretInputs.hdr }),
-      () => createSecret(env.db, caller, workspaceId, { name: "x", secret: { type: "bearer", token: planted.bearer.slice(0, 5) } }),
+      () =>
+        createSecret(env.db, caller, workspaceId, {
+          name: "hdr",
+          secret: secretInputs.hdr,
+        }),
+      () =>
+        createSecret(env.db, caller, workspaceId, {
+          name: "x",
+          secret: { type: "bearer", token: planted.bearer.slice(0, 5) },
+        }),
     ]) {
-      failures.push(await attempt().catch((e: unknown) => ({ message: (e as Error).message, json: JSON.stringify(e) })));
+      failures.push(
+        await attempt().catch((e: unknown) => ({
+          message: (e as Error).message,
+          json: JSON.stringify(e),
+        })),
+      );
     }
     everything.push(failures);
 
     // The echo route really did receive the credential, and what came back was scrubbed.
     const echoed = everything.find(
-      (x) => typeof x === "object" && x !== null && "requestUrl" in x && String((x as { requestUrl: string }).requestUrl).includes("/echo"),
+      (x) =>
+        typeof x === "object" &&
+        x !== null &&
+        "requestUrl" in x &&
+        String((x as { requestUrl: string }).requestUrl).includes("/echo"),
     ) as { body: string } | undefined;
     expect(echoed?.body).toContain("[redacted]");
 
@@ -112,7 +171,10 @@ describe("M3-D3 a credential exists only in the vault", () => {
     const dump: unknown[] = [];
     for (const table of Object.values(schema)) {
       if (is(table, PgTable)) {
-        dump.push({ table: getTableName(table), rows: await env.db.select().from(table) });
+        dump.push({
+          table: getTableName(table),
+          rows: await env.db.select().from(table),
+        });
       }
     }
 
@@ -128,11 +190,18 @@ describe("M3-D3 a credential exists only in the vault", () => {
       expect(text.length).toBeGreaterThan(10); // the search is looking at something
       for (const plain of Object.values(planted)) {
         for (const form of variants(plain)) {
-          expect(text, `"${plain}" (as ${form === plain ? "plain text" : "an encoding"}) found in ${where}`).not.toContain(form);
+          expect(
+            text,
+            `"${plain}" (as ${form === plain ? "plain text" : "an encoding"}) found in ${where}`,
+          ).not.toContain(form);
         }
       }
-      const basicPair = Buffer.from(`${planted.user}:${planted.pass}`).toString("base64");
-      expect(text, `basic-auth pair found in ${where}`).not.toContain(basicPair);
+      const basicPair = Buffer.from(`${planted.user}:${planted.pass}`).toString(
+        "base64",
+      );
+      expect(text, `basic-auth pair found in ${where}`).not.toContain(
+        basicPair,
+      );
     }
 
     // Sanity: the vault itself still hands the real value to the executor.
@@ -149,14 +218,23 @@ describe("M3-D3 a credential exists only in the vault", () => {
       });
     }
     const rows = await env.db.select().from(schema.secrets);
-    const one = rows.find((r) => r.name === "one" && r.workspaceId === a.workspaceId)!;
+    const one = rows.find(
+      (r) => r.name === "one" && r.workspaceId === a.workspaceId,
+    )!;
     const { eq, and } = await import("drizzle-orm");
     await env.db
       .update(schema.secrets)
       .set({ ciphertext: one.ciphertext, iv: one.iv, tag: one.tag })
-      .where(and(eq(schema.secrets.name, "two"), eq(schema.secrets.workspaceId, a.workspaceId)));
+      .where(
+        and(
+          eq(schema.secrets.name, "two"),
+          eq(schema.secrets.workspaceId, a.workspaceId),
+        ),
+      );
 
-    await expect(resolveSecret(env.db, a.workspaceId, "secret:two")).rejects.toThrow();
+    await expect(
+      resolveSecret(env.db, a.workspaceId, "secret:two"),
+    ).rejects.toThrow();
     // The original is untouched.
     expect(await resolveSecret(env.db, a.workspaceId, "secret:one")).toEqual({
       type: "bearer",
@@ -174,9 +252,16 @@ describe("M3-D3 a credential exists only in the vault", () => {
     const [row] = await env.db
       .select()
       .from(schema.secrets)
-      .where(and(eq(schema.secrets.name, "ct"), eq(schema.secrets.workspaceId, a.workspaceId)));
+      .where(
+        and(
+          eq(schema.secrets.name, "ct"),
+          eq(schema.secrets.workspaceId, a.workspaceId),
+        ),
+      );
     expect(row!.ciphertext).not.toContain("plain-text-token-9999");
-    expect(Buffer.from(row!.ciphertext, "base64").toString("utf8")).not.toContain("plain-text-token-9999");
+    expect(
+      Buffer.from(row!.ciphertext, "base64").toString("utf8"),
+    ).not.toContain("plain-text-token-9999");
     expect(row!.iv.length).toBeGreaterThan(0);
     expect(row!.tag.length).toBeGreaterThan(0);
   });

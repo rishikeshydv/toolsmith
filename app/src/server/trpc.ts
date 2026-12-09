@@ -54,7 +54,13 @@ export const appRouter = t.router({
         secretsService.listSecrets(ctx.db, ctx.caller, input.workspaceId),
       ),
     create: procedure
-      .input(z.object({ workspaceId: z.string(), name: z.string(), secret: z.unknown() }))
+      .input(
+        z.object({
+          workspaceId: z.string(),
+          name: z.string(),
+          secret: z.unknown(),
+        }),
+      )
       .mutation(({ ctx, input }) =>
         secretsService.createSecret(ctx.db, ctx.caller, input.workspaceId, {
           name: input.name,
@@ -62,16 +68,33 @@ export const appRouter = t.router({
         }),
       ),
     rotate: procedure
-      .input(z.object({ workspaceId: z.string(), name: z.string(), secret: z.unknown() }))
-      .mutation(({ ctx, input }) =>
-        secretsService.rotateSecret(ctx.db, ctx.caller, input.workspaceId, input.name, {
-          secret: input.secret,
+      .input(
+        z.object({
+          workspaceId: z.string(),
+          name: z.string(),
+          secret: z.unknown(),
         }),
+      )
+      .mutation(({ ctx, input }) =>
+        secretsService.rotateSecret(
+          ctx.db,
+          ctx.caller,
+          input.workspaceId,
+          input.name,
+          {
+            secret: input.secret,
+          },
+        ),
       ),
     delete: procedure
       .input(z.object({ workspaceId: z.string(), name: z.string() }))
       .mutation(({ ctx, input }) =>
-        secretsService.deleteSecret(ctx.db, ctx.caller, input.workspaceId, input.name),
+        secretsService.deleteSecret(
+          ctx.db,
+          ctx.caller,
+          input.workspaceId,
+          input.name,
+        ),
       ),
   }),
   server: t.router({
@@ -125,7 +148,13 @@ export const appRouter = t.router({
         services.revertTool(ctx.db, ctx.caller, input.toolId, input.version),
       ),
     copy: procedure
-      .input(z.object({ serverId: z.string(), fromToolId: z.string(), name: z.string().optional() }))
+      .input(
+        z.object({
+          serverId: z.string(),
+          fromToolId: z.string(),
+          name: z.string().optional(),
+        }),
+      )
       .mutation(({ ctx, input }) =>
         services.copyTool(ctx.db, ctx.caller, input.serverId, {
           fromToolId: input.fromToolId,
@@ -133,9 +162,16 @@ export const appRouter = t.router({
         }),
       ),
     call: procedure
-      .input(z.object({ toolId: z.string(), arguments: z.record(z.string(), z.unknown()) }))
+      .input(
+        z.object({
+          toolId: z.string(),
+          arguments: z.record(z.string(), z.unknown()),
+        }),
+      )
       .mutation(({ ctx, input }) =>
-        callTool(ctx.db, ctx.caller, input.toolId, { arguments: input.arguments }),
+        callTool(ctx.db, ctx.caller, input.toolId, {
+          arguments: input.arguments,
+        }),
       ),
     versions: procedure
       .input(z.object({ toolId: z.string() }))

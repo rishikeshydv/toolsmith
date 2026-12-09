@@ -7,7 +7,9 @@ import type { Auth } from "./auth";
 import type { Db } from "./db";
 
 /** Adds the weak-tool flags to a tool record, as the editor shows them. */
-export function withWarnings<T extends { definition: ToolDefinition }>(record: T) {
+export function withWarnings<T extends { definition: ToolDefinition }>(
+  record: T,
+) {
   return { ...record, warnings: lintTool(record.definition) };
 }
 

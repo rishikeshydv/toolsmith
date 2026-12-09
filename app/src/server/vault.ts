@@ -29,13 +29,19 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
     /** Header or query parameter name the key is sent in. */
     name: z
       .string()
-      .regex(/^[A-Za-z0-9_.-]{1,64}$/, "name must be 1-64 letters, digits, '_', '.' or '-'"),
+      .regex(
+        /^[A-Za-z0-9_.-]{1,64}$/,
+        "name must be 1-64 letters, digits, '_', '.' or '-'",
+      ),
     in: z.enum(["header", "query"]),
     value: z
       .string()
       .min(MIN_SECRET, `the key must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(HEADER_SAFE, "the key must be printable characters with no spaces or line breaks"),
+      .regex(
+        HEADER_SAFE,
+        "the key must be printable characters with no spaces or line breaks",
+      ),
   }),
   z.object({
     type: z.literal("bearer"),
@@ -43,7 +49,10 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(MIN_SECRET, `the token must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(HEADER_SAFE, "the token must be printable characters with no spaces or line breaks"),
+      .regex(
+        HEADER_SAFE,
+        "the token must be printable characters with no spaces or line breaks",
+      ),
   }),
   z.object({
     type: z.literal("basic"),
@@ -67,7 +76,9 @@ export type SecretPayload = z.infer<typeof secretPayloadSchema>;
 
 /** What may be shown about a secret: never the credential. */
 export function publicMetaOf(payload: SecretPayload): Record<string, string> {
-  return payload.type === "apiKey" ? { in: payload.in, name: payload.name } : {};
+  return payload.type === "apiKey"
+    ? { in: payload.in, name: payload.name }
+    : {};
 }
 
 let cachedKey: Buffer | undefined;
@@ -78,13 +89,19 @@ function masterKey(): Buffer {
   if (raw) {
     const key = Buffer.from(raw, "base64");
     if (key.length !== 32) {
-      throw new Error("VAULT_MASTER_KEY must be 32 bytes, base64 encoded (for example: openssl rand -base64 32)");
+      throw new Error(
+        "VAULT_MASTER_KEY must be 32 bytes, base64 encoded (for example: openssl rand -base64 32)",
+      );
     }
     cachedKey = key;
   } else if (process.env["DATABASE_URL"] || process.env["PGLITE_DIR"]) {
-    throw new Error("VAULT_MASTER_KEY is required when data is kept on disk or in Postgres (openssl rand -base64 32)");
+    throw new Error(
+      "VAULT_MASTER_KEY is required when data is kept on disk or in Postgres (openssl rand -base64 32)",
+    );
   } else {
-    console.warn("VAULT_MASTER_KEY is not set: using a temporary key, so stored secrets will not survive a restart.");
+    console.warn(
+      "VAULT_MASTER_KEY is not set: using a temporary key, so stored secrets will not survive a restart.",
+    );
     cachedKey = randomBytes(32);
   }
   return cachedKey;
@@ -99,7 +116,8 @@ export function resetVaultKeyForTests() {
  * Binds a ciphertext to its secret, so copying the stored value onto another
  * secret (or into another workspace) makes decryption fail.
  */
-const aad = (workspaceId: string, name: string) => Buffer.from(`${workspaceId}\u0000${name}`);
+const aad = (workspaceId: string, name: string) =>
+  Buffer.from(`${workspaceId}\u0000${name}`);
 
 export interface Sealed {
   ciphertext: string;
@@ -108,11 +126,18 @@ export interface Sealed {
   keyVersion: number;
 }
 
-export function seal(workspaceId: string, name: string, payload: SecretPayload): Sealed {
+export function seal(
+  workspaceId: string,
+  name: string,
+  payload: SecretPayload,
+): Sealed {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", masterKey(), iv);
   cipher.setAAD(aad(workspaceId, name));
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(payload), "utf8"),
+    cipher.final(),
+  ]);
   return {
     ciphertext: ciphertext.toString("base64"),
     iv: iv.toString("base64"),
@@ -121,8 +146,16 @@ export function seal(workspaceId: string, name: string, payload: SecretPayload):
   };
 }
 
-export function open(workspaceId: string, name: string, sealed: Sealed): SecretPayload {
-  const decipher = createDecipheriv("aes-256-gcm", masterKey(), Buffer.from(sealed.iv, "base64"));
+export function open(
+  workspaceId: string,
+  name: string,
+  sealed: Sealed,
+): SecretPayload {
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    masterKey(),
+    Buffer.from(sealed.iv, "base64"),
+  );
   decipher.setAAD(aad(workspaceId, name));
   decipher.setAuthTag(Buffer.from(sealed.tag, "base64"));
   const plain = Buffer.concat([
@@ -140,7 +173,9 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
     case "bearer":
       return [payload.token, encodeURIComponent(payload.token)];
     case "basic": {
-      const pair = Buffer.from(`${payload.username}:${payload.password}`).toString("base64");
+      const pair = Buffer.from(
+        `${payload.username}:${payload.password}`,
+      ).toString("base64");
       return [payload.password, encodeURIComponent(payload.password), pair];
     }
   }

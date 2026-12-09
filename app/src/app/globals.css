@@ -53,3 +53,78 @@ nav {
   gap: 12px;
   margin-bottom: 20px;
 }
+label {
+  display: grid;
+  gap: 4px;
+  font-size: 0.9em;
+}
+label.inline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+fieldset {
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.input-row {
+  display: grid;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #ddd;
+}
+.tips {
+  background: #fff8e1;
+  border: 1px solid #f0d98a;
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.9em;
+}
+.columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 700px) {
+  .columns {
+    grid-template-columns: 1fr;
+  }
+}
+.dropzone {
+  min-height: 80px;
+  border: 2px dashed #bbb;
+  border-radius: 8px;
+  padding: 8px;
+}
+.dropzone.over {
+  border-color: #2b6cb0;
+  background: #ebf4ff;
+}
+.draggable {
+  cursor: grab;
+}
+.badge {
+  display: inline-block;
+  background: #fff8e1;
+  border: 1px solid #f0d98a;
+  border-radius: 10px;
+  padding: 0 8px;
+  font-size: 0.8em;
+}
+pre {
+  background: #f3f3f3;
+  padding: 8px;
+  overflow: auto;
+  max-height: 320px;
+  font-size: 0.85em;
+}

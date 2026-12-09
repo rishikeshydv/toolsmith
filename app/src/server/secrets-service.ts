@@ -35,9 +35,15 @@ const nameSchema = z
     "name must be lower case letters, digits, '_' or '-', starting with a letter or digit (max 64)",
   );
 
-const createSchema = z.object({ name: nameSchema, secret: secretPayloadSchema });
+const createSchema = z.object({
+  name: nameSchema,
+  secret: secretPayloadSchema,
+});
 
-function parseOrThrow<T extends z.ZodType>(zodSchema: T, input: unknown): z.infer<T> {
+function parseOrThrow<T extends z.ZodType>(
+  zodSchema: T,
+  input: unknown,
+): z.infer<T> {
   const result = zodSchema.safeParse(input);
   if (result.success) return result.data;
   const issues: Issue[] = result.error.issues.map((i) => ({
@@ -48,7 +54,9 @@ function parseOrThrow<T extends z.ZodType>(zodSchema: T, input: unknown): z.infe
   throw new AppError(
     400,
     "invalid_input",
-    issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; "),
+    issues
+      .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
+      .join("; "),
     issues,
   );
 }
@@ -61,7 +69,10 @@ async function usageByName(db: Db, workspaceId: string) {
     .innerJoin(servers, eq(tools.serverId, servers.id))
     .innerJoin(
       toolVersions,
-      and(eq(toolVersions.toolId, tools.id), eq(toolVersions.version, tools.currentVersion)),
+      and(
+        eq(toolVersions.toolId, tools.id),
+        eq(toolVersions.version, tools.currentVersion),
+      ),
     )
     .where(eq(servers.workspaceId, workspaceId));
   const used = new Map<string, string[]>();
@@ -97,9 +108,12 @@ export async function createSecret(
     .from(secrets)
     .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
   if (existing) {
-    throw new AppError(409, "name_taken", `a secret named '${name}' already exists`, [
-      { path: "name", message: "must be unique within a workspace" },
-    ]);
+    throw new AppError(
+      409,
+      "name_taken",
+      `a secret named '${name}' already exists`,
+      [{ path: "name", message: "must be unique within a workspace" }],
+    );
   }
   const sealed = seal(workspaceId, name, secret);
   const [row] = await db
@@ -141,7 +155,10 @@ export async function rotateSecret(
   input: unknown,
 ): Promise<SecretInfo> {
   await assertMember(db, caller, workspaceId);
-  const { secret } = parseOrThrow(z.object({ secret: secretPayloadSchema }), input);
+  const { secret } = parseOrThrow(
+    z.object({ secret: secretPayloadSchema }),
+    input,
+  );
   const [row] = await db
     .update(secrets)
     .set({
