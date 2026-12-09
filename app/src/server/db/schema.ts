@@ -145,3 +145,18 @@ export const toolVersions = pgTable(
   },
   (t) => [unique("tool_versions_tool_version_unique").on(t.toolId, t.version)],
 );
+
+/** Source files uploaded with an import (Python), kept so tools can be run later. */
+export const serverFiles = pgTable(
+  "server_files",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    content: text("content").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [unique("server_files_server_path_unique").on(t.serverId, t.path)],
+);

@@ -9,7 +9,9 @@ import type { Db } from "./db";
 import { schema } from "./db";
 import { AppError, notFound, type Issue } from "./errors";
 
-const { member, servers, toolVersions, tools } = schema;
+import type { ImportReport, ParsedImport } from "./importers/report";
+
+const { member, serverFiles, servers, toolVersions, tools } = schema;
 
 /** Who is calling. Every service function checks this user's workspace membership. */
 export interface Caller {
@@ -266,6 +268,91 @@ export async function listTools(
     .where(eq(tools.serverId, serverId))
     .orderBy(asc(tools.createdAt));
   return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
+}
+
+/**
+ * Saves a parsed import. Everything goes in one transaction: if anything
+ * fails, nothing is kept. A tool whose name already exists on the server is
+ * skipped and reported, never overwritten; a file whose path already exists
+ * must be byte-for-byte identical, otherwise the whole import is refused
+ * (changing code underneath existing tools would be a silent edit).
+ */
+export async function importTools(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+  parsed: ParsedImport,
+): Promise<ImportReport> {
+  await loadServer(db, caller, serverId);
+
+  return db.transaction(async (tx) => {
+    for (const file of parsed.files ?? []) {
+      const [existing] = await tx
+        .select()
+        .from(serverFiles)
+        .where(
+          and(eq(serverFiles.serverId, serverId), eq(serverFiles.path, file.path)),
+        );
+      if (existing && existing.content !== file.content) {
+        throw new AppError(
+          409,
+          "file_changed",
+          `${file.path} already exists on this server with different content; nothing was imported`,
+          [{ path: file.path, message: "already exists with different content" }],
+        );
+      }
+      if (!existing) {
+        await tx.insert(serverFiles).values({
+          id: randomUUID(),
+          serverId,
+          path: file.path,
+          content: file.content,
+        });
+      }
+    }
+
+    const taken = new Set(
+      (
+        await tx
+          .select({ name: tools.name })
+          .from(tools)
+          .where(eq(tools.serverId, serverId))
+      ).map((t) => t.name),
+    );
+    const report: ImportReport = {
+      created: [],
+      skipped: [...parsed.skipped],
+      warnings: [...parsed.warnings],
+    };
+
+    for (const definition of parsed.definitions) {
+      if (taken.has(definition.name)) {
+        report.skipped.push({
+          item: definition.name,
+          reason:
+            "a tool with this name already exists on the server; it was not overwritten",
+        });
+        continue;
+      }
+      taken.add(definition.name);
+      const toolId = randomUUID();
+      await tx.insert(tools).values({
+        id: toolId,
+        serverId,
+        name: definition.name,
+        currentVersion: 1,
+      });
+      await tx.insert(toolVersions).values({
+        id: randomUUID(),
+        toolId,
+        version: 1,
+        definition,
+        createdBy: caller.userId,
+      });
+      report.created.push({ name: definition.name, toolId });
+    }
+    return report;
+  });
 }
 
 export async function listToolVersions(
