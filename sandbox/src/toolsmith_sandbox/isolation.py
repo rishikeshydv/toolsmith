@@ -1,0 +1,201 @@
+"""Operating-system isolation for running untrusted tool code.
+
+A tool is somebody's Python file, so it is treated as hostile. Each call runs
+in a fresh process that the operating system confines: no network, no files
+except Python itself and a private scratch folder, no new programs. The app
+never runs tool code in its own process.
+
+Two backends exist, chosen by the operating system:
+
+* macOS: `sandbox-exec` with a deny-by-default Seatbelt profile. Used for
+  development and tested here.
+* Linux: `bubblewrap` (`bwrap`) with every namespace unshared. In production
+  this runs inside a gVisor container. It is written to the same contract but
+  has not been run on a Linux host yet.
+
+If neither is available the sandbox refuses to run anything. It never falls
+back to running code unconfined.
+"""
+
+import dataclasses
+import os
+import pathlib
+import shutil
+import sys
+from typing import Protocol
+
+_SEATBELT = '/usr/bin/sandbox-exec'
+
+# Directories that hold other people's data on a typical machine. Reads of
+# these are denied explicitly, because Apple's base profile allows some of them.
+_DENIED_READS = (
+    '/private/etc', '/etc', '/private/var', '/var', '/private/tmp', '/tmp',
+    '/Users', '/Volumes', '/Applications', '/Library', '/opt', '/usr/local',
+    '/home', '/root', '/mnt', '/srv', '/media')
+
+
+class SandboxUnavailableError(Exception):
+    """No operating-system isolation is available, so nothing may run."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Command:
+    """What to execute to run the harness confined.
+
+    Attributes:
+        argv: The full command line.
+        backend: Name of the backend that built it, for reporting.
+    """
+
+    argv: list[str]
+    backend: str
+
+
+class Backend(Protocol):
+    """Builds the confined command for one run."""
+
+    name: str
+
+    def wrap(
+            self,
+            interpreter: str,
+            python_prefix: str,
+            harness: str,
+            workdir: str,
+    ) -> Command:
+        """Returns the command that runs `harness` confined to `workdir`.
+
+        Args:
+            interpreter: Real path of the Python interpreter to run.
+            python_prefix: Real path of the folder holding Python's own files.
+            harness: Name of the harness file inside `workdir`.
+            workdir: Real path of the private scratch folder.
+        """
+
+
+def _check_path(path: str) -> str:
+    """Refuses paths that could break out of a quoted profile string."""
+    if not path.startswith('/') or any(c in path for c in '"\\\n\r\0'):
+        raise SandboxUnavailableError(f'unsafe path for sandbox: {path!r}')
+    return path
+
+
+class SeatbeltBackend:
+    """macOS isolation using `sandbox-exec` and a deny-by-default profile."""
+
+    name = 'seatbelt'
+
+    def profile(
+            self, interpreter: str, python_prefix: str, workdir: str) -> str:
+        """Builds the Seatbelt profile text.
+
+        Args:
+            interpreter: Real path of the Python interpreter.
+            python_prefix: Folder holding Python's standard library.
+            workdir: The private scratch folder.
+
+        Returns:
+            The profile. Later rules override earlier ones, so the explicit
+            denials come before the narrow allowances.
+        """
+        denied = ' '.join(f'(subpath "{p}")' for p in _DENIED_READS)
+        return '\n'.join([
+            '(version 1)',
+            '(deny default)',
+            # Apple's base profile lets a process start and use system
+            # libraries; it also allows some reads that are denied below.
+            '(import "bsd.sb")',
+            f'(allow process-exec (literal "{_check_path(interpreter)}"))',
+            f'(deny file-read* {denied})',
+            # Known residual: a tool can still list "/" (the names of the
+            # top-level folders), because Python will not start if that read
+            # is denied. It can read nothing inside them.
+            '(allow file-read*',
+            f'  (subpath "{_check_path(python_prefix)}")',
+            f'  (subpath "{_check_path(workdir)}"))',
+            f'(allow file-write* (subpath "{workdir}"))',
+            '(deny network*)',
+            '',
+        ])
+
+    def wrap(
+            self,
+            interpreter: str,
+            python_prefix: str,
+            harness: str,
+            workdir: str,
+    ) -> Command:
+        # The profile is passed inline (`-p`), so it is never a file the
+        # tool could read or replace.
+        return Command(
+            argv=[
+                _SEATBELT, '-p',
+                self.profile(interpreter, python_prefix, workdir),
+                interpreter, '-I', '-S', '-B', '-X', 'utf8',
+                os.path.join(workdir, harness),
+            ],
+            backend=self.name)
+
+
+class BubblewrapBackend:
+    """Linux isolation using `bwrap` with all namespaces unshared."""
+
+    name = 'bubblewrap'
+
+    def __init__(self, bwrap: str) -> None:
+        """Creates the backend.
+
+        Args:
+            bwrap: Path of the `bwrap` executable.
+        """
+        self._bwrap = bwrap
+
+    def wrap(
+            self,
+            interpreter: str,
+            python_prefix: str,
+            harness: str,
+            workdir: str,
+    ) -> Command:
+        argv = [
+            self._bwrap,
+            '--unshare-all',      # network, pid, ipc, uts, user, cgroup
+            '--die-with-parent',
+            '--new-session',
+            '--clearenv',
+            '--proc', '/proc',
+            '--dev', '/dev',
+            '--tmpfs', '/tmp',
+        ]
+        for system in ('/usr', '/lib', '/lib64', '/bin', '/sbin'):
+            if os.path.exists(system):
+                argv += ['--ro-bind', system, system]
+        argv += ['--ro-bind', python_prefix, python_prefix]
+        argv += ['--bind', workdir, '/work', '--chdir', '/work']
+        argv += [
+            '--',
+            interpreter, '-I', '-S', '-B', '-X', 'utf8',
+            f'/work/{harness}',
+        ]
+        return Command(argv=argv, backend=self.name)
+
+
+def detect() -> Backend:
+    """Picks the isolation backend for this machine.
+
+    Returns:
+        The backend to use.
+
+    Raises:
+        SandboxUnavailableError: This system has no supported isolation, so
+          tool code must not be run here.
+    """
+    if sys.platform == 'darwin' and pathlib.Path(_SEATBELT).exists():
+        return SeatbeltBackend()
+    if sys.platform.startswith('linux'):
+        bwrap = shutil.which('bwrap')
+        if bwrap:
+            return BubblewrapBackend(bwrap)
+    raise SandboxUnavailableError(
+        'no supported sandbox on this machine (needs macOS sandbox-exec or '
+        'Linux bubblewrap); refusing to run tool code unconfined')

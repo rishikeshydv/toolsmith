@@ -3,14 +3,22 @@ name = "toolsmith-sandbox"
 version = "0.1.0"
 description = "Isolated worker that runs Python tools (gVisor containers, see docs/DECISIONS.md)."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "fastapi>=0.166.0",
+    "uvicorn>=0.56.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.8,<0.13"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = ["mypy>=1.10", "pytest>=8.0", "ruff>=0.5"]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=1.10",
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
 
 [tool.ruff]
 line-length = 80
@@ -20,6 +28,10 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "D"]
 ignore = ["D203", "D213"]
+
+[tool.ruff.lint.isort]
+# Google style: one import per line.
+force-single-line = true
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
