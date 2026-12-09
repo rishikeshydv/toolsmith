@@ -1,7 +1,9 @@
 import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import type { Db } from "./db";
+import { callTool } from "./execution/call";
 import { AppError } from "./errors";
+import * as secretsService from "./secrets-service";
 import * as services from "./services";
 
 export interface TrpcContext {
@@ -36,6 +38,41 @@ const translateErrors = t.middleware(async ({ next }) => {
 const procedure = t.procedure.use(translateErrors);
 
 export const appRouter = t.router({
+  library: t.router({
+    /** Every active tool in a workspace, to drag onto a server. */
+    list: procedure
+      .input(z.object({ workspaceId: z.string() }))
+      .query(({ ctx, input }) =>
+        services.listWorkspaceTools(ctx.db, ctx.caller, input.workspaceId),
+      ),
+  }),
+  secret: t.router({
+    list: procedure
+      .input(z.object({ workspaceId: z.string() }))
+      .query(({ ctx, input }) =>
+        secretsService.listSecrets(ctx.db, ctx.caller, input.workspaceId),
+      ),
+    create: procedure
+      .input(z.object({ workspaceId: z.string(), name: z.string(), secret: z.unknown() }))
+      .mutation(({ ctx, input }) =>
+        secretsService.createSecret(ctx.db, ctx.caller, input.workspaceId, {
+          name: input.name,
+          secret: input.secret,
+        }),
+      ),
+    rotate: procedure
+      .input(z.object({ workspaceId: z.string(), name: z.string(), secret: z.unknown() }))
+      .mutation(({ ctx, input }) =>
+        secretsService.rotateSecret(ctx.db, ctx.caller, input.workspaceId, input.name, {
+          secret: input.secret,
+        }),
+      ),
+    delete: procedure
+      .input(z.object({ workspaceId: z.string(), name: z.string() }))
+      .mutation(({ ctx, input }) =>
+        secretsService.deleteSecret(ctx.db, ctx.caller, input.workspaceId, input.name),
+      ),
+  }),
   server: t.router({
     list: procedure
       .input(z.object({ workspaceId: z.string() }))
@@ -65,6 +102,39 @@ export const appRouter = t.router({
       .input(z.object({ toolId: z.string(), version: z.number().optional() }))
       .query(({ ctx, input }) =>
         services.getTool(ctx.db, ctx.caller, input.toolId, input.version),
+      ),
+    removed: procedure
+      .input(z.object({ serverId: z.string() }))
+      .query(({ ctx, input }) =>
+        services.listRemovedTools(ctx.db, ctx.caller, input.serverId),
+      ),
+    remove: procedure
+      .input(z.object({ toolId: z.string() }))
+      .mutation(({ ctx, input }) =>
+        services.removeTool(ctx.db, ctx.caller, input.toolId),
+      ),
+    restore: procedure
+      .input(z.object({ toolId: z.string() }))
+      .mutation(({ ctx, input }) =>
+        services.restoreTool(ctx.db, ctx.caller, input.toolId),
+      ),
+    revert: procedure
+      .input(z.object({ toolId: z.string(), version: z.number().int().min(1) }))
+      .mutation(({ ctx, input }) =>
+        services.revertTool(ctx.db, ctx.caller, input.toolId, input.version),
+      ),
+    copy: procedure
+      .input(z.object({ serverId: z.string(), fromToolId: z.string(), name: z.string().optional() }))
+      .mutation(({ ctx, input }) =>
+        services.copyTool(ctx.db, ctx.caller, input.serverId, {
+          fromToolId: input.fromToolId,
+          name: input.name,
+        }),
+      ),
+    call: procedure
+      .input(z.object({ toolId: z.string(), arguments: z.record(z.string(), z.unknown()) }))
+      .mutation(({ ctx, input }) =>
+        callTool(ctx.db, ctx.caller, input.toolId, { arguments: input.arguments }),
       ),
     versions: procedure
       .input(z.object({ toolId: z.string() }))

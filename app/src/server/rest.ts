@@ -1,8 +1,15 @@
+import type { ToolDefinition } from "../shared/tool-definition";
+import { lintTool } from "../shared/tool-lint";
 import { callerFrom, getEnv } from "./context";
 import { AppError } from "./errors";
 import type { Caller } from "./services";
 import type { Auth } from "./auth";
 import type { Db } from "./db";
+
+/** Adds the weak-tool flags to a tool record, as the editor shows them. */
+export function withWarnings<T extends { definition: ToolDefinition }>(record: T) {
+  return { ...record, warnings: lintTool(record.definition) };
+}
 
 interface RestContext {
   db: Db;
