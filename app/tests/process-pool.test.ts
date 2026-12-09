@@ -131,4 +131,45 @@ describe("process pool", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect((await pool.run("a", { n: 2 }, 10_000)).kind).toBe("ok");
   }, 20_000);
+
+  test("test_M3_isolation_a_failed_start_frees_the_slot_and_does_not_signal_anyone", async () => {
+    const saved = process.env["TMPDIR"];
+    const pool = new ProcessPool<{ n: number }, { n: number }>({
+      source: ECHO,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 8,
+      maxWaitMs: 30_000,
+    });
+    // The temporary folder cannot be made, so nothing can start.
+    process.env["TMPDIR"] = "/nonexistent/for/this/test";
+    try {
+      for (let i = 0; i < 4; i++) {
+        expect((await pool.run("a", { n: i }, 5000)).kind).toBe("crashed");
+      }
+    } finally {
+      if (saved === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = saved;
+    }
+    // Four failures in a row did not use up the slot or the caller's limit.
+    expect((await pool.run("a", { n: 9 }, 10_000)).kind).toBe("ok");
+  }, 30_000);
+
+  test("test_M3_isolation_the_kernel_ends_a_child_that_spins_even_if_nobody_kills_it", async () => {
+    const pool = new ProcessPool<unknown, unknown>({
+      source: HANG,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 8,
+      maxWaitMs: 30_000,
+      cpuSeconds: 1,
+    });
+    const started = Date.now();
+    // A long time limit: only the kernel's CPU limit can end this child.
+    const outcome = await pool.run("a", {}, 60_000);
+    expect(outcome.kind).toBe("crashed");
+    expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
 });
