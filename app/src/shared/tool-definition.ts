@@ -16,6 +16,19 @@ const AUTH_REF_PATTERN = /^secret:[a-z0-9][a-z0-9_-]{0,63}$/;
 // what makes `prefixItems`, used for fixed-length tuples, mean something).
 const ajv = new Ajv2020({ strict: false });
 
+/** A pattern is usable if it compiles in unicode mode, or without it (`\:` is only valid without). */
+function compiles(pattern: string): boolean {
+  for (const flags of ["u", ""]) {
+    try {
+      new RegExp(pattern, flags);
+      return true;
+    } catch {
+      /* try the next mode */
+    }
+  }
+  return false;
+}
+
 /** Keywords whose value is plain data, never a nested schema. */
 const PATTERN_DATA_KEYWORDS = new Set([
   "enum",
@@ -55,11 +68,7 @@ function findBadPattern(
         continue;
       }
       if (!asMap && key === "pattern" && typeof value === "string") {
-        try {
-          new RegExp(value, "u");
-        } catch {
-          return { path: here, pattern: value };
-        }
+        if (!compiles(value)) return { path: here, pattern: value };
       } else if (
         !asMap &&
         key === "patternProperties" &&
@@ -67,11 +76,7 @@ function findBadPattern(
         value !== null
       ) {
         for (const p of Object.keys(value)) {
-          try {
-            new RegExp(p, "u");
-          } catch {
-            return { path: `${here}.${p}`, pattern: p };
-          }
+          if (!compiles(p)) return { path: `${here}.${p}`, pattern: p };
         }
       }
       const hit = findBadPattern(

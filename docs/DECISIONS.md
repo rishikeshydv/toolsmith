@@ -129,3 +129,14 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **`pattern` inside data:** only schema positions are checked as regular expressions (not `default`, `example`, `enum`, `const`, `x-` extensions), so `example: {pattern: "*.txt"}` no longer refuses an operation, and the Python importer's `{"pattern": ...}` default no longer makes the app call the importer faulty.
 - **YAML keys:** `null` and `''` count as the same key.
 - Open: the deadline is still cooperative (a worker is the stronger design); with the in-process development database a large save can still hold the app (production uses Postgres, where it does not).
+
+## M2 seventh verification: fixes (two repaired my own earlier fixes)
+
+- **The size count crashed on a long array** (`stack.push(...array)` overflows the call stack past about 120,000 items); it now loops, and counts numbers as 4 characters.
+- **The per-tool limit is 1 MB, not 512 KB**: Kubernetes core's Pod body is 559 KB expanded, mostly descriptions, and real specs must not lose operations to a limit chosen against small ones. The per-operation text budget (2 million characters) and the per-import budget (64 million) still bound the work.
+- **Anything copied into every tool is now bounded**: the server URL is worked out once per server object, limited to 2,048 characters (variables defaults too); a longer one leaves the tool without a base URL instead of copying it 5,000 times.
+- **Messages are cut**: any reference or text put into a skip reason or warning is shortened (120 characters in messages, 300 in the final report), so repeating one long `$ref` in every operation cannot make a response too big to send after the import has already been saved.
+- **The deadline reads the clock every 16 checks** instead of every 256 (the 4.9 MB server-URL case made one check per operation and never fired).
+- **`nullable` applies only in OpenAPI 3.0** (later versions ignore it; the old code turned it into a null type in 3.1 too). A sibling `unevaluated*` next to a `$ref` no longer replaces the target's own.
+- **Patterns** that compile without the `u` flag (for example `\:`, valid only without it) are accepted, so DigitalOcean's tag operations are kept.
+- Not done (minor, recorded): `!!bool yes`, `!!int 017`, `1_000` and similar tagged-scalar readings differ from PyYAML; a `$id` that scopes an inner `$ref` is refused.
