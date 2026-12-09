@@ -395,55 +395,6 @@ describe("process pool", () => {
     expect(order[0]).toBe("victim");
   }, 40_000);
 
-  test("test_M3_isolation_a_crowd_whose_jobs_never_get_to_run_still_loses_to_a_newcomer", async () => {
-    const pool = workPool(8, 800, 1);
-    // One slow job keeps the only child busy; a crowd of accounts keeps the
-    // queue full, and each of their jobs expires in the queue.
-    const blocker = pool.run("blocker", { ms: 4000, who: "blocker" }, 10_000);
-    const crowd: Promise<unknown>[] = [];
-    const stop = Date.now() + 3000;
-    const hammer = async (who: string) => {
-      while (Date.now() < stop) {
-        await pool.run(who, { who }, 10_000).catch(() => undefined);
-        await new Promise((r) => setTimeout(r, 20));
-      }
-    };
-    for (let i = 0; i < 12; i++) crowd.push(hammer(`crowd${i}`));
-    await new Promise((r) => setTimeout(r, 1800));
-    // The crowd's expired and refused jobs have cost it; a newcomer gets a
-    // place in the full queue instead of being turned away at once.
-    const started = Date.now();
-    const result = await pool.run("newcomer", { who: "newcomer" }, 10_000).then(
-      (r) => r.kind,
-      () => "refused",
-    );
-    expect(result).not.toBe("refused");
-    expect(Date.now() - started).toBeLessThan(3000);
-    await Promise.all([blocker, ...crowd]);
-  }, 40_000);
-
-  test("test_M3_isolation_a_newcomer_takes_a_place_from_accounts_that_only_wait", async () => {
-    const pool = workPool(4, 20_000, 1);
-    const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
-    // Four accounts that have never finished a job fill the queue.
-    const crowd = [0, 1, 2, 3].map((i) =>
-      pool.run(`crowd${i}`, { who: `crowd${i}` }, 10_000),
-    );
-    await new Promise((r) => setTimeout(r, 100));
-    // A newcomer is not turned away, and keeps a clean record when it is
-    // turned away for another reason, so retrying never ranks it lower.
-    const newcomer = await Promise.race([
-      pool.run("newcomer", { who: "newcomer" }, 10_000).then(
-        (r) => r.kind,
-        () => "refused",
-      ),
-      new Promise((r) => setTimeout(() => r("pending"), 200)),
-    ]);
-    expect(newcomer).toBe("pending");
-    const results = await Promise.all([blocker, ...crowd]);
-    expect(results.some((r) => r.kind === "expired")).toBe(true);
-  }, 30_000);
-
   test("test_M3_isolation_a_job_that_expired_while_waiting_does_not_cost_its_owner", async () => {
     const pool = workPool(100, 700, 1);
     const order: string[] = [];
@@ -460,5 +411,50 @@ describe("process pool", () => {
       .then((r) => (order.push("stranger"), r));
     await Promise.all([blocker, again, other]);
     expect(order).toEqual(["known", "stranger"]);
+  }, 30_000);
+
+  test("test_M3_isolation_accounts_that_cost_the_same_do_not_throw_each_other_out", async () => {
+    const pool = workPool(3, 20_000, 1);
+    const blocker = pool.run("blocker", { ms: 1200, who: "blocker" }, 10_000);
+    const first = [0, 1, 2].map((i) =>
+      pool.run(`a${i}`, { who: `a${i}` }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    // The queue is full of single-job callers that have cost nothing. A
+    // newcomer who costs the same is turned away, and being turned away does
+    // not let it (or anyone it would have thrown out) start a chain of evictions.
+    const outcomes = await Promise.all(
+      ["x", "y", "z"].map((who) =>
+        pool.run(who, { who }, 10_000).then(
+          (r) => r.kind,
+          () => "refused",
+        ),
+      ),
+    );
+    expect(outcomes).toEqual(["refused", "refused", "refused"]);
+    const kept = await Promise.all([blocker, ...first]);
+    expect(kept.every((r) => r.kind === "ok")).toBe(true);
+  }, 30_000);
+
+  test("test_M3_isolation_a_newcomer_takes_a_place_from_a_caller_holding_several", async () => {
+    const pool = workPool(4, 20_000, 1);
+    const blocker = pool.run("blocker", { ms: 1200, who: "blocker" }, 10_000);
+    // Two callers hold two places each and fill the queue.
+    const crowd = [0, 0, 1, 1].map((i) =>
+      pool.run(`crowd${i}`, { who: `crowd${i}` }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    // A newcomer is not turned away: it takes the newest place of a caller
+    // that holds more than one.
+    const newcomer = await Promise.race([
+      pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+        (r) => r.kind,
+        () => "refused",
+      ),
+      new Promise((r) => setTimeout(() => r("pending"), 200)),
+    ]);
+    expect(newcomer).toBe("pending");
+    const results = await Promise.all([blocker, ...crowd]);
+    expect(results.filter((r) => r.kind === "expired")).toHaveLength(1);
   }, 30_000);
 });

@@ -78,6 +78,8 @@ interface Slot {
 
 /** Total CPU seconds a child may use over its life before the kernel ends it. */
 const CHILD_CPU_SECONDS = 300;
+/** Time allowed for a fresh child to start, not charged to the job. */
+const START_UP_SECONDS = 1.5;
 /** Extra time for the first job of a freshly started child. */
 const START_GRACE_MS = 2000;
 
@@ -293,7 +295,10 @@ export class ProcessPool<Q, R> {
   /** Makes room by dropping the newest waiting job of the costliest caller, if that is clearly worse than `owner`. */
   private makeRoomFor(owner: string): boolean {
     let worst: string | null = null;
-    let worstPriority = this.priorityOf(owner) + 0.5;
+    // The newcomer's own job counts once it is queued (one place), so only an
+    // owner clearly worse than that loses a place: equals never throw each
+    // other out, and an account that was just thrown out cannot do it back.
+    let worstPriority = this.priorityOf(owner) + 1 + 0.5;
     for (const waitingOwner of this.waiting.keys()) {
       const priority = this.priorityOf(waitingOwner);
       if (priority > worstPriority) {
@@ -443,7 +448,12 @@ export class ProcessPool<Q, R> {
       const stillRunning = (this.running.get(job.owner) ?? 1) - 1;
       if (stillRunning <= 0) this.running.delete(job.owner);
       else this.running.set(job.owner, stillRunning);
-      this.charge(job.owner, (Date.now() - startedAt) / 1000);
+      // The moment a fresh child needs to start is the pool's cost, not the
+      // job's: after another caller's timeout killed the child, a tiny job
+      // would otherwise be charged a second for the restart.
+      const used =
+        (Date.now() - startedAt) / 1000 - (fresh ? START_UP_SECONDS : 0);
+      this.charge(job.owner, Math.max(0, used));
       if (result.kind === "timeout" || result.kind === "crashed") {
         this.punish(job.owner);
       }
