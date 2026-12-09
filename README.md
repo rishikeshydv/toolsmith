@@ -87,6 +87,39 @@ Python parsing runs in a separate service (`importer-python/`, FastAPI on port 8
 | `IMPORTER_URL` | `http://localhost:8081` | Where the app finds the importer service |
 | `IMPORTER_TOKEN` | unset | If set on **both** sides, the importer requires `Authorization: Bearer <token>` |
 
+### Building tools, secrets and auth (M3)
+
+On a server's page you can add a tool with a form (no JSON), edit one, drag tools in from the **Library** (tools on your other servers; they are copied), remove and restore tools, and import. On a tool's page you can edit it (each save is a new version), **revert** to any earlier version (this adds a new version with the old content; history is never rewritten), and **Try it** with real arguments. Tips appear as you type when a tool is likely to be hard for a model to use (placeholder description, untyped inputs, a throwaway name, no base URL); they never block saving.
+
+**Secrets** (the link on the dashboard and server pages) hold the credentials your tools use: API key (in a header or the query string), bearer token, or basic auth. A tool picks one by name; the tool stores only `secret:<name>`. Values are encrypted with AES-256-GCM, are never shown again, and are scrubbed from any upstream response. A secret that a tool uses cannot be deleted, and values must be at least 8 characters.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `VAULT_MASTER_KEY` | none (see note) | 32 random bytes, base64: `openssl rand -base64 32`. **Required** whenever data is kept on disk or in Postgres. With the throwaway in-memory dev database a temporary key is made and a warning is printed |
+| `ALLOW_PRIVATE_UPSTREAMS` | unset | Set to `1` to let tools call private and loopback addresses. Off by default, so a tool cannot be pointed at internal services or cloud metadata. Only for local development and tests |
+
+| Call | What it does |
+| --- | --- |
+| `GET/POST /api/v1/workspaces/{id}/secrets` | List (names, types, usage; never values) or create a secret: `{"name": "github", "secret": {"type": "bearer", "token": "..."}}`. Types: `apiKey` (`name`, `in`: `header`/`query`, `value`), `bearer` (`token`), `basic` (`username`, `password`) |
+| `PUT/DELETE /api/v1/workspaces/{id}/secrets/{name}` | Replace a value (tools keep pointing at the name) or delete (refused while a tool uses it) |
+| `GET /api/v1/workspaces/{id}/tools` | The library: every active tool in the workspace |
+| `POST /api/v1/servers/{id}/tools/copy` | `{"fromToolId": "...", "name": "optional"}` copies a library tool onto this server |
+| `GET /api/v1/servers/{id}/tools/removed` | Removed tools that can be restored |
+| `DELETE /api/v1/tools/{id}` / `POST /api/v1/tools/{id}/restore` | Remove a tool (soft) / bring it back |
+| `POST /api/v1/tools/{id}/revert` | `{"version": 1}` adds a new version holding that version's content |
+| `POST /api/v1/tools/{id}/call` | `{"arguments": {...}}` runs the tool once and returns `status`, `body`, `requestUrl` (credentials removed) |
+
+Tool responses also carry `warnings` (the same tips the editor shows). A hand-built REST tool has a `source` of kind `rest` (`method`, `path`, `serverUrl`, `parameters`: which inputs go in the path or query, `bodyProperty`, `bodyContentType`). Python tools cannot be called yet; the sandbox comes in M4.
+
+### Checks for M3
+
+```bash
+make test                              # includes the M3 tests (vault, auth types, leak search, builder, revert)
+scripts/test_M3_walkthrough.sh         # starts its own app and test API; 47 checks over real HTTP,
+                                       # including a search of the database files on disk for planted secrets
+node scripts/test-upstream.mjs 4010    # the test API by itself, if you want to try a tool by hand
+```
+
 ### Checks for M2
 
 ```bash

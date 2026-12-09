@@ -161,7 +161,7 @@ export const appRouter = t.router({
           name: input.name,
         }),
       ),
-    call: procedure
+    invoke: procedure
       .input(
         z.object({
           toolId: z.string(),

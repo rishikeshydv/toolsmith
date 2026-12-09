@@ -30,7 +30,7 @@ export default function ToolPage() {
   const revert = trpc.tool.revert.useMutation({ onSuccess: refresh });
   const remove = trpc.tool.remove.useMutation({ onSuccess: refresh });
   const restore = trpc.tool.restore.useMutation({ onSuccess: refresh });
-  const call = trpc.tool.call.useMutation();
+  const call = trpc.tool.invoke.useMutation();
 
   const [args, setArgs] = useState("{}");
   const [argsError, setArgsError] = useState("");

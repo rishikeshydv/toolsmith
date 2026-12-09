@@ -76,6 +76,22 @@ The verifier (`docs/verification/M2-1.md`) failed M2-D2, D3 and D4. What changed
 - **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
 - **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.
 
+## M3 (decided while building)
+
+- **Vault: AES-256-GCM, key from `VAULT_MASTER_KEY`; the secret's workspace and name are bound into the encryption** — a stored value copied onto another secret fails to open. The key is required when data lives on disk or in Postgres, and a temporary one is made only for the throwaway in-memory dev database.
+- **No endpoint returns a secret's value, ever; there is no "reveal"** — a lost credential is replaced, not read back.
+- **Credentials must be at least 8 characters and header-safe (printable, no spaces or line breaks)** — blocks header-injection and keeps scrubbing from mangling ordinary text.
+- **Upstream responses are scrubbed of the credential (raw, URL-encoded and, for basic auth, base64 forms) and the reported URL hides an API key in the query string** — an upstream that echoes its headers cannot leak a secret through a tool call.
+- **A REST executor was built in M3, earlier than the plan's M4 "direct mode"** — M3-D2 requires each auth type to work against a real API, and nothing can prove that without a call. `POST /api/v1/tools/{id}/call` is its minimal surface; M4 extends it with traces.
+- **Calls to private, loopback and link-local addresses are blocked unless `ALLOW_PRIVATE_UPSTREAMS=1`, checked when the connection is made** — an attacker cannot pass a name check and then repoint the name at an internal address. Redirects are reported, not followed; responses are capped at 1 MB; the timeout is 30 s.
+- **A tool can only use a secret that exists in its own workspace, and a secret in use (even by a removed tool) cannot be deleted** — no dangling references.
+- **Removing a tool is a soft delete (`removed_at`), restorable, and its name becomes reusable; restoring checks the name and secret are still available** — "can be reverted" applies to removal too. Removal and restore are not new versions, because the content does not change.
+- **Revert adds a new version copying the old content** — history is append-only, so a revert can itself be reverted.
+- **The library is every active tool in the workspace; "dragging onto a server" copies it (a Python tool brings its file)** — copying keeps servers independent. A name clash offers a rename on the spot. Copies are only allowed inside one workspace.
+- **Weak-tool tips are advice, never errors** — same shared function in the editor (live) and the API.
+- **The form never asks for JSON, except an escape hatch per input for complex schemas, and editing a tool through the form is lossless** (tested on every fixture tool) — a tool the user did not touch does not change.
+- **A tRPC procedure must not be called `call`** — tRPC reserves it and the whole router fails to load; it is `invoke`. Found by using the real UI, and now covered by a test that loads the router.
+
 ## OD-3, OD-4, OD-5 (decided by the owner, 2026-12-09)
 
 - **OD-3: Try Chat supports two Claude models (Sonnet 5.5 and Haiku 5.5)** — one provider and one API key keeps M4 simple; it does not prove cross-vendor behaviour, which is a known limit of the MVP.
