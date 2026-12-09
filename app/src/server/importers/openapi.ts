@@ -26,7 +26,7 @@ type Method = (typeof METHODS)[number];
 /** Stops a spec whose $refs fan out exponentially from filling memory. */
 const MAX_EXPANDED_NODES = 20_000;
 /** Node visits allowed across a whole import, so many operations that each expand a big schema cannot add up to minutes. */
-const MAX_TOTAL_EXPANDED_NODES = 10_000_000;
+const MAX_TOTAL_EXPANDED_NODES = 5_000_000;
 
 const isObject = (v: unknown): v is Json =>
   typeof v === "object" && v !== null && !Array.isArray(v);
