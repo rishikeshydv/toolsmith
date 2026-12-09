@@ -1,0 +1,55 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 0;
+  color: #1a1a1a;
+  background: #fafafa;
+}
+main {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+h1,
+h2 {
+  margin: 0 0 12px;
+}
+form {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 20px;
+}
+input,
+textarea,
+button,
+select {
+  font: inherit;
+  padding: 8px;
+}
+textarea {
+  font-family: ui-monospace, monospace;
+  min-height: 260px;
+}
+button {
+  cursor: pointer;
+  width: fit-content;
+}
+.error {
+  color: #b00020;
+  white-space: pre-wrap;
+}
+.card {
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: #fff;
+}
+.muted {
+  color: #666;
+  font-size: 0.9em;
+}
+nav {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 20px;
+}

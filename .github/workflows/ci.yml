@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: gateway/go.mod
+      - uses: astral-sh/setup-uv@v5
+      - run: make install
+      - run: make lint
+      - run: make test
+      - name: Production build of the app
+        run: pnpm --dir app build
+
+  # Runs only on main, and only once the AWS settings below exist (see
+  # docs/handoff/M1.md). Until then the job is skipped, not failed.
+  deploy-staging:
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.AWS_STAGING_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # lets GitHub prove its identity to AWS, so no stored keys
+      contents: read
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      ECS_CLUSTER: ${{ vars.ECS_STAGING_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_STAGING_SERVICE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_STAGING_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push the app image
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/$ECR_REPOSITORY:${{ github.sha }}"
+          docker build -t "$IMAGE" app
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Roll the staging service onto the new image
+        run: |
+          # The task definition must already exist; this registers a copy
+          # that points at the new image and updates the service to use it.
+          TASK_DEF=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          aws ecs describe-task-definition --task-definition "$TASK_DEF" --query taskDefinition \
+            | jq --arg image "$IMAGE" \
+                'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy)
+                 | .containerDefinitions[0].image = $image' > taskdef.json
+          NEW=$(aws ecs register-task-definition --cli-input-json file://taskdef.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$NEW"
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"

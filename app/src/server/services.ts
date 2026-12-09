@@ -1,0 +1,289 @@
+import { randomUUID } from "node:crypto";
+import { and, asc, desc, eq } from "drizzle-orm";
+import { z } from "zod";
+import {
+  toolDefinitionSchema,
+  type ToolDefinition,
+} from "../shared/tool-definition";
+import type { Db } from "./db";
+import { schema } from "./db";
+import { AppError, notFound, type Issue } from "./errors";
+
+const { member, servers, toolVersions, tools } = schema;
+
+/** Who is calling. Every service function checks this user's workspace membership. */
+export interface Caller {
+  userId: string;
+}
+
+const serverNameSchema = z.object({
+  name: z.string().trim().min(1, "name is required").max(100),
+});
+
+function parseOrThrow<T extends z.ZodType>(
+  zodSchema: T,
+  input: unknown,
+): z.infer<T> {
+  const result = zodSchema.safeParse(input);
+  if (result.success) return result.data;
+  const issues: Issue[] = result.error.issues.map((i) => ({
+    path: i.path.join("."),
+    message: i.message,
+  }));
+  const summary = issues
+    .map((i) => (i.path ? `${i.path}: ${i.message}` : i.message))
+    .join("; ");
+  throw new AppError(400, "invalid_input", summary, issues);
+}
+
+async function assertMember(db: Db, caller: Caller, workspaceId: string) {
+  const [row] = await db
+    .select({ id: member.id })
+    .from(member)
+    .where(
+      and(
+        eq(member.organizationId, workspaceId),
+        eq(member.userId, caller.userId),
+      ),
+    );
+  // Same answer as "does not exist", so outsiders learn nothing.
+  if (!row) throw notFound("workspace");
+}
+
+async function loadServer(db: Db, caller: Caller, serverId: string) {
+  const [server] = await db
+    .select()
+    .from(servers)
+    .where(eq(servers.id, serverId));
+  if (!server) throw notFound("server");
+  try {
+    await assertMember(db, caller, server.workspaceId);
+  } catch {
+    throw notFound("server");
+  }
+  return server;
+}
+
+async function loadTool(db: Db, caller: Caller, toolId: string) {
+  const [tool] = await db.select().from(tools).where(eq(tools.id, toolId));
+  if (!tool) throw notFound("tool");
+  await loadServer(db, caller, tool.serverId).catch(() => {
+    throw notFound("tool");
+  });
+  return tool;
+}
+
+// --- Servers ---
+
+export async function createServer(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+  input: unknown,
+) {
+  await assertMember(db, caller, workspaceId);
+  const { name } = parseOrThrow(serverNameSchema, input);
+  const [created] = await db
+    .insert(servers)
+    .values({ id: randomUUID(), workspaceId, name })
+    .returning();
+  return created!;
+}
+
+export async function listServers(db: Db, caller: Caller, workspaceId: string) {
+  await assertMember(db, caller, workspaceId);
+  return db
+    .select()
+    .from(servers)
+    .where(eq(servers.workspaceId, workspaceId))
+    .orderBy(asc(servers.createdAt));
+}
+
+export async function getServer(db: Db, caller: Caller, serverId: string) {
+  return loadServer(db, caller, serverId);
+}
+
+// --- Tools ---
+
+export interface ToolRecord {
+  id: string;
+  serverId: string;
+  version: number;
+  definition: ToolDefinition;
+  createdAt: Date;
+}
+
+async function readVersion(
+  db: Db,
+  tool: typeof tools.$inferSelect,
+  version: number,
+): Promise<ToolRecord> {
+  const [row] = await db
+    .select()
+    .from(toolVersions)
+    .where(
+      and(eq(toolVersions.toolId, tool.id), eq(toolVersions.version, version)),
+    );
+  if (!row) throw notFound("tool version");
+  return {
+    id: tool.id,
+    serverId: tool.serverId,
+    version: row.version,
+    definition: row.definition as ToolDefinition,
+    createdAt: row.createdAt,
+  };
+}
+
+function nameTaken(name: string) {
+  return new AppError(
+    409,
+    "name_taken",
+    `a tool named '${name}' already exists on this server`,
+    [{ path: "name", message: "must be unique within a server" }],
+  );
+}
+
+export async function createTool(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+  input: unknown,
+): Promise<ToolRecord> {
+  await loadServer(db, caller, serverId);
+  const definition = parseOrThrow(toolDefinitionSchema, input);
+
+  return db.transaction(async (tx) => {
+    const [clash] = await tx
+      .select({ id: tools.id })
+      .from(tools)
+      .where(
+        and(eq(tools.serverId, serverId), eq(tools.name, definition.name)),
+      );
+    if (clash) throw nameTaken(definition.name);
+
+    const toolId = randomUUID();
+    await tx.insert(tools).values({
+      id: toolId,
+      serverId,
+      name: definition.name,
+      currentVersion: 1,
+    });
+    const [row] = await tx
+      .insert(toolVersions)
+      .values({
+        id: randomUUID(),
+        toolId,
+        version: 1,
+        definition,
+        createdBy: caller.userId,
+      })
+      .returning();
+    return {
+      id: toolId,
+      serverId,
+      version: 1,
+      definition,
+      createdAt: row!.createdAt,
+    };
+  });
+}
+
+export async function updateTool(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+  input: unknown,
+): Promise<ToolRecord> {
+  await loadTool(db, caller, toolId);
+  const definition = parseOrThrow(toolDefinitionSchema, input);
+
+  return db.transaction(async (tx) => {
+    // Lock the row so two simultaneous saves get version n+1 and n+2, not two n+1s.
+    const [tool] = await tx
+      .select()
+      .from(tools)
+      .where(eq(tools.id, toolId))
+      .for("update");
+    if (!tool) throw notFound("tool");
+
+    if (definition.name !== tool.name) {
+      const [clash] = await tx
+        .select({ id: tools.id })
+        .from(tools)
+        .where(
+          and(
+            eq(tools.serverId, tool.serverId),
+            eq(tools.name, definition.name),
+          ),
+        );
+      if (clash) throw nameTaken(definition.name);
+    }
+
+    const version = tool.currentVersion + 1;
+    const [row] = await tx
+      .insert(toolVersions)
+      .values({
+        id: randomUUID(),
+        toolId,
+        version,
+        definition,
+        createdBy: caller.userId,
+      })
+      .returning();
+    await tx
+      .update(tools)
+      .set({ name: definition.name, currentVersion: version })
+      .where(eq(tools.id, toolId));
+    return {
+      id: toolId,
+      serverId: tool.serverId,
+      version,
+      definition,
+      createdAt: row!.createdAt,
+    };
+  });
+}
+
+export async function getTool(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+  version?: number,
+): Promise<ToolRecord> {
+  const tool = await loadTool(db, caller, toolId);
+  return readVersion(db, tool, version ?? tool.currentVersion);
+}
+
+export async function listTools(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+): Promise<ToolRecord[]> {
+  await loadServer(db, caller, serverId);
+  const rows = await db
+    .select()
+    .from(tools)
+    .where(eq(tools.serverId, serverId))
+    .orderBy(asc(tools.createdAt));
+  return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
+}
+
+export async function listToolVersions(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+): Promise<ToolRecord[]> {
+  const tool = await loadTool(db, caller, toolId);
+  const rows = await db
+    .select()
+    .from(toolVersions)
+    .where(eq(toolVersions.toolId, tool.id))
+    .orderBy(desc(toolVersions.version));
+  return rows.map((r) => ({
+    id: tool.id,
+    serverId: tool.serverId,
+    version: r.version,
+    definition: r.definition as ToolDefinition,
+    createdAt: r.createdAt,
+  }));
+}

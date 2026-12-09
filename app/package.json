@@ -3,8 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@11.22.0",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "next dev",
+    "build": "next build",
+    "start": "node .next/standalone/server.js",
+    "db:generate": "drizzle-kit generate",
     "test": "vitest run",
     "lint": "eslint src tests && prettier --check .",
     "format": "prettier --write .",
@@ -12,11 +16,31 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "drizzle-kit": "^0.31.11",
     "eslint": "^9.0.0",
     "prettier": "^3.3.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.0.0",
     "vitest": "^2.1.0"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.2",
+    "@tanstack/react-query": "^5.108.6",
+    "@trpc/client": "^11.36.7",
+    "@trpc/react-query": "^11.28.5",
+    "@trpc/server": "^11.36.7",
+    "ajv": "^8.20.0",
+    "better-auth": "^1.7.30",
+    "drizzle-orm": "^0.45.4",
+    "next": "^16.5.1",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
   }
 }

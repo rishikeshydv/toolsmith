@@ -37,3 +37,8 @@ __pycache__/
 # Tooling
 .serena/
 .claude/worktrees/
+
+# Next.js
+.next/
+next-env.d.ts
+*.tsbuildinfo

@@ -1,0 +1,52 @@
+import { callerFrom, getEnv } from "./context";
+import { AppError } from "./errors";
+import type { Caller } from "./services";
+import type { Auth } from "./auth";
+import type { Db } from "./db";
+
+interface RestContext {
+  db: Db;
+  auth: Auth;
+  caller: Caller;
+  request: Request;
+  /** Parsed JSON body, or undefined when the request has none. */
+  body: unknown;
+}
+
+/**
+ * Wraps a REST handler: checks the session, parses the JSON body, and turns
+ * errors into `{ "error": { code, message, issues } }` with the right status.
+ */
+export async function handle(
+  request: Request,
+  run: (ctx: RestContext) => Promise<unknown>,
+  successStatus = 200,
+): Promise<Response> {
+  try {
+    const caller = await callerFrom(request.headers);
+    const { db, auth } = await getEnv();
+    let body: unknown;
+    if (request.method === "POST" || request.method === "PUT") {
+      try {
+        body = await request.json();
+      } catch {
+        throw new AppError(
+          400,
+          "invalid_json",
+          "request body must be valid JSON",
+        );
+      }
+    }
+    const result = await run({ db, auth, caller, request, body });
+    return Response.json(result, { status: successStatus });
+  } catch (e) {
+    if (e instanceof AppError) {
+      return Response.json(e.toJSON(), { status: e.status });
+    }
+    console.error(e);
+    return Response.json(
+      { error: { code: "internal", message: "internal error", issues: [] } },
+      { status: 500 },
+    );
+  }
+}
