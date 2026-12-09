@@ -16,6 +16,7 @@ const CODES = {
   401: "UNAUTHORIZED",
   404: "NOT_FOUND",
   409: "CONFLICT",
+  502: "BAD_GATEWAY",
 } as const;
 
 /** Keeps the service layer's clear messages when an error crosses tRPC. */

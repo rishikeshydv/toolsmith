@@ -9,7 +9,10 @@ import { createServer, importTools, listTools } from "../src/server/services";
 import { makeEnv } from "./helpers";
 
 const fixture = (name: string) =>
-  readFileSync(path.resolve(process.cwd(), "../fixtures/openapi", name), "utf8");
+  readFileSync(
+    path.resolve(process.cwd(), "../fixtures/openapi", name),
+    "utf8",
+  );
 
 let env: Awaited<ReturnType<typeof makeEnv>>;
 
@@ -19,12 +22,17 @@ beforeAll(async () => {
 
 async function newServer(label: string) {
   const user = await env.signUpWithWorkspace(label);
-  const server = await createServer(env.db, user.caller, user.workspaceId, { name: "S" });
+  const server = await createServer(env.db, user.caller, user.workspaceId, {
+    name: "S",
+  });
   return { ...user, server };
 }
 
 async function files(serverId: string) {
-  return env.db.select().from(schema.serverFiles).where(eq(schema.serverFiles.serverId, serverId));
+  return env.db
+    .select()
+    .from(schema.serverFiles)
+    .where(eq(schema.serverFiles.serverId, serverId));
 }
 
 describe("M2 saving an import", () => {
@@ -33,12 +41,20 @@ describe("M2 saving an import", () => {
     const parsed = parseOpenApi(fixture("petstore.yaml"));
     const report = await importTools(env.db, a.caller, a.server.id, parsed);
 
-    expect(report.created.map((c) => c.name).sort()).toEqual(["createPets", "listPets", "showPetById"]);
+    expect(report.created.map((c) => c.name).sort()).toEqual([
+      "createPets",
+      "listPets",
+      "showPetById",
+    ]);
     expect(report.skipped).toEqual([]);
 
     const saved = await listTools(env.db, a.caller, a.server.id);
     expect(saved).toHaveLength(3);
-    expect(saved.every((t) => t.version === 1 && t.definition.source?.kind === "openapi")).toBe(true);
+    expect(
+      saved.every(
+        (t) => t.version === 1 && t.definition.source?.kind === "openapi",
+      ),
+    ).toBe(true);
   });
 
   test("test_M2_D4_reimport_skips_existing_names_and_says_why", async () => {
@@ -48,8 +64,14 @@ describe("M2 saving an import", () => {
     const again = await importTools(env.db, b.caller, b.server.id, parsed);
 
     expect(again.created).toEqual([]);
-    expect(again.skipped.map((s) => s.item).sort()).toEqual(["createPets", "listPets", "showPetById"]);
-    expect(again.skipped.every((s) => s.reason.includes("already exists"))).toBe(true);
+    expect(again.skipped.map((s) => s.item).sort()).toEqual([
+      "createPets",
+      "listPets",
+      "showPetById",
+    ]);
+    expect(
+      again.skipped.every((s) => s.reason.includes("already exists")),
+    ).toBe(true);
     expect(await listTools(env.db, b.caller, b.server.id)).toHaveLength(3);
   });
 
@@ -64,7 +86,9 @@ describe("M2 saving an import", () => {
 
   test("test_M2_D3_invalid_spec_leaves_the_server_untouched", async () => {
     const d = await newServer("imp-d");
-    expect(() => parseOpenApi("openapi: 3.0.0\npaths:\n  /a:\n   get: [unclosed\n")).toThrow(AppError);
+    expect(() =>
+      parseOpenApi("openapi: 3.0.0\npaths:\n  /a:\n   get: [unclosed\n"),
+    ).toThrow(AppError);
     // The parse failed before saving, so there is nothing to save.
     expect(await listTools(env.db, d.caller, d.server.id)).toEqual([]);
   });

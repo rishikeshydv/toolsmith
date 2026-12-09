@@ -46,3 +46,17 @@ One line of reasoning per decision. Open decisions are tracked in MILESTONES.md.
 - **Tool definition gains an optional `source` object** (kind, and for OpenAPI the method, path and server URL; for Python the file and function) — without it an imported tool would forget how to reach its upstream or where its code is. Credentials are still never stored.
 - **Imports are all-or-nothing** — everything is parsed and validated first, then saved in one database transaction; any invalid file or spec saves nothing.
 - **Name clash with an existing tool on the server: the incoming tool is skipped and listed in the report** — an import never overwrites a tool someone may have edited.
+
+## M2 details (decided while building)
+
+- **A Python function is "typed" when every parameter has a type hint; the return hint is not required** — the input schema needs only the parameters, so requiring a return hint would skip useful tools for no gain.
+- **Only top-level `def`/`async def` become tools; methods and functions inside `if`/`try`/`with`/loops are skipped and listed** — their real signature or availability cannot be known without running the file.
+- **Public means no leading underscore, unless the file has a literal `__all__`, in which case `__all__` decides** — follows how Python itself defines a module's public names.
+- **`bytes`, user-defined classes, dataclasses and callables are unsupported types, so those functions are skipped with the type named** — there is no honest JSON form for them yet.
+- **A function with no docstring still becomes a tool with the description "Calls <name>." plus a warning** — M3-T4 is where weak tools get flagged while editing.
+- **A repeated tool name across files: the first one wins and later ones are skipped with a reason** — renaming silently would hide which file a tool came from.
+- **Repo import is all-or-nothing like uploads: one file with a syntax error fails the whole import, listing every bad file** — use the optional `path` folder to avoid files you do not want read.
+- **Repo downloads come only from `codeload.github.com`, with redirects refused, a 25 MB download cap, a 200 MB unpacked cap, 200 files, 1 MB per file; archive contents are read in memory and never written to disk or executed** — keeps the importer from being turned into a request-forwarding or disk-filling service.
+- **The app never trusts the importer's reply: every definition is re-validated with the app's own tool rules, and each tool must point at a file the importer returned** — a faulty or compromised importer cannot store tools the rules would reject.
+- **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
+- **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.

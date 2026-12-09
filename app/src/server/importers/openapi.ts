@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
 import {
   toolDefinitionSchema,
@@ -94,7 +95,9 @@ class RefResolver {
       if (target === undefined) {
         throw new SkipOperation(`$ref points at nothing: ${ref}`);
       }
-      const { $ref: _ignored, ...siblings } = node;
+      const siblings = Object.fromEntries(
+        Object.entries(node).filter(([key]) => key !== "$ref"),
+      );
       const resolved = this.resolve(target, [...stack, ref], at);
       return isObject(resolved) && Object.keys(siblings).length > 0
         ? { ...resolved, ...(this.resolve(siblings, stack, at) as Json) }
@@ -138,10 +141,19 @@ function normalizeSchema(node: unknown): unknown {
   return out;
 }
 
+const MAX_NAME = 64;
+
+/**
+ * Makes a valid tool name. A name over 64 characters keeps its first 55 and
+ * ends with a short hash of the whole name, so two long names that share a
+ * prefix stay different, and the same spec always yields the same names.
+ */
 function safeName(raw: string): string {
   let name = raw.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
   if (!/^[a-zA-Z]/.test(name)) name = `op_${name}`;
-  return name.slice(0, 64);
+  if (name.length <= MAX_NAME) return name;
+  const hash = createHash("sha1").update(name).digest("hex").slice(0, 8);
+  return `${name.slice(0, MAX_NAME - 9)}_${hash}`;
 }
 
 function fillServerVariables(server: Json): string {
@@ -174,7 +186,10 @@ interface Param {
 export function parseOpenApi(content: string): ParsedImport {
   const root = parseText(content);
   if (!isObject(root)) {
-    throw invalid("the document must be a mapping (an OpenAPI object)", "document");
+    throw invalid(
+      "the document must be a mapping (an OpenAPI object)",
+      "document",
+    );
   }
   if ("swagger" in root) {
     throw invalid(
@@ -208,7 +223,8 @@ export function parseOpenApi(content: string): ParsedImport {
   for (const name of Object.keys(webhooks)) {
     skipped.push({
       item: `webhook ${name}`,
-      reason: "webhooks are sent by the API to you; there is nothing for an agent to call",
+      reason:
+        "webhooks are sent by the API to you; there is nothing for an agent to call",
     });
   }
 
@@ -233,12 +249,30 @@ export function parseOpenApi(content: string): ParsedImport {
       if (operation === undefined) continue;
       const label = `${method.toUpperCase()} ${path}`;
       if (!isObject(operation)) {
-        throw invalid("an operation must be a mapping", `paths.${path}.${method}`);
+        throw invalid(
+          "an operation must be a mapping",
+          `paths.${path}.${method}`,
+        );
       }
       try {
         refs.startOperation();
-        const built = buildTool(refs, root, rawItem, operation, method, path, usedNames, warnings);
-        if (Array.isArray(operation["security"]) ? operation["security"].length : Array.isArray(root["security"]) ? root["security"].length : 0) {
+        const built = buildTool(
+          refs,
+          root,
+          rawItem,
+          operation,
+          method,
+          path,
+          usedNames,
+          warnings,
+        );
+        if (
+          Array.isArray(operation["security"])
+            ? operation["security"].length
+            : Array.isArray(root["security"])
+              ? root["security"].length
+              : 0
+        ) {
           securedOperations += 1;
         }
         const checked = toolDefinitionSchema.safeParse(built);
@@ -286,10 +320,15 @@ function buildTool(
       : `${method}_${path}`,
   );
   if (usedNames.has(name)) {
+    // Leave room for the suffix so the result stays within 64 characters.
+    const withSuffix = (n: number) =>
+      `${name.slice(0, MAX_NAME - `_${n}`.length)}_${n}`;
     let n = 2;
-    while (usedNames.has(`${name}_${n}`)) n += 1;
-    warnings.push(`${method.toUpperCase()} ${path}: name '${name}' was already used; renamed to '${name}_${n}'`);
-    name = `${name}_${n}`;
+    while (usedNames.has(withSuffix(n))) n += 1;
+    warnings.push(
+      `${method.toUpperCase()} ${path}: name '${name}' was already used; renamed to '${withSuffix(n)}'`,
+    );
+    name = withSuffix(n);
   }
 
   const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
@@ -319,19 +358,29 @@ function buildTool(
     if (seen.has(key)) continue; // the operation's own definition wins
     seen.add(key);
     if (where !== "path" && where !== "query") {
-      warnings.push(`${name}: ${String(where)} parameter '${p["name"]}' is not exposed as tool input`);
+      warnings.push(
+        `${name}: ${String(where)} parameter '${p["name"]}' is not exposed as tool input`,
+      );
       continue;
     }
     let schema: unknown = p["schema"];
     if (schema === undefined && isObject(p["content"])) {
-      schema = Object.values(p["content"]).map((m) => (isObject(m) ? m["schema"] : undefined)).find((s) => s !== undefined);
+      schema = Object.values(p["content"])
+        .map((m) => (isObject(m) ? m["schema"] : undefined))
+        .find((s) => s !== undefined);
     }
     if (schema === undefined) {
-      warnings.push(`${name}: parameter '${p["name"]}' has no schema; accepted as any value`);
+      warnings.push(
+        `${name}: parameter '${p["name"]}' has no schema; accepted as any value`,
+      );
       schema = {};
     }
     schema = normalizeSchema(schema);
-    if (isObject(schema) && typeof p["description"] === "string" && schema["description"] === undefined) {
+    if (
+      isObject(schema) &&
+      typeof p["description"] === "string" &&
+      schema["description"] === undefined
+    ) {
       schema = { ...schema, description: p["description"] };
     }
     params.push({
@@ -348,7 +397,9 @@ function buildTool(
   const keptParams: Param[] = [];
   for (const p of params) {
     if (seenNames.has(p.name)) {
-      warnings.push(`${name}: ${p.in} parameter '${p.name}' has the same name as another input and was dropped`);
+      warnings.push(
+        `${name}: ${p.in} parameter '${p.name}' has the same name as another input and was dropped`,
+      );
       continue;
     }
     seenNames.add(p.name);
@@ -360,12 +411,18 @@ function buildTool(
   // Request body: prefer JSON; otherwise take whatever content type is declared.
   let bodyProperty: string | null = null;
   let bodyContentType: string | null = null;
-  const body = operation["requestBody"] === undefined ? undefined : refs.resolve(operation["requestBody"]);
+  const body =
+    operation["requestBody"] === undefined
+      ? undefined
+      : refs.resolve(operation["requestBody"]);
   if (isObject(body) && isObject(body["content"])) {
     const types = Object.keys(body["content"]);
     bodyContentType = types.find((t) => /json/i.test(t)) ?? types[0] ?? null;
-    const media = bodyContentType ? (body["content"] as Json)[bodyContentType] : undefined;
-    const schema = isObject(media) && media["schema"] !== undefined ? media["schema"] : {};
+    const media = bodyContentType
+      ? (body["content"] as Json)[bodyContentType]
+      : undefined;
+    const schema =
+      isObject(media) && media["schema"] !== undefined ? media["schema"] : {};
     bodyProperty = seenNames.has("body") ? "request_body" : "body";
     properties[bodyProperty] = normalizeSchema(schema);
     if (body["required"] === true) required.push(bodyProperty);
@@ -385,7 +442,11 @@ function buildTool(
       kind: "openapi",
       method,
       path,
-      serverUrl: pickServerUrl(operation["servers"], pathItem["servers"], root["servers"]),
+      serverUrl: pickServerUrl(
+        operation["servers"],
+        pathItem["servers"],
+        root["servers"],
+      ),
       parameters: keptParams.map((p) => ({ name: p.name, in: p.in })),
       bodyProperty,
       bodyContentType,

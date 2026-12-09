@@ -291,14 +291,22 @@ export async function importTools(
         .select()
         .from(serverFiles)
         .where(
-          and(eq(serverFiles.serverId, serverId), eq(serverFiles.path, file.path)),
+          and(
+            eq(serverFiles.serverId, serverId),
+            eq(serverFiles.path, file.path),
+          ),
         );
       if (existing && existing.content !== file.content) {
         throw new AppError(
           409,
           "file_changed",
           `${file.path} already exists on this server with different content; nothing was imported`,
-          [{ path: file.path, message: "already exists with different content" }],
+          [
+            {
+              path: file.path,
+              message: "already exists with different content",
+            },
+          ],
         );
       }
       if (!existing) {

@@ -66,6 +66,35 @@ Sign up and sign in with `POST /api/auth/sign-up/email` and `POST /api/auth/sign
 
 A tool definition has `name`, `description`, `inputSchema` (JSON Schema with `"type": "object"`), `executionType` (`rest` or `python`) and `authRef` (`null` or a vault reference like `secret:my-key`).
 
+### Importing tools (M2)
+
+On a server's page, use **Import tools**, or call the API. Every import is all-or-nothing: if any part is invalid, nothing is saved. The reply is a report: `created` (name and id), `skipped` (item and reason) and `warnings`.
+
+| Call | Body | Notes |
+| --- | --- | --- |
+| `POST /api/v1/servers/{id}/imports/openapi` | `{"content": "<spec as JSON or YAML text>"}` | OpenAPI 3.x. One tool per operation (path + method). Swagger 2.0 is refused with a message |
+| `POST /api/v1/servers/{id}/imports/python` | `{"files": [{"path": "utils.py", "content": "..."}]}` | Public, typed top-level functions become tools. Code is read with `ast` and never run |
+| `POST /api/v1/servers/{id}/imports/python-repo` | `{"url": "https://github.com/owner/repo", "path": "src/"}` | Public GitHub repos only; `path` is an optional folder. Point it at your source folder, otherwise a `tests/` folder becomes tools too |
+
+A Python function becomes a tool when it is a public top-level function (no leading underscore, or listed in `__all__`) and **every parameter has a type hint** that maps to JSON Schema (`int`, `float`, `str`, `bool`, lists, dicts with string keys, `X | None`, `Literal`, dates, paths). Methods, `*args`/`**kwargs`, `bytes` and user-defined classes are skipped, each with its reason in the report. Parameter descriptions come from a Google-style `Args:` section.
+
+An OpenAPI tool's input is its path and query parameters plus the request body under `body`. Header and cookie parameters are not exposed, and upstream authentication is not imported (see M3).
+
+Python parsing runs in a separate service (`importer-python/`, FastAPI on port 8081), which `make dev` starts. It has no user accounts, so keep it reachable only by the app.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `IMPORTER_URL` | `http://localhost:8081` | Where the app finds the importer service |
+| `IMPORTER_TOKEN` | unset | If set on **both** sides, the importer requires `Authorization: Bearer <token>` |
+
+### Checks for M2
+
+```bash
+make test                                  # OpenAPI, Python analyzer, repo fetch and API tests
+scripts/test_M2_import_walkthrough.sh      # real HTTP; start `make dev` first; needs curl and jq
+REPO_URL=https://github.com/owner/repo scripts/test_M2_import_walkthrough.sh   # also tries a live repo
+```
+
 ### Checks for M1
 
 ```bash

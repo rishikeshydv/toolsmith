@@ -1,0 +1,162 @@
+"use client";
+
+import { useState, type ChangeEvent } from "react";
+import type { ImportReport } from "@/server/importers/report";
+
+type Kind = "openapi" | "python" | "python-repo";
+
+interface ApiError {
+  message: string;
+  issues: { path: string; message: string }[];
+}
+
+async function send(serverId: string, kind: Kind, body: unknown) {
+  const response = await fetch(`/api/v1/servers/${serverId}/imports/${kind}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = await response.json();
+  if (!response.ok) throw json.error as ApiError;
+  return json as ImportReport;
+}
+
+export function ImportPanel({
+  serverId,
+  onImported,
+}: {
+  serverId: string;
+  onImported: () => void;
+}) {
+  const [kind, setKind] = useState<Kind>("openapi");
+  const [spec, setSpec] = useState("");
+  const [pyFiles, setPyFiles] = useState<{ path: string; content: string }[]>(
+    [],
+  );
+  const [repoUrl, setRepoUrl] = useState("");
+  const [repoPath, setRepoPath] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [report, setReport] = useState<ImportReport | null>(null);
+
+  async function readSpec(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (file) setSpec(await file.text());
+  }
+
+  async function readPython(e: ChangeEvent<HTMLInputElement>) {
+    const chosen = Array.from(e.target.files ?? []);
+    setPyFiles(
+      await Promise.all(
+        chosen.map(async (f) => ({ path: f.name, content: await f.text() })),
+      ),
+    );
+  }
+
+  async function run() {
+    setBusy(true);
+    setError(null);
+    setReport(null);
+    try {
+      const body =
+        kind === "openapi"
+          ? { content: spec }
+          : kind === "python"
+            ? { files: pyFiles }
+            : { url: repoUrl, path: repoPath };
+      setReport(await send(serverId, kind, body));
+      onImported();
+    } catch (e) {
+      setError(
+        e && typeof e === "object" && "message" in e
+          ? (e as ApiError)
+          : { message: "Import failed", issues: [] },
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <h2>Import tools</h2>
+      <p className="muted">
+        Imports are all-or-nothing: if anything is invalid, nothing is saved.
+      </p>
+      <select value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
+        <option value="openapi">OpenAPI spec (JSON or YAML)</option>
+        <option value="python">Python files</option>
+        <option value="python-repo">Public GitHub repository</option>
+      </select>
+
+      {kind === "openapi" && (
+        <>
+          <input type="file" accept=".json,.yaml,.yml" onChange={readSpec} />
+          <textarea
+            placeholder="…or paste the spec here"
+            value={spec}
+            onChange={(e) => setSpec(e.target.value)}
+          />
+        </>
+      )}
+      {kind === "python" && (
+        <>
+          <input type="file" accept=".py" multiple onChange={readPython} />
+          <p className="muted">{pyFiles.length} file(s) chosen</p>
+        </>
+      )}
+      {kind === "python-repo" && (
+        <form onSubmit={(e) => e.preventDefault()}>
+          <input
+            placeholder="https://github.com/owner/repo"
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+          />
+          <input
+            placeholder="Folder inside the repo (optional), e.g. src/"
+            value={repoPath}
+            onChange={(e) => setRepoPath(e.target.value)}
+          />
+        </form>
+      )}
+      <button onClick={run} disabled={busy}>
+        {busy ? "Importing…" : "Import"}
+      </button>
+
+      {error && (
+        <div className="error">
+          <p>{error.message}</p>
+          {error.issues.map((i, n) => (
+            <div key={n}>
+              {i.path}: {i.message}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {report && (
+        <div className="card">
+          <strong>
+            {report.created.length} tool(s) created, {report.skipped.length}{" "}
+            skipped
+          </strong>
+          {report.created.length > 0 && (
+            <div className="muted">
+              Created: {report.created.map((c) => c.name).join(", ")}
+            </div>
+          )}
+          {report.skipped.map((s, n) => (
+            <div key={n}>
+              <code>{s.item}</code> <span className="muted">{s.reason}</span>
+            </div>
+          ))}
+          {report.warnings.map((w, n) => (
+            <div key={n} className="muted">
+              Note: {w}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

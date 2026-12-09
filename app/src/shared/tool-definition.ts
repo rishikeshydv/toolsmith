@@ -39,7 +39,16 @@ const inputSchema = z
 const sourceSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("openapi"),
-    method: z.enum(["get", "put", "post", "delete", "options", "head", "patch", "trace"]),
+    method: z.enum([
+      "get",
+      "put",
+      "post",
+      "delete",
+      "options",
+      "head",
+      "patch",
+      "trace",
+    ]),
     /** Path template as written in the spec, for example `/pets/{petId}`. */
     path: z.string().startsWith("/"),
     /** Base URL from the spec (server variables filled with their defaults), if any. */

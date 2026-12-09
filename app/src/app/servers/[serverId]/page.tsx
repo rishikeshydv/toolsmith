@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
+import { ImportPanel } from "./import-panel";
 
 const TEMPLATE = JSON.stringify(
   {
@@ -61,6 +62,11 @@ export default function ServerPage() {
           <div className="muted">{t.definition.description}</div>
         </div>
       ))}
+
+      <ImportPanel
+        serverId={serverId}
+        onImported={() => utils.tool.list.invalidate({ serverId })}
+      />
 
       <h2>Add a tool</h2>
       <textarea value={text} onChange={(e) => setText(e.target.value)} />
