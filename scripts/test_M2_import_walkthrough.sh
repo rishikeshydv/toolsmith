@@ -111,7 +111,7 @@ srv4="$(new_server "$tmp/a")"
 r="$(post "$tmp/a" "$srv4" python "$(jq -n '{files: [{path: "m.py", content: "import sys\nmatch sys.platform:\n    case \"linux\":\n        def in_match(x: int) -> int:\n            return x\nclass A:\n    class B:\n        def deep(self) -> None:\n            pass\n"}]}')")"
 check "M2-D4 functions in match blocks and nested-class methods are listed" 2 "$(body "$r" | jq '[.skipped[] | select(.item == "m.py::in_match" or .item == "m.py::A.B.deep")] | length')"
 
-r="$(post "$tmp/a" "$srv2" python "$(jq -n '{files: [{path: "inventory.py", content: "x = 1\n"}]}')")"
+r="$(post "$tmp/a" "$srv2" python "$(jq -n '{files: [{path: "inventory.py", content: "def brand_new_tool(x: int) -> int:\n  return x\n"}]}')")"
 check "M2-D3 changing an already-imported file is refused" 409 "$(code "$r")"
 
 # --- Repo URLs ---

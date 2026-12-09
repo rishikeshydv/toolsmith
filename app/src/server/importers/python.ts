@@ -39,6 +39,17 @@ const unavailable = (detail: string) =>
  * The service reads the code with `ast` and never runs it. Its answer is
  * checked against the app's own tool rules before anything is saved.
  */
+const MAX_TOOL_BYTES = 1024 * 1024;
+const MAX_SKIPPED = 5000;
+const MAX_WARNINGS = 1000;
+
+/** Keeps a report list to `max` entries, ending with a count of the rest. */
+function cap<T>(list: T[], max: number, more: (n: number) => T): T[] {
+  return list.length <= max
+    ? list
+    : [...list.slice(0, max), more(list.length - max)];
+}
+
 /** Python analysis runs in one shared service, so each user gets one at a time and only a few run together. */
 const MAX_PYTHON_PER_USER = 1;
 const MAX_PYTHON_TOTAL = 3;
@@ -166,5 +177,31 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       throw unavailable(`tool ${def.name} does not point at an imported file`);
     }
   }
-  return analysis.data;
+  // Output is bounded: a tool over 1 MB is skipped, and long lists end with a
+  // count of the rest.
+  const definitions = [];
+  const skipped = [...analysis.data.skipped];
+  for (const def of analysis.data.definitions) {
+    if (Buffer.byteLength(JSON.stringify(def)) > MAX_TOOL_BYTES) {
+      skipped.push({
+        item: def.name,
+        reason: "the generated tool is larger than 1 MB",
+      });
+    } else {
+      definitions.push(def);
+    }
+  }
+  return {
+    ...analysis.data,
+    definitions,
+    skipped: cap(skipped, MAX_SKIPPED, (n) => ({
+      item: "more",
+      reason: `and ${n} more skipped items`,
+    })),
+    warnings: cap(
+      analysis.data.warnings,
+      MAX_WARNINGS,
+      (n) => `and ${n} more warnings`,
+    ),
+  };
 }

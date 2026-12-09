@@ -159,6 +159,11 @@ export class ProcessPool<Q, R> {
     return entry.score * 0.5 ** ((Date.now() - entry.at) / 60_000);
   }
 
+  /** Counts a failure against a caller (used for failures the pool itself cannot see). */
+  penalize(owner: string) {
+    this.punish(owner);
+  }
+
   private punish(owner: string) {
     if (this.penalties.size > 10_000) this.penalties.clear();
     this.penalties.set(owner, {

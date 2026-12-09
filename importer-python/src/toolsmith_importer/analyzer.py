@@ -362,6 +362,26 @@ def _build_definition(
     }
 
 
+def _count_functions(tree: ast.Module) -> int:
+    """Counts the functions of every kind in a module, nested or not.
+
+    Only statement lists are walked (a function can appear nowhere else), which
+    is far cheaper than visiting every expression node.
+    """
+    total = 0
+    pending: list[list[ast.stmt]] = [tree.body]
+    while pending:
+        for node in pending.pop():
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                total += 1
+                pending.append(node.body)
+            elif isinstance(node, ast.ClassDef):
+                pending.append(node.body)
+            elif isinstance(node, _BLOCKS):
+                pending.extend(_child_blocks(node))
+    return total
+
+
 def analyze(files: Sequence[SourceFile]) -> Analysis:
     """Reads Python files and describes the functions that can be tools.
 
@@ -391,9 +411,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     # Counted by Python's own parser, so no spelling (form feeds, line
     # continuations, byte-order marks) can get past it: the service must not
     # spend minutes describing hundreds of thousands of functions.
-    function_count = sum(
-        1 for _, tree in trees for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    function_count = sum(_count_functions(tree) for _, tree in trees)
     if function_count > MAX_FUNCTIONS:
         raise SourceError([SourceIssue(
             files[0].path if files else '', 0, 0,

@@ -306,7 +306,16 @@ export async function importTools(
       .from(servers)
       .where(eq(servers.id, serverId))
       .for("update");
-    for (const file of parsed.files ?? []) {
+    // Only files that a tool will point at are kept: an import that creates
+    // no tool must not be a way to store files.
+    const usedFiles = new Set(
+      parsed.definitions.flatMap((d) =>
+        d.source?.kind === "python" ? [d.source.file] : [],
+      ),
+    );
+    for (const file of (parsed.files ?? []).filter((f) =>
+      usedFiles.has(f.path),
+    )) {
       const [existing] = await tx
         .select()
         .from(serverFiles)
