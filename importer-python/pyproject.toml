@@ -21,6 +21,10 @@ target-version = "py311"
 select = ["E", "F", "I", "B", "D"]
 ignore = ["D203", "D213"]
 
+[tool.ruff.lint.isort]
+# Google style: one import per line.
+force-single-line = true
+
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 

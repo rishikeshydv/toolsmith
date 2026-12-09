@@ -1,0 +1,210 @@
+import pathlib
+
+import pytest
+
+from toolsmith_importer import analyzer
+
+FIXTURES = pathlib.Path(__file__).resolve().parents[2] / 'fixtures' / 'python'
+
+
+def load(*names: str) -> list[analyzer.SourceFile]:
+    return [
+        analyzer.SourceFile(n, (FIXTURES / n).read_text()) for n in names]
+
+
+def tool_names(result: analyzer.Analysis) -> list[str]:
+    return [d['name'] for d in result.definitions]
+
+
+# What each fixture should produce, written by hand from reading the file.
+EXPECTED_TOOLS = {
+    'text_utils.py': ['slugify', 'word_count', 'top_words', 'fetch_title'],
+    'scheduling.py': [
+        'days_between', 'next_weekday', 'export_calendar',
+        'schedule_meeting'],
+    'inventory.py': ['restock', 'price_with_tax'],
+}
+EXPECTED_SKIPPED = {
+    'text_utils.py': {
+        'text_utils.py::truncate': 'no type hint',
+        'text_utils.py::_normalise': 'private',
+        'text_utils.py::join_all': '*args',
+        'text_utils.py::TextStats.summary': 'methods',
+    },
+    'scheduling.py': {
+        'scheduling.py::parse_ics': 'unsupported type',
+        'scheduling.py::on_change': 'unsupported type',
+    },
+    'inventory.py': {
+        'inventory.py::audit_log': '__all__',
+        'inventory.py::describe': '__all__',
+    },
+}
+
+
+@pytest.mark.parametrize('name', sorted(EXPECTED_TOOLS))
+def test_M2_D2_every_typed_public_function_becomes_a_tool(name: str) -> None:
+    result = analyzer.analyze(load(name))
+    assert tool_names(result) == EXPECTED_TOOLS[name]
+    for d in result.definitions:
+        assert d['inputSchema']['type'] == 'object'
+        assert d['executionType'] == 'python'
+        assert d['authRef'] is None
+        assert d['source'] == {
+            'kind': 'python', 'file': name, 'function': d['name']}
+
+
+def test_M2_D2_all_fixtures_together() -> None:
+    result = analyzer.analyze(load(*EXPECTED_TOOLS))
+    assert sorted(tool_names(result)) == sorted(
+        n for names in EXPECTED_TOOLS.values() for n in names)
+
+
+def test_M2_D2_slugify_matches_the_source_by_hand() -> None:
+    result = analyzer.analyze(load('text_utils.py'))
+    slugify = result.definitions[0]
+    assert slugify['description'] == 'Turn a title into a URL-friendly slug.'
+    assert slugify['inputSchema'] == {
+        'type': 'object',
+        'properties': {
+            'text': {
+                'type': 'string',
+                'description': 'The title to convert.',
+            },
+            'separator': {
+                'type': 'string',
+                'default': '-',
+                'description': 'Character placed between words.',
+            },
+            'max_length': {
+                'anyOf': [{'type': 'integer'}, {'type': 'null'}],
+                'default': None,
+                'description': 'Cut the slug to this many characters, if '
+                               'given.',
+            },
+        },
+        'required': ['text'],
+    }
+
+
+def test_M2_D2_other_type_hints_map_correctly() -> None:
+    by_name = {
+        d['name']: d['inputSchema']['properties']
+        for d in analyzer.analyze(load('scheduling.py')).definitions}
+    assert by_name['days_between']['start'] == {
+        'type': 'string', 'format': 'date'}
+    assert by_name['next_weekday']['weekday']['enum'] == [
+        'mon', 'tue', 'wed', 'thu', 'fri']
+    assert by_name['export_calendar']['events'] == {
+        'type': 'array',
+        'items': {'type': 'object', 'additionalProperties': {
+            'type': 'string'}},
+        'description': 'Each event as a mapping of field name to text.',
+    }
+    assert by_name['export_calendar']['destination'] == {
+        'type': 'string', 'description': 'File to write.'}
+    assert by_name['schedule_meeting']['attendees']['anyOf'][0] == {
+        'type': 'array', 'items': {'type': 'string'}}
+
+
+def test_M2_D2_required_means_no_default() -> None:
+    result = analyzer.analyze(load('inventory.py'))
+    restock, price = result.definitions
+    assert restock['inputSchema']['required'] == ['sku', 'quantity']
+    assert price['inputSchema']['required'] == ['price']
+    assert price['inputSchema']['properties']['rate']['default'] == 0.2
+
+
+@pytest.mark.parametrize('name', sorted(EXPECTED_SKIPPED))
+def test_M2_D4_every_skipped_function_is_listed_with_a_reason(
+        name: str) -> None:
+    result = analyzer.analyze(load(name))
+    got = {s.item: s.reason for s in result.skipped}
+    assert set(got) == set(EXPECTED_SKIPPED[name])
+    for item, fragment in EXPECTED_SKIPPED[name].items():
+        assert fragment in got[item], (item, got[item])
+    assert all(s.reason for s in result.skipped)
+
+
+def test_M2_D4_tools_plus_skips_account_for_every_function() -> None:
+    # Functions and methods counted by hand per fixture:
+    # text_utils 4 tools + 4 skipped, scheduling 4 + 2, inventory 2 + 2.
+    for name, total in (('text_utils.py', 8), ('scheduling.py', 6),
+                        ('inventory.py', 4)):
+        result = analyzer.analyze(load(name))
+        assert len(result.definitions) + len(result.skipped) == total
+
+
+def test_M2_D4_cross_file_name_clash_is_reported() -> None:
+    a = analyzer.SourceFile('a.py', 'def parse(x: int) -> int:\n  return x\n')
+    b = analyzer.SourceFile('b.py', 'def parse(y: str) -> str:\n  return y\n')
+    result = analyzer.analyze([a, b])
+    assert tool_names(result) == ['parse']
+    assert result.definitions[0]['source']['file'] == 'a.py'
+    assert [s.item for s in result.skipped] == ['b.py::parse']
+    assert 'a.py::parse' in result.skipped[0].reason
+
+
+def test_M2_D4_redefined_function_keeps_only_the_last() -> None:
+    src = ('def f(x: int) -> int:\n  return x\n\n'
+           'def f(x: str) -> str:\n  return x\n')
+    result = analyzer.analyze([analyzer.SourceFile('r.py', src)])
+    props = result.definitions[0]['inputSchema']['properties']
+    assert props['x'] == {'type': 'string'}
+    assert 'defined again later' in result.skipped[0].reason
+
+
+def test_M2_D4_functions_in_conditional_blocks_are_listed() -> None:
+    src = ('import sys\nif sys.platform == "win32":\n'
+           '  def only_windows(x: int) -> int:\n    return x\n')
+    result = analyzer.analyze([analyzer.SourceFile('c.py', src)])
+    assert result.definitions == []
+    assert [s.item for s in result.skipped] == ['c.py::only_windows']
+
+
+def test_M2_D2_missing_docstring_warns_and_still_imports() -> None:
+    src = 'def go(x: int) -> int:\n  return x\n'
+    result = analyzer.analyze([analyzer.SourceFile('g.py', src)])
+    assert result.definitions[0]['description'] == 'Calls go.'
+    assert any('no docstring' in w for w in result.warnings)
+
+
+def test_M2_D2_default_none_makes_the_type_nullable() -> None:
+    src = 'def f(x: int = None) -> int:\n  return 1\n'
+    result = analyzer.analyze([analyzer.SourceFile('n.py', src)])
+    assert result.definitions[0]['inputSchema']['properties']['x'] == {
+        'anyOf': [{'type': 'integer'}, {'type': 'null'}], 'default': None}
+
+
+def test_M2_D2_code_is_never_executed() -> None:
+    src = ("raise SystemExit('this must not run')\n"
+           "def f(x: int) -> int:\n  return x\n")
+    result = analyzer.analyze([analyzer.SourceFile('boom.py', src)])
+    assert tool_names(result) == ['f']
+
+
+def test_M2_D3_syntax_error_reports_file_line_column() -> None:
+    bad = analyzer.SourceFile('bad.py', 'def f(:\n  pass\n')
+    with pytest.raises(analyzer.SourceError) as caught:
+        analyzer.analyze([bad])
+    (issue,) = caught.value.issues
+    assert issue.file == 'bad.py'
+    assert issue.line == 1
+    assert issue.column > 0
+    assert issue.message
+
+
+def test_M2_D3_one_bad_file_means_no_result_for_any_file() -> None:
+    good = load('inventory.py')[0]
+    bad1 = analyzer.SourceFile('bad1.py', 'x = (\n')
+    bad2 = analyzer.SourceFile('bad2.py', 'def f(:\n')
+    with pytest.raises(analyzer.SourceError) as caught:
+        analyzer.analyze([good, bad1, bad2])
+    assert [i.file for i in caught.value.issues] == ['bad1.py', 'bad2.py']
+
+
+def test_M2_D3_null_bytes_are_reported_not_crashed() -> None:
+    bad = analyzer.SourceFile('nul.py', 'x = 1\x00\n')
+    with pytest.raises(analyzer.SourceError) as caught:
+        analyzer.analyze([bad])
+    assert caught.value.issues[0].file == 'nul.py'
