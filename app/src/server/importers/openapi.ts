@@ -120,7 +120,7 @@ function scanDocument(root: unknown): Scan {
 
 /** Reads JSON or YAML (JSON is valid YAML) and says where it breaks. */
 function parseText(content: string): { value: unknown; warnings: string[] } {
-  const doc = parseDocument(content, { prettyErrors: true });
+  const doc = parseDocument(content, { prettyErrors: true, merge: true });
   const err = doc.errors[0];
   if (err) {
     const pos = err.linePos?.[0];
@@ -177,9 +177,12 @@ function pointerGet(root: Json, ref: string): unknown {
 const EXTERNAL_REF =
   /^(\.{0,2}\/|[a-z][a-z0-9+.-]*:|[^#\s]+\.(ya?ml|json)(#.*)?$)/i;
 
+const MAX_RESOLVE_DEPTH = 300;
+
 /** Replaces internal $refs with what they point at, cutting recursion. */
 class RefResolver {
   private budget = MAX_EXPANDED_NODES;
+  private depth = 0;
   readonly warnings: string[] = [];
 
   constructor(private readonly root: Json) {}
@@ -189,6 +192,21 @@ class RefResolver {
   }
 
   resolve(node: unknown, stack: string[] = [], at = ""): unknown {
+    // Deep nesting or a long chain of $refs would overflow the call stack.
+    if (this.depth >= MAX_RESOLVE_DEPTH) {
+      throw new SkipOperation(
+        "schema is nested too deeply once its $refs are followed",
+      );
+    }
+    this.depth += 1;
+    try {
+      return this.resolveNode(node, stack, at);
+    } finally {
+      this.depth -= 1;
+    }
+  }
+
+  private resolveNode(node: unknown, stack: string[], at: string): unknown {
     if (--this.budget < 0) {
       throw new SkipOperation(
         "schema is too large once its $refs are expanded (limit reached)",
@@ -299,8 +317,16 @@ const MAX_NAME = 64;
  * ends with a short hash of the whole name, so two long names that share a
  * prefix stay different, and the same spec always yields the same names.
  */
+function trimUnderscores(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text[start] === "_") start += 1;
+  while (end > start && text[end - 1] === "_") end -= 1;
+  return text.slice(start, end);
+}
+
 function safeName(raw: string): string {
-  let name = raw.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  let name = trimUnderscores(raw.replace(/[^a-zA-Z0-9_-]+/g, "_"));
   if (!/^[a-zA-Z]/.test(name)) name = `op_${name}`;
   if (name.length <= MAX_NAME) return name;
   const hash = createHash("sha1").update(name).digest("hex").slice(0, 8);
@@ -368,6 +394,9 @@ export function parseOpenApi(content: string): ParsedImport {
     );
   }
   const paths = root["paths"];
+  if (root["webhooks"] !== undefined && !isObject(root["webhooks"])) {
+    throw invalid('"webhooks" must be a mapping', "webhooks");
+  }
   const webhooks = isObject(root["webhooks"]) ? root["webhooks"] : {};
   if (paths !== undefined && !isObject(paths)) {
     throw invalid('"paths" must be a mapping', "paths");
@@ -382,6 +411,10 @@ export function parseOpenApi(content: string): ParsedImport {
   const warnings: string[] = [...scanWarnings];
   const usedNames = new Set<string>();
   let securedOperations = 0;
+
+  if (isObject(paths) && Object.keys(paths).length === 0) {
+    warnings.push("paths is empty, so there are no operations to import");
+  }
 
   for (const name of Object.keys(webhooks)) {
     skipped.push({
@@ -413,6 +446,7 @@ export function parseOpenApi(content: string): ParsedImport {
       throw invalid("parameters must be a list", `paths.${path}.parameters`);
     }
 
+    const reportedBefore = definitions.length + skipped.length;
     for (const method of METHODS) {
       const operation = rawItem[method];
       if (operation === undefined) continue;
@@ -496,7 +530,13 @@ export function parseOpenApi(content: string): ParsedImport {
         reason: "the OpenAPI 3.2 QUERY method is not supported yet",
       });
     }
-    if (isObject(rawItem["additionalOperations"])) {
+    if (rawItem["additionalOperations"] !== undefined) {
+      if (!isObject(rawItem["additionalOperations"])) {
+        throw invalid(
+          "additionalOperations must be a mapping",
+          `paths.${path}.additionalOperations`,
+        );
+      }
       for (const name of Object.keys(rawItem["additionalOperations"])) {
         skipped.push({
           item: `${name.toUpperCase()} ${path}`,
@@ -504,6 +544,12 @@ export function parseOpenApi(content: string): ParsedImport {
             "custom HTTP methods (additionalOperations) are not supported yet",
         });
       }
+    }
+    if (definitions.length + skipped.length === reportedBefore) {
+      skipped.push({
+        item: `path ${path}`,
+        reason: "the path item has no operations, so nothing was imported",
+      });
     }
   }
 
@@ -551,7 +597,12 @@ function buildTool(
     `${method.toUpperCase()} ${path}`;
   if (description.length > 1024) {
     warnings.push(`${name}: description was cut to 1024 characters`);
-    description = description.slice(0, 1024);
+    // Never cut between the two halves of a character such as an emoji.
+    const high = description.charCodeAt(1023);
+    description = description.slice(
+      0,
+      high >= 0xd800 && high <= 0xdbff ? 1023 : 1024,
+    );
   }
 
   // Path-level parameters apply to every operation, unless the operation redefines them.
@@ -690,7 +741,10 @@ function buildTool(
       : undefined;
     const schema =
       isObject(media) && media["schema"] !== undefined ? media["schema"] : {};
-    bodyProperty = seenNames.has("body") ? "request_body" : "body";
+    bodyProperty = "body";
+    for (let n = 1; seenNames.has(bodyProperty); n += 1) {
+      bodyProperty = n === 1 ? "request_body" : `request_body_${n}`;
+    }
     properties[bodyProperty] = normalizeSchema(schema);
     if (body["required"] === true) required.push(bodyProperty);
   }

@@ -1,5 +1,6 @@
 import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
+import { exceedsDepth } from "./depth";
 
 /** Execution types a tool can have. More arrive in later milestones. */
 export const EXECUTION_TYPES = ["rest", "python"] as const;
@@ -212,6 +213,7 @@ function findBadReference(schema: Record<string, unknown>): string | null {
 
 /** The biggest a stored tool definition may be, as JSON. */
 const MAX_DEFINITION_BYTES = 512 * 1024;
+const MAX_DEFINITION_DEPTH = 1500;
 
 /**
  * Where a tool came from and how to reach it, so an imported tool does not
@@ -285,6 +287,13 @@ export const toolDefinitionSchema = z
     source: sourceSchema.optional(),
   })
   .superRefine((def, ctx) => {
+    if (exceedsDepth(def, MAX_DEFINITION_DEPTH)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `the tool definition is nested more than ${MAX_DEFINITION_DEPTH} levels deep`,
+      });
+      return;
+    }
     if (JSON.stringify(def).length > MAX_DEFINITION_BYTES) {
       ctx.addIssue({
         code: "custom",
