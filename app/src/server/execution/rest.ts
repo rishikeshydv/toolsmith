@@ -20,6 +20,10 @@ export interface RestResult {
   requestUrl: string;
   method: string;
   durationMs: number;
+  /** The headers that were sent, with any credential replaced by [redacted]. */
+  requestHeaders: Record<string, string>;
+  /** The body that was sent (credentials scrubbed, cut at 64 KB), or null. */
+  requestBody: string | null;
 }
 
 export interface RestOptions {
@@ -115,7 +119,7 @@ function makeAgent(allowPrivate: boolean) {
 
 const ajv = new Ajv({ strict: false, allErrors: true });
 
-function validateArguments(def: ToolDefinition, args: Record<string, unknown>) {
+export function validateArguments(def: ToolDefinition, args: Record<string, unknown>) {
   const validate = ajv.compile(def.inputSchema);
   if (validate(args)) return;
   const issues = (validate.errors ?? []).map((e) => ({
@@ -151,6 +155,8 @@ interface Built {
   displayUrl: string;
   method: string;
   headers: Record<string, string>;
+  /** The same headers with credential values hidden, for the trace. */
+  displayHeaders: Record<string, string>;
   body: string | undefined;
 }
 
@@ -266,6 +272,13 @@ function buildRequest(
     }
   }
 
+  const displayHeaders = { ...headers };
+  if (secret?.type === "apiKey" && secret.in === "header") {
+    displayHeaders[secret.name.toLowerCase()] = REDACTED;
+  } else if (secret?.type === "bearer" || secret?.type === "basic") {
+    displayHeaders["authorization"] = REDACTED;
+  }
+
   const base = new URL(url);
   url.search = query.toString();
   base.search = displayQuery.toString();
@@ -274,6 +287,7 @@ function buildRequest(
     displayUrl: base.toString(),
     method: source.method.toUpperCase(),
     headers,
+    displayHeaders,
     body,
   };
 }
@@ -363,6 +377,16 @@ export async function executeRest(
       requestUrl: scrub(request.displayUrl, needles),
       method: request.method,
       durationMs: Date.now() - started,
+      requestHeaders: Object.fromEntries(
+        Object.entries(request.displayHeaders).map(([k, v]) => [
+          k,
+          scrub(v, needles),
+        ]),
+      ),
+      requestBody:
+        request.body === undefined
+          ? null
+          : scrub(request.body, needles).slice(0, 64 * 1024),
     };
   } catch (e) {
     if (e instanceof AppError) throw e;

@@ -1,0 +1,124 @@
+import { z } from "zod";
+import type { ToolDefinition } from "../../shared/tool-definition";
+import { AppError } from "../errors";
+import { validateArguments } from "./rest";
+
+export interface PythonFile {
+  path: string;
+  content: string;
+}
+
+export interface PythonResult {
+  ok: boolean;
+  /** The value the function returned (when `ok`). */
+  result: unknown;
+  error: { type: string; message: string; traceback: string } | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  durationMs: number;
+  /** Which isolation ran it, for example `seatbelt` or `bubblewrap`. */
+  backend: string;
+  file: string;
+  function: string;
+}
+
+const replySchema = z.object({
+  ok: z.boolean(),
+  result: z.unknown(),
+  error: z
+    .object({ type: z.string(), message: z.string(), traceback: z.string() })
+    .nullable(),
+  stdout: z.string(),
+  stderr: z.string(),
+  truncated: z.boolean(),
+  durationMs: z.number(),
+  backend: z.string(),
+});
+
+const errorSchema = z.object({
+  error: z.object({ code: z.string(), message: z.string() }),
+});
+
+const unavailable = (detail: string) =>
+  new AppError(
+    502,
+    "sandbox_unavailable",
+    `the Python sandbox could not be reached or gave a bad answer (${detail})`,
+  );
+
+/**
+ * Runs a Python tool in the sandbox worker and returns what happened.
+ *
+ * The tool's code is never run in this process: the worker runs it in a
+ * confined process (no network, no files but its own scratch folder, no
+ * environment) and reports the result. Arguments are checked against the
+ * tool's input schema first. A function that raises, times out or returns
+ * something that is not JSON is a normal result with `ok: false`, not an
+ * error here.
+ */
+export async function executePython(
+  def: ToolDefinition,
+  args: Record<string, unknown>,
+  files: PythonFile[],
+): Promise<PythonResult> {
+  const source = def.source;
+  if (source?.kind !== "python") {
+    throw new AppError(
+      400,
+      "not_a_python_tool",
+      "this tool has no Python file and function",
+    );
+  }
+  if (!files.some((f) => f.path === source.file)) {
+    throw new AppError(
+      400,
+      "missing_source_file",
+      `the file ${source.file} is not stored on this server; import it again`,
+    );
+  }
+  validateArguments(def, args);
+
+  const base = process.env["SANDBOX_URL"] ?? "http://localhost:8082";
+  const token = process.env["SANDBOX_TOKEN"];
+  let response: Response;
+  try {
+    response = await fetch(`${base}/v1/run`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        files,
+        file: source.file,
+        function: source.function,
+        arguments: args,
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (e) {
+    throw unavailable(e instanceof Error ? e.message : "network error");
+  }
+
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    throw unavailable(`status ${response.status}, not JSON`);
+  }
+  if (!response.ok) {
+    const parsed = errorSchema.safeParse(json);
+    if (parsed.success && response.status === 400) {
+      throw new AppError(400, parsed.data.error.code, parsed.data.error.message);
+    }
+    throw unavailable(
+      parsed.success
+        ? `${parsed.data.error.code}: ${parsed.data.error.message}`
+        : `status ${response.status}`,
+    );
+  }
+  const reply = replySchema.safeParse(json);
+  if (!reply.success) throw unavailable("unexpected response shape");
+  return { ...reply.data, file: source.file, function: source.function };
+}
