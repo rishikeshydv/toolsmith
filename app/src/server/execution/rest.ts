@@ -4,8 +4,8 @@ import { Agent, fetch as undiciFetch } from "undici";
 import { exceedsDepth, hasLongArray } from "../../shared/depth";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
-import { scrubText } from "../scrub";
-import { scrubNeedles, sensitiveStrings, type SecretPayload } from "../vault";
+import { scrubAndCut, scrubText } from "../scrub";
+import { scrubNeedles, type SecretPayload } from "../vault";
 import { validateInWorker } from "./validation-worker";
 
 const TIMEOUT_MS = 30_000;
@@ -27,6 +27,8 @@ export interface RestResult {
 export interface RestOptions {
   /** Allow private and loopback addresses. For tests and local test APIs only. */
   allowPrivate?: boolean;
+  /** Whose call this is (a user id); argument checks are shared out fairly between callers. */
+  owner?: string;
 }
 
 // --- Address checks ---
@@ -131,6 +133,7 @@ const MAX_ARRAY_ITEMS = 5000;
 export async function validateArguments(
   def: ToolDefinition,
   args: Record<string, unknown>,
+  owner?: string,
 ) {
   if (exceedsDepth(args, MAX_ARGUMENT_DEPTH)) {
     throw new AppError(
@@ -146,7 +149,7 @@ export async function validateArguments(
       `an array in the arguments has more than ${MAX_ARRAY_ITEMS} items`,
     );
   }
-  const outcome = await validateInWorker(def.inputSchema, args);
+  const outcome = await validateInWorker(def.inputSchema, args, owner);
   if (outcome.kind === "bad_schema") {
     throw new AppError(
       400,
@@ -398,7 +401,7 @@ function decodeBody(bytes: Buffer, contentType: string | null): string {
 /**
  * Reads the response up to `MAX_RESPONSE_BYTES` plus `margin` more bytes.
  * The extra margin lets a credential that straddles the size limit be seen
- * whole and scrubbed before the body is cut (see `cutAtLimit`).
+ * whole and scrubbed before the body is cut (see `scrubAndCut`).
  */
 async function readCapped(
   response: Awaited<ReturnType<typeof undiciFetch>>,
@@ -430,34 +433,6 @@ async function readCapped(
 }
 
 /**
- * Cuts an already-scrubbed body to the size limit. The read stopped at an
- * arbitrary byte, so the end may hold the first part of a credential that was
- * never complete enough to match; any such trailing fragment is removed too.
- */
-function cutAtLimit(scrubbed: string, needles: string[]) {
-  let text = scrubbed;
-  let removed = true;
-  while (removed) {
-    removed = false;
-    for (const needle of needles) {
-      for (let k = Math.min(needle.length - 1, text.length); k >= 1; k--) {
-        if (text.endsWith(needle.slice(0, k))) {
-          text = text.slice(0, text.length - k);
-          removed = true;
-          break;
-        }
-      }
-    }
-  }
-  const bytes = Buffer.from(text, "utf8");
-  if (bytes.length <= MAX_RESPONSE_BYTES) return { text, truncated: true };
-  return {
-    text: bytes.subarray(0, MAX_RESPONSE_BYTES).toString("utf8"),
-    truncated: true,
-  };
-}
-
-/**
  * Calls a REST tool's upstream API.
  *
  * Arguments are checked against the tool's input schema first. The
@@ -471,13 +446,11 @@ export async function executeRest(
   secret: SecretPayload | null,
   options: RestOptions = {},
 ): Promise<RestResult> {
-  await validateArguments(def, args);
+  await validateArguments(def, args, options.owner);
   const request = buildRequest(def, args, secret);
   const allowPrivate =
     options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
   const needles = secret ? scrubNeedles(secret) : [];
-  // The longer forms are still used to trim a fragment left at the size cut.
-  const cutNeedles = secret ? sensitiveStrings(secret) : [];
 
   // A literal IP address skips name lookup, so check it directly.
   if (
@@ -499,7 +472,7 @@ export async function executeRest(
       signal: AbortSignal.timeout(TIMEOUT_MS),
       dispatcher: agent,
     });
-    const margin = needles.reduce((m, n) => Math.max(m, n.length * 12), 0) + 16;
+    const margin = needles.reduce((m, n) => Math.max(m, n.length * 24), 0) + 16;
     const { text, overflow } = await readCapped(response, margin);
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => {
@@ -508,12 +481,15 @@ export async function executeRest(
     });
     // Scrub the whole buffer first, then cut, so a credential across the
     // size limit cannot leak its first part.
-    const scrubbed = scrub(text, needles);
-    const overLimit =
-      overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
-    const body = overLimit
-      ? cutAtLimit(scrubbed, cutNeedles)
-      : { text: scrubbed, truncated: false };
+    // The cut is made on the original text and moved back before any
+    // credential it would split (see `scrubAndCut`).
+    const body = scrubAndCut(
+      text,
+      needles,
+      REDACTED,
+      MAX_RESPONSE_BYTES,
+      overflow,
+    );
     return {
       status: response.status,
       headers,

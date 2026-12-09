@@ -66,6 +66,9 @@ export async function callTool(
   const secret = def.authRef
     ? await resolveSecret(db, server.workspaceId, def.authRef)
     : null;
-  const result = await executeRest(def, parsed.data.arguments, secret, options);
+  const result = await executeRest(def, parsed.data.arguments, secret, {
+    ...options,
+    owner: caller.userId,
+  });
   return { ...result, tool: def.name, version: tool.version };
 }

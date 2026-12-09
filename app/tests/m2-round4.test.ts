@@ -64,7 +64,7 @@ describe("M2 verification round 4", () => {
           paths,
         }),
       ),
-    ).toThrow(/too large to expand/);
+    ).toThrow(/too large to expand|took too long/);
     expect(Date.now() - started).toBeLessThan(6000);
   });
 

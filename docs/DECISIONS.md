@@ -184,3 +184,11 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 - **YAML:** any parser warning (unresolved or unsupported tags such as `!!omap`, `!!set`, `!!binary`) refuses the spec, dates, sets, maps and binary values are refused, and duplicate keys are compared by their string form (so `1` and `'1'` clash).
 - **Request bodies** are read as a stream and refused over 10 MB (413) even without a Content-Length header.
 - Not done: parameter `style`/`explode` are not kept in `source` (matters when queries with arrays are sent in M4), and `__all__` built in unreadable ways still falls back without a warning.
+
+## M3 fifth verification: fixes
+
+- **Escaping more than once.** The decoder now undoes up to three layers, composing the map back to the original text, and searches every layer (so a login redirect that carries the original URL, or JSON inside a JSON string, is scrubbed). It also reads `&amp;`, `&num;`, `&percnt;` and `&bsol;`.
+- **The size cut is made on the original text** (`scrubAndCut`): the cut point is moved back to the start of any credential it would split, in whatever escape, and text known to be incomplete (the read stopped at its limit) is always cut at the limit. This replaces the old trailing-fragment trim, and corrects the earlier claim that the padded-escape trick was closed: it was not; this is what closes it (the escape no longer needs to be recognised, because everything after the limit is dropped).
+- **Argument checks:** the checker returns at most 20 short errors (the rest are counted), so a schema that fails a million times cannot flood the main thread with its answer; a pool of three workers serves waiting checks round-robin across callers; one caller may have 4 checks waiting or running (more get `502 busy` for that caller only); and a failed compile resets the worker's Ajv instance, so an `$id` registered by a broken schema cannot break another user's valid schema.
+- `make test` is no longer flaky: the M2 test of the total expansion limit accepts either clean refusal (limit reached, or the 5 s deadline) under load.
+- Still open, minor: the REST API itself still stores a path like `//x` (only the form collapses the slash); the "already exists" message after Cancel; tool saves check the 512 KB size after the schema checks.
