@@ -47,12 +47,7 @@ export async function handle(
     let body: unknown;
     if (request.method === "POST" || request.method === "PUT") {
       // No body is fine (some calls need none); a body must be JSON and say so.
-      // Refuse an oversized body before reading it, and again after (a
-      // missing or wrong Content-Length must not get around the limit).
-      const declared = Number(request.headers.get("content-length") ?? 0);
-      if (declared > MAX_BODY_BYTES) throw tooLarge();
-      const text = await request.text();
-      if (text.length > MAX_BODY_BYTES) throw tooLarge();
+      const text = await readLimited(request, MAX_BODY_BYTES);
       if (text.length > 0) {
         const type = request.headers.get("content-type") ?? "";
         if (!/^application\/([\w.+-]+\+)?json(\s*;|$)/i.test(type)) {
@@ -85,4 +80,29 @@ export async function handle(
       { status: 500 },
     );
   }
+}
+
+/**
+ * Reads the request body as text but stops as soon as it goes over `limit`
+ * bytes, so a huge or endless body (even without a Content-Length header)
+ * cannot fill the server's memory.
+ */
+async function readLimited(request: Request, limit: number): Promise<string> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > limit) throw tooLarge();
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
