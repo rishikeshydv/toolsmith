@@ -144,7 +144,7 @@ let deadlineTicks = 0;
 
 function checkDeadline() {
   deadlineTicks += 1;
-  if (deadlineTicks % 256 !== 0) return;
+  if (deadlineTicks % 16 !== 0) return;
   if (Date.now() > deadline) {
     throw invalid(
       "the spec took too long to process; it is too large or too complex",
@@ -282,7 +282,7 @@ function pointerGet(root: Json, ref: string): unknown {
     try {
       key = decodeURIComponent(raw);
     } catch {
-      throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+      throw new InvalidSpec(`$ref is not a valid JSON pointer: ${short(ref)}`);
     }
     key = key.replace(/~1/g, "/").replace(/~0/g, "~");
     node = ownGet(node, key);
@@ -314,6 +314,9 @@ const ANNOTATIONS = new Set([
   "$comment",
 ]);
 
+/** `nullable` means something only in OpenAPI 3.0; later versions ignore it. */
+let nullableIsKeyword = true;
+
 const sizeCache = new WeakMap<object, number>();
 
 /**
@@ -323,7 +326,7 @@ const sizeCache = new WeakMap<object, number>();
  */
 function sizeOf(value: unknown): number {
   if (typeof value === "string") return value.length;
-  if (typeof value !== "object" || value === null) return 8;
+  if (typeof value !== "object" || value === null) return 4;
   const cached = sizeCache.get(value);
   if (cached !== undefined) return cached;
   let total = 0;
@@ -333,22 +336,28 @@ function sizeOf(value: unknown): number {
     if (typeof node === "string") total += node.length;
     else if (typeof node === "object" && node !== null) {
       total += 2;
-      if (Array.isArray(node)) stack.push(...node);
-      else {
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+      } else {
         for (const [k, v] of Object.entries(node)) {
           total += k.length;
           stack.push(v);
         }
       }
-    } else total += 8;
+    } else total += 4;
   }
   sizeCache.set(value, total);
   return total;
 }
 
 /** The most one imported tool definition may hold, and tools per import. */
-const MAX_TOOL_CHARS = 512 * 1024;
+const MAX_TOOL_CHARS = 1024 * 1024;
 const MAX_TOOLS_PER_IMPORT = 5000;
+
+/** Cuts a long piece of user text so a message built from it stays small. */
+function short(text: string, max = 120): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
 
 /** Keeps a path label short, so building it never costs more than a few bytes. */
 function joinAt(at: string, key: string): string {
@@ -427,9 +436,9 @@ class RefResolver {
     for (const [k, v] of Object.entries(siblings)) {
       // `unevaluated*` only sees what was checked beside it, so it has to
       // stay next to the `allOf` instead of moving into a branch of it.
-      (ANNOTATIONS.has(k) || k.startsWith("unevaluated") ? annotations : rest)[
-        k
-      ] = v;
+      const beside =
+        ANNOTATIONS.has(k) || (k.startsWith("unevaluated") && !(k in resolved));
+      (beside ? annotations : rest)[k] = v;
     }
     if (Object.keys(rest).length === 0) return { ...resolved, ...annotations };
     return { ...annotations, allOf: [resolved, rest] };
@@ -482,22 +491,28 @@ class RefResolver {
     if (typeof ref === "string") {
       if (!ref.startsWith("#")) {
         if (EXTERNAL_REF.test(ref)) {
-          throw new SkipOperation(`external $ref is not supported: ${ref}`);
+          throw new SkipOperation(
+            `external $ref is not supported: ${short(ref)}`,
+          );
         }
-        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(
+          `$ref is not a valid JSON pointer: ${short(ref)}`,
+        );
       }
       if (/^#[^/]/.test(ref)) {
         throw new SkipOperation(
-          `$ref to a named anchor is not supported: ${ref}`,
+          `$ref to a named anchor is not supported: ${short(ref)}`,
         );
       }
       if (!ref.startsWith("#/")) {
-        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(
+          `$ref is not a valid JSON pointer: ${short(ref)}`,
+        );
       }
       const refId = this.idOf(ref);
       if (stack.includes(refId)) {
         this.warnings.push(
-          `recursive schema ${ref} was cut at ${at || "root"} (replaced by an open schema)`,
+          `recursive schema ${short(ref)} was cut at ${at || "root"} (replaced by an open schema)`,
         );
         return {};
       }
@@ -507,7 +522,7 @@ class RefResolver {
         if (target !== undefined) this.targets.set(ref, target);
       }
       if (target === undefined) {
-        throw new InvalidSpec(`$ref points at nothing: ${ref}`);
+        throw new InvalidSpec(`$ref points at nothing: ${short(ref)}`);
       }
       const siblings = Object.fromEntries(
         Object.entries(node).filter(([key]) => key !== "$ref"),
@@ -608,7 +623,7 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
     }
   }
   // 3.0 `nullable: true` becomes a type that also allows null.
-  const nullable = out["nullable"] === true;
+  const nullable = out["nullable"] === true && nullableIsKeyword;
   delete out["nullable"];
   if (!nullable) return out;
   if (typeof out["type"] === "string") {
@@ -649,15 +664,27 @@ function safeName(raw: string): string {
   return `${name.slice(0, MAX_NAME - 9)}_${hash}`;
 }
 
-function fillServerVariables(server: Json): string {
+const MAX_SERVER_URL = 2048;
+const serverUrls = new WeakMap<object, string | null>();
+
+/** The server URL with its variables filled in, worked out once per server object; null if it is unreasonably long. */
+function fillServerVariables(server: Json): string | null {
+  const cached = serverUrls.get(server);
+  if (cached !== undefined) return cached;
   const url = String(server["url"] ?? "");
   const vars = isObject(server["variables"]) ? server["variables"] : {};
-  return url.replace(/\{([^}]+)\}/g, (whole, key: string) => {
-    const v = vars[key];
-    return isObject(v) && v["default"] !== undefined
-      ? String(v["default"])
-      : whole;
-  });
+  let result: string | null = null;
+  if (url.length <= MAX_SERVER_URL) {
+    const filled = url.replace(/\{([^}]+)\}/g, (whole, key: string) => {
+      const v = vars[key];
+      const value =
+        isObject(v) && v["default"] !== undefined ? String(v["default"]) : null;
+      return value !== null && value.length <= MAX_SERVER_URL ? value : whole;
+    });
+    result = filled.length <= MAX_SERVER_URL ? filled : null;
+  }
+  serverUrls.set(server, result);
+  return result;
 }
 
 function pickServerUrl(...levels: unknown[]): string | null {
@@ -699,6 +726,10 @@ export function parseOpenApi(content: string): ParsedImport {
 
 function parseOpenApiWithin(content: string): ParsedImport {
   const { value: root, warnings: scanWarnings } = parseText(content);
+  nullableIsKeyword =
+    isObject(root) &&
+    typeof root["openapi"] === "string" &&
+    root["openapi"].startsWith("3.0");
   if (!isObject(root)) {
     throw invalid(
       "the document must be a mapping (an OpenAPI object)",
@@ -806,7 +837,7 @@ function parseOpenApiWithin(content: string): ParsedImport {
         }
         if (sizeOf(built) > MAX_TOOL_CHARS) {
           throw new SkipOperation(
-            "the generated tool is larger than 512 KB once its $refs are expanded",
+            "the generated tool is larger than 1 MB once its $refs are expanded",
           );
         }
         const checked = toolDefinitionSchema.safeParse(built);
@@ -896,7 +927,14 @@ function parseOpenApiWithin(content: string): ParsedImport {
       `${securedOperations} operation(s) declare security requirements; upstream authentication is configured separately and is not imported`,
     );
   }
-  return { definitions, skipped, warnings };
+  return {
+    definitions,
+    skipped: skipped.map((s) => ({
+      item: short(s.item, 300),
+      reason: short(s.reason, 300),
+    })),
+    warnings: warnings.map((w) => short(w, 300)),
+  };
 }
 
 function buildTool(
