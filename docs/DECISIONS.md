@@ -229,3 +229,12 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 - **Short `pattern`s are cheap too** (so imported tools, which often have patterns, are not refused during a flood): a pattern of at most 200 characters, with at most 10,000 characters of text in the arguments, runs on RE2 in the main thread. The on-the-spot checker uses RE2, the same engine as the workers (a test showed it was missing there: a catastrophic pattern took 56 s).
 - Formats are not checked, and Ajv no longer logs about unknown ones on every call (`validateFormats: false`), so a user cannot fill the log with long format strings.
 - Still open (deployment): the sign-up limit can be bypassed with a fake `X-Forwarded-For` header; to settle with M1-D4. Numeric credentials can still turn redacted JSON into invalid JSON.
+
+## M2 eighth verification: fixes
+
+- **One report entry per operation, and a cap.** A callbacks block or a list of header parameters shared by many operations (YAML aliases, path-level parameters) used to add one report entry per callback or parameter per operation (a million entries, a 129 MB answer, a 500 sent after the import was saved). Now: one skipped entry per operation for its callbacks (with a count and the first few names), one warning per operation for parameters that are not exposed, and the report is capped at 5,000 skipped entries and 1,000 warnings, ending with a count of the rest.
+- **Per-server total.** An import is refused when the server would hold more than 100 MB of tool definitions (history included), so nine imports cannot make a server's tool list unreadable.
+- **Path placeholders** are found with a pattern that cannot start a run across another `{` (the old one was quadratic on a path of open braces and ran outside the deadline), and a path longer than 4,096 characters skips the operation.
+- **Python docstrings:** a parameter's continuation lines are collected and joined once (was quadratic).
+- A server URL that is not kept now says so in the report. A pattern valid only without the `u` flag (`\:`) is rewritten without the needless escape so it is valid with the flag as well (it compiles in plain Ajv). `x-` extensions are copied as data, never followed as references.
+- Heavy tests shrunk so they do not depend on machine load. Not done: `$id` scoping an inner `$ref` is still refused.

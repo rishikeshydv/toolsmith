@@ -23,7 +23,7 @@ describe("M2 verification round 6", () => {
     const report = run(spec({ paths: { [path]: { get: ok } } }));
     expect(Date.now() - started).toBeLessThan(2000);
     expect(report.definitions).toHaveLength(0);
-    expect(report.skipped[0]!.reason).toMatch(/at most 1000/);
+    expect(report.skipped[0]!.reason).toMatch(/at most 1000|longer than 4096/);
   });
 
   test("test_M2_D3_a_big_default_copied_by_a_ref_fan_out_is_skipped_not_a_500", () => {

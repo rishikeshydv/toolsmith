@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   toolDefinitionSchema,
@@ -356,6 +356,9 @@ export async function listRemovedTools(
  * must be byte-for-byte identical, otherwise the whole import is refused
  * (changing code underneath existing tools would be a silent edit).
  */
+/** The most tool definitions (all versions) one server may hold. */
+const MAX_SERVER_BYTES = 100 * 1024 * 1024;
+
 export async function importTools(
   db: Db,
   caller: Caller,
@@ -406,6 +409,27 @@ export async function importTools(
           .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
       ).map((t) => t.name),
     );
+    // A server may hold only so much in tool definitions, history included:
+    // reading its tool list builds one answer from all of them.
+    const [held] = await tx
+      .select({
+        bytes: sql<number>`coalesce(sum(octet_length(${toolVersions.definition}::text)), 0)`,
+      })
+      .from(toolVersions)
+      .innerJoin(tools, eq(tools.id, toolVersions.toolId))
+      .where(eq(tools.serverId, serverId));
+    const incoming = parsed.definitions.reduce(
+      (total, d) => total + JSON.stringify(d).length,
+      0,
+    );
+    if (Number(held?.bytes ?? 0) + incoming > MAX_SERVER_BYTES) {
+      throw new AppError(
+        400,
+        "server_too_large",
+        "this import would take the server over 100 MB of tool definitions; remove tools or import fewer",
+      );
+    }
+
     const report: ImportReport = {
       created: [],
       skipped: [...parsed.skipped],
