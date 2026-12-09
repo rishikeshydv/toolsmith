@@ -54,6 +54,7 @@ def parse(docstring: str | None) -> ParsedDocstring:
     section: str | None = None
     current: str | None = None
     entry_indent: int | None = None
+    continuation: dict[str, list[str]] = {}
 
     for line in lines:
         header = _SECTION.match(line)
@@ -73,7 +74,14 @@ def parse(docstring: str | None) -> ParsedDocstring:
         if indent <= entry_indent and match:
             current = match.group(1).lstrip('*')
             params[current] = match.group(2).strip()
+            continuation[current] = []
         elif current is not None:
-            params[current] = f'{params[current]} {line.strip()}'.strip()
+            # Joined once at the end: re-joining on every line is quadratic.
+            continuation[current].append(line.strip())
+
+    for name, lines_after in continuation.items():
+        if lines_after:
+            params[name] = ' '.join(
+                part for part in [params[name], *lines_after] if part)
 
     return ParsedDocstring(_join_paragraphs(description_lines), params)

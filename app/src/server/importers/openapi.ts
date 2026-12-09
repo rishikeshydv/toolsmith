@@ -359,6 +359,16 @@ function short(text: string, max = 120): string {
   return text.length > max ? `${text.slice(0, max)}...` : text;
 }
 
+const MAX_SKIPPED = 5000;
+const MAX_WARNINGS = 1000;
+
+/** Keeps a report list to `max` entries, ending with a count of the rest. */
+function capReport<T>(list: T[], max: number, more: (n: number) => T): T[] {
+  return list.length <= max
+    ? list
+    : [...list.slice(0, max), more(list.length - max)];
+}
+
 /** Keeps a path label short, so building it never costs more than a few bytes. */
 function joinAt(at: string, key: string): string {
   const next = at ? `${at}.${key.slice(0, 60)}` : key.slice(0, 60);
@@ -543,7 +553,7 @@ class RefResolver {
     for (const [k, v] of Object.entries(node)) {
       const here = joinAt(at, k);
       this.charge(k.length);
-      if (!asMap && DATA_KEYWORDS.has(k)) {
+      if (!asMap && (DATA_KEYWORDS.has(k) || k.startsWith("x-"))) {
         this.charge(sizeOf(v));
         out[k] = v;
       } else if (!asMap && SCHEMA_MAPS.has(k)) {
@@ -603,7 +613,9 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
   const out: Json = {};
   for (const [k, v] of Object.entries(node)) {
     if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
-    else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
+    else if (!asMap && k === "pattern" && typeof v === "string") {
+      out[k] = fixPattern(v);
+    } else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
     else out[k] = normalizeSchema(v);
   }
   if (asMap) return out;
@@ -639,6 +651,21 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
   return { anyOf: [out, { type: "null" }] };
 }
 
+/** A pattern valid only without the `u` flag (for example `\:`) is rewritten so it is valid with it. */
+function fixPattern(pattern: string): string {
+  const valid = (p: string) => {
+    try {
+      new RegExp(p, "u");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (valid(pattern)) return pattern;
+  const candidate = pattern.replace(/\\([^\w\s^$\\.*+?()[\]{}|/-])/g, "$1");
+  return valid(candidate) ? candidate : pattern;
+}
+
 const MAX_NAME = 64;
 
 /**
@@ -665,6 +692,7 @@ function safeName(raw: string): string {
 }
 
 const MAX_SERVER_URL = 2048;
+const MAX_PATH_LENGTH = 4096;
 const serverUrls = new WeakMap<object, string | null>();
 
 /** The server URL with its variables filled in, worked out once per server object; null if it is unreasonably long. */
@@ -675,7 +703,7 @@ function fillServerVariables(server: Json): string | null {
   const vars = isObject(server["variables"]) ? server["variables"] : {};
   let result: string | null = null;
   if (url.length <= MAX_SERVER_URL) {
-    const filled = url.replace(/\{([^}]+)\}/g, (whole, key: string) => {
+    const filled = url.replace(/\{([^{}]+)\}/g, (whole, key: string) => {
       const v = vars[key];
       const value =
         isObject(v) && v["default"] !== undefined ? String(v["default"]) : null;
@@ -687,10 +715,21 @@ function fillServerVariables(server: Json): string | null {
   return result;
 }
 
+/** Warnings raised while picking server URLs, collected into the report. */
+let serverWarnings: string[] = [];
+const warnedServers = new WeakSet<object>();
+
 function pickServerUrl(...levels: unknown[]): string | null {
   for (const servers of levels) {
     if (Array.isArray(servers) && isObject(servers[0])) {
-      return fillServerVariables(servers[0]);
+      const url = fillServerVariables(servers[0]);
+      if (url === null && !warnedServers.has(servers[0])) {
+        warnedServers.add(servers[0]);
+        serverWarnings.push(
+          `a server URL longer than ${MAX_SERVER_URL} characters (after filling in its variables) was not kept; those tools have no base URL`,
+        );
+      }
+      return url;
     }
   }
   return null;
@@ -726,6 +765,7 @@ export function parseOpenApi(content: string): ParsedImport {
 
 function parseOpenApiWithin(content: string): ParsedImport {
   const { value: root, warnings: scanWarnings } = parseText(content);
+  serverWarnings = [];
   nullableIsKeyword =
     isObject(root) &&
     typeof root["openapi"] === "string" &&
@@ -869,11 +909,18 @@ function parseOpenApiWithin(content: string): ParsedImport {
 
       // Callbacks are requests the API sends to the caller, like webhooks.
       if (isObject(operation["callbacks"])) {
-        for (const callback of Object.keys(operation["callbacks"])) {
+        // One entry per operation: a callbacks block shared (by a YAML alias)
+        // across hundreds of operations must not multiply into a huge report.
+        const names: string[] = [];
+        let count = 0;
+        for (const callback in operation["callbacks"]) {
+          count += 1;
+          if (names.length < 5) names.push(callback);
+        }
+        if (count > 0) {
           skipped.push({
-            item: `callback ${callback} of ${label}`,
-            reason:
-              "callbacks are sent by the API to you; there is nothing for an agent to call",
+            item: `callbacks of ${label}`,
+            reason: `${count} callback(s) (${names.join(", ")}${count > names.length ? ", ..." : ""}) are sent by the API to you; there is nothing for an agent to call`,
           });
         }
       }
@@ -927,13 +974,22 @@ function parseOpenApiWithin(content: string): ParsedImport {
       `${securedOperations} operation(s) declare security requirements; upstream authentication is configured separately and is not imported`,
     );
   }
+  warnings.push(...serverWarnings);
   return {
     definitions,
-    skipped: skipped.map((s) => ({
-      item: short(s.item, 300),
-      reason: short(s.reason, 300),
-    })),
-    warnings: warnings.map((w) => short(w, 300)),
+    skipped: capReport(
+      skipped.map((s) => ({
+        item: short(s.item, 300),
+        reason: short(s.reason, 300),
+      })),
+      MAX_SKIPPED,
+      (n) => ({ item: "more", reason: `and ${n} more skipped items` }),
+    ),
+    warnings: capReport(
+      warnings.map((w) => short(w, 300)),
+      MAX_WARNINGS,
+      (n) => `and ${n} more warnings`,
+    ),
   };
 }
 
@@ -947,6 +1003,11 @@ function buildTool(
   usedNames: Set<string>,
   warnings: string[],
 ): ToolDefinition {
+  if (path.length > MAX_PATH_LENGTH) {
+    throw new SkipOperation(
+      `the path is longer than ${MAX_PATH_LENGTH} characters`,
+    );
+  }
   // Name: operationId, else method + path; made unique within this import.
   let name = safeName(
     typeof operation["operationId"] === "string" && operation["operationId"]
@@ -1004,6 +1065,7 @@ function buildTool(
   ];
   const params: Param[] = [];
   const seen = new Set<string>();
+  const unexposed: string[] = [];
   for (const raw of rawParams) {
     const p = refs.resolveReferenceObject(raw);
     if (!isObject(p) || typeof p["name"] !== "string") {
@@ -1019,8 +1081,8 @@ function buildTool(
     if (seen.has(key)) continue; // the operation's own definition wins
     seen.add(key);
     if (where !== "path" && where !== "query") {
-      warnings.push(
-        `${name}: ${p["required"] === true ? "required " : ""}${String(where)} parameter '${p["name"]}' is not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need it`,
+      unexposed.push(
+        `${p["required"] === true ? "required " : ""}${String(where)} parameter '${p["name"]}'`,
       );
       continue;
     }
@@ -1052,6 +1114,17 @@ function buildTool(
     });
   }
 
+  // One warning per operation, however many parameters it leaves out.
+  if (unexposed.length === 1) {
+    warnings.push(
+      `${name}: ${unexposed[0]} is not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need it`,
+    );
+  } else if (unexposed.length > 1) {
+    warnings.push(
+      `${name}: ${unexposed.length} parameters are not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need them: ${unexposed.slice(0, 3).join(", ")}${unexposed.length > 3 ? ", ..." : ""}`,
+    );
+  }
+
   const properties: Json = {};
   const required: string[] = [];
   const seenNames = new Set<string>();
@@ -1072,7 +1145,7 @@ function buildTool(
 
   // A {placeholder} in the path needs a value. If the spec forgot to declare
   // the parameter, add it as a required string so the tool can still be called.
-  const placeholders = [...path.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+  const placeholders = [...path.matchAll(/\{([^{}]+)\}/g)].map((m) => m[1]!);
   if (placeholders.length > 1000) {
     throw new SkipOperation(
       `the path has ${placeholders.length} {variables}; at most 1000 are supported`,
