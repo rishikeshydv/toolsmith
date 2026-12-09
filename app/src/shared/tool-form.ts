@@ -189,7 +189,7 @@ export function fromForm(form: ToolForm): Record<string, unknown> {
     source = {
       kind: form.sourceKind,
       method: form.method,
-      path: form.path.trim(),
+      path: form.path.trim().replace(/^\/+/, "/"),
       serverUrl: form.serverUrl.trim() === "" ? null : form.serverUrl.trim(),
       parameters: named
         .filter((r) => r.location === "path" || r.location === "query")

@@ -260,70 +260,32 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
   }
 }
 
-/** HTML names for the punctuation allowed in credentials. */
-const ENTITY_NAMES: Record<string, string> = {
-  "+": "plus",
-  "=": "equals",
-  "/": "sol",
-  ":": "colon",
-  "@": "commat",
-  "!": "excl",
-  $: "dollar",
-  "*": "ast",
-  "(": "lpar",
-  ")": "rpar",
-  ".": "period",
-  _: "lowbar",
-};
-
-const escapeRegex = (text: string) =>
-  text.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&");
-
 /**
- * Regular-expression alternatives for every way an encoder may write one
- * character when it repeats a value back: as itself, backslash-escaped (PHP
- * writes "/" as "\/"), percent-encoded, `\uXXXX`, `\xXX`, or an HTML entity.
- * Letter case is ignored by the caller.
+ * The values to search for when scrubbing text: each credential as given and
+ * in the base64 forms (padded, unpadded, URL-safe) that show up when it is
+ * sent in an Authorization header. Escapes are handled by decoding the text
+ * first, see `scrub.ts`, so no encoded forms are listed here.
  */
-function characterForms(ch: string): string[] {
-  const code = ch.codePointAt(0)!;
-  const hex = code.toString(16);
-  const forms = [
-    escapeRegex(ch),
-    `\\\\${escapeRegex(ch)}`,
-    `%0*${hex}`,
-    `\\\\u0*${hex}`,
-    `\\\\x0*${hex}`,
-    `&#0*${code};`,
-    `&#x0*${hex};`,
-  ];
-  const name = ENTITY_NAMES[ch];
-  if (name) forms.push(`&${name};`);
-  return forms;
-}
-
-/**
- * Patterns that find a credential however an upstream mixed plain and
- * escaped characters when repeating it, and whatever the letter case. A
- * credential uses a small alphabet, so the alternatives for a character never
- * overlap and matching stays linear. Used together with `sensitiveStrings`.
- */
-export function sensitivePatterns(payload: SecretPayload): RegExp[] {
+export function scrubNeedles(payload: SecretPayload): string[] {
   const values =
     payload.type === "apiKey"
       ? [payload.value]
       : payload.type === "bearer"
         ? [payload.token]
-        : [payload.password, payload.username];
-  return values
-    .filter((value) => value.length >= 8)
-    .map(
-      (value) =>
-        new RegExp(
-          [...value]
-            .map((ch) => `(?:${characterForms(ch).join("|")})`)
-            .join(""),
-          "gi",
-        ),
-    );
+        : [
+            payload.password,
+            payload.username,
+            `${payload.username}:${payload.password}`,
+          ];
+  const out = new Set<string>();
+  for (const value of values) {
+    out.add(value);
+    const bytes = Buffer.from(value);
+    const padded = bytes.toString("base64");
+    out.add(padded);
+    out.add(padded.replace(/=+$/, ""));
+    const url = bytes.toString("base64url");
+    out.add(url);
+  }
+  return [...out].filter((v) => v.length >= 8);
 }

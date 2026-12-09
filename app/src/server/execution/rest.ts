@@ -1,16 +1,12 @@
 import dns from "node:dns";
 import net from "node:net";
-import Ajv2020 from "ajv/dist/2020.js";
-import RE2 from "re2";
 import { Agent, fetch as undiciFetch } from "undici";
 import { exceedsDepth, hasLongArray } from "../../shared/depth";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
-import {
-  sensitivePatterns,
-  sensitiveStrings,
-  type SecretPayload,
-} from "../vault";
+import { scrubText } from "../scrub";
+import { scrubNeedles, sensitiveStrings, type SecretPayload } from "../vault";
+import { validateInWorker } from "./validation-worker";
 
 const TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -127,21 +123,12 @@ function makeAgent(allowPrivate: boolean) {
 const MAX_ARGUMENT_DEPTH = 500;
 const MAX_ARRAY_ITEMS = 5000;
 
-// The same dialect (JSON Schema 2020-12) that saving a tool checks against.
-// Patterns run on RE2, which cannot backtrack catastrophically: a pattern such
-// as ^(a+)+$ would otherwise let one argument freeze the whole server.
-const ajv = new Ajv2020({
-  strict: false,
-  allErrors: true,
-  code: {
-    regExp: Object.assign(
-      (pattern: string, flags: string) => new RE2(pattern, flags),
-      { code: 'new (require("re2"))' },
-    ),
-  },
-});
-
-export function validateArguments(
+/**
+ * Checks the arguments against the tool's input schema (JSON Schema
+ * 2020-12). The check itself runs in a worker thread with a time limit, see
+ * `validation-worker.ts`.
+ */
+export async function validateArguments(
   def: ToolDefinition,
   args: Record<string, unknown>,
 ) {
@@ -152,8 +139,6 @@ export function validateArguments(
       `the arguments are nested more than ${MAX_ARGUMENT_DEPTH} levels deep`,
     );
   }
-  // Checking `uniqueItems` compares items pairwise, so a very long array
-  // could keep the server busy for minutes.
   if (hasLongArray(args, MAX_ARRAY_ITEMS)) {
     throw new AppError(
       400,
@@ -161,38 +146,40 @@ export function validateArguments(
       `an array in the arguments has more than ${MAX_ARRAY_ITEMS} items`,
     );
   }
-  let validate;
-  try {
-    validate = ajv.compile(def.inputSchema);
-  } catch (e) {
+  const outcome = await validateInWorker(def.inputSchema, args);
+  if (outcome.kind === "bad_schema") {
     throw new AppError(
       400,
       "invalid_schema",
-      `this tool's input schema cannot be used: ${e instanceof Error ? e.message : "unknown error"}`,
+      `this tool's input schema cannot be used: ${outcome.message}`,
     );
   }
-  let valid: boolean;
-  try {
-    valid = validate(args);
-  } catch (e) {
-    if (e instanceof RangeError) {
-      throw new AppError(
-        400,
-        "arguments_too_deep",
-        "the arguments are nested too deeply to check",
-      );
-    }
-    throw e;
-  } finally {
-    // Compiled schemas are cached by object; each call loads a new object, so
-    // without this the cache would grow with every call.
-    ajv.removeSchema(def.inputSchema);
+  if (outcome.kind === "too_deep") {
+    throw new AppError(
+      400,
+      "arguments_too_deep",
+      "the arguments are nested too deeply to check",
+    );
   }
-  if (valid) return;
-  const issues = (validate.errors ?? []).map((e) => ({
+  if (outcome.kind === "failed") {
+    throw new AppError(
+      502,
+      "validation_failed",
+      `the arguments could not be checked: ${outcome.message}`,
+    );
+  }
+  if (outcome.kind !== "done") {
+    throw new AppError(
+      502,
+      "validation_failed",
+      "the arguments could not be checked",
+    );
+  }
+  if (outcome.valid) return;
+  const issues = outcome.errors.map((e) => ({
     path:
       e.instancePath.replace(/^\//, "").replace(/\//g, ".") ||
-      (e.params["missingProperty"] as string | undefined) ||
+      e.missingProperty ||
       "",
     message: e.message ?? "invalid",
   }));
@@ -388,18 +375,8 @@ function buildRequest(
 
 // --- Output hygiene ---
 
-function scrub(
-  text: string,
-  needles: string[],
-  patterns: RegExp[] = [],
-): string {
-  let out = text;
-  for (const needle of needles) {
-    if (needle.length >= 8) out = out.split(needle).join(REDACTED);
-  }
-  // Then any mix of plain and escaped characters (see `sensitivePatterns`).
-  for (const pattern of patterns) out = out.replace(pattern, REDACTED);
-  return out;
+function scrub(text: string, needles: string[]): string {
+  return scrubText(text, needles, REDACTED);
 }
 
 /**
@@ -494,12 +471,13 @@ export async function executeRest(
   secret: SecretPayload | null,
   options: RestOptions = {},
 ): Promise<RestResult> {
-  validateArguments(def, args);
+  await validateArguments(def, args);
   const request = buildRequest(def, args, secret);
   const allowPrivate =
     options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
-  const needles = secret ? sensitiveStrings(secret) : [];
-  const patterns = secret ? sensitivePatterns(secret) : [];
+  const needles = secret ? scrubNeedles(secret) : [];
+  // The longer forms are still used to trim a fragment left at the size cut.
+  const cutNeedles = secret ? sensitiveStrings(secret) : [];
 
   // A literal IP address skips name lookup, so check it directly.
   if (
@@ -525,22 +503,23 @@ export async function executeRest(
     const { text, overflow } = await readCapped(response, margin);
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => {
-      if (key !== "set-cookie") headers[key] = scrub(value, needles, patterns);
+      if (key !== "set-cookie")
+        headers[scrub(key, needles)] = scrub(value, needles);
     });
     // Scrub the whole buffer first, then cut, so a credential across the
     // size limit cannot leak its first part.
-    const scrubbed = scrub(text, needles, patterns);
+    const scrubbed = scrub(text, needles);
     const overLimit =
       overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
     const body = overLimit
-      ? cutAtLimit(scrubbed, needles)
+      ? cutAtLimit(scrubbed, cutNeedles)
       : { text: scrubbed, truncated: false };
     return {
       status: response.status,
       headers,
       body: body.text,
       truncated: body.truncated,
-      requestUrl: scrub(request.displayUrl, needles, patterns),
+      requestUrl: scrub(request.displayUrl, needles),
       method: request.method,
       durationMs: Date.now() - started,
     };
