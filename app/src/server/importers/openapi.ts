@@ -65,6 +65,19 @@ function scanDocument(root: unknown): Scan {
 
   const walk = (node: unknown, at: string) => {
     if (fatal) return;
+    checkDeadline();
+    if (
+      node instanceof Date ||
+      node instanceof Map ||
+      node instanceof Set ||
+      node instanceof Uint8Array
+    ) {
+      fail(
+        at,
+        "uses a YAML date, set, map or binary value, which cannot be imported; write it as a plain string",
+      );
+      return;
+    }
     if (typeof node === "object" && node !== null) {
       if (ancestors.has(node)) {
         fail(
@@ -120,6 +133,26 @@ function scanDocument(root: unknown): Scan {
   return { fatal, warnings };
 }
 
+/**
+ * Wall-clock limit for processing one spec. Parsing runs on the app's only
+ * thread, so anything slower than this would hold every other request. The
+ * check is cooperative: loops call `checkDeadline`.
+ */
+const IMPORT_DEADLINE_MS = 5000;
+let deadline = Number.POSITIVE_INFINITY;
+let deadlineTicks = 0;
+
+function checkDeadline() {
+  deadlineTicks += 1;
+  if (deadlineTicks % 256 !== 0) return;
+  if (Date.now() > deadline) {
+    throw invalid(
+      "the spec took too long to process; it is too large or too complex",
+      "document",
+    );
+  }
+}
+
 /** Offset in the text of the first repeated key of any mapping, or null. Linear in the size of the document. */
 function duplicateKey(root: Node | null): number | null {
   const stack: unknown[] = [root];
@@ -131,7 +164,7 @@ function duplicateKey(root: Node | null): number | null {
         if (!isPair(item)) continue;
         const key = item.key;
         if (isScalar(key)) {
-          const id = `${typeof key.value}:${String(key.value)}`;
+          const id = String(key.value);
           if (seen.has(id)) return key.range?.[0] ?? 0;
           seen.add(id);
         }
@@ -164,8 +197,8 @@ function parseText(content: string): { value: unknown; warnings: string[] } {
     merge: true,
     uniqueKeys: false,
   });
-  const err = doc.errors[0];
-  if (!err) {
+  const err = doc.errors[0] ?? doc.warnings[0];
+  if (!doc.errors[0] && !doc.warnings[0]) {
     const dup = duplicateKey(doc.contents as Node | null);
     if (dup !== null) {
       const { line, col } = positionAt(content, dup);
@@ -228,18 +261,86 @@ const EXTERNAL_REF =
   /^(\.{0,2}\/|[a-z][a-z0-9+.-]*:|[^#\s]+\.(ya?ml|json)(#.*)?$)/i;
 
 const MAX_RESOLVE_DEPTH = 300;
+/** Characters of text one operation may expand to, and the whole import. */
+const MAX_OPERATION_CHARS = 2_000_000;
+const MAX_TOTAL_CHARS = 64_000_000;
+
+/** Keywords that describe a schema without constraining values. */
+const ANNOTATIONS = new Set([
+  "description",
+  "title",
+  "example",
+  "examples",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "default",
+  "$comment",
+]);
+
+/** Keeps a path label short, so building it never costs more than a few bytes. */
+function joinAt(at: string, key: string): string {
+  const next = at ? `${at}.${key.slice(0, 60)}` : key.slice(0, 60);
+  return next.length > 300 ? next.slice(-300) : next;
+}
 
 /** Replaces internal $refs with what they point at, cutting recursion. */
 class RefResolver {
   private budget = MAX_EXPANDED_NODES;
   private totalBudget = MAX_TOTAL_EXPANDED_NODES;
   private depth = 0;
+  private operationChars = MAX_OPERATION_CHARS;
+  private totalChars = MAX_TOTAL_CHARS;
+  /** Each distinct $ref text is looked up once, and named by a small number. */
+  private readonly targets = new Map<string, unknown>();
+  private readonly ids = new Map<string, string>();
+  /** From 3.1 on, keywords next to a $ref apply together with the target. */
+  private readonly strict: boolean;
   readonly warnings: string[] = [];
 
-  constructor(private readonly root: Json) {}
+  constructor(private readonly root: Json) {
+    const version = root["openapi"];
+    this.strict = typeof version === "string" && !version.startsWith("3.0");
+  }
 
   startOperation() {
     this.budget = MAX_EXPANDED_NODES;
+    this.operationChars = MAX_OPERATION_CHARS;
+  }
+
+  private charge(length: number) {
+    this.operationChars -= length;
+    this.totalChars -= length;
+    if (this.totalChars < 0) {
+      throw new InvalidSpec(
+        "the spec is too large to expand: its $refs add up to too much text",
+      );
+    }
+    if (this.operationChars < 0) {
+      throw new SkipOperation(
+        "schema is too large once its $refs are expanded (text limit reached)",
+      );
+    }
+  }
+
+  private idOf(ref: string): string {
+    let id = this.ids.get(ref);
+    if (id === undefined) {
+      id = String(this.ids.size);
+      this.ids.set(ref, id);
+    }
+    return id;
+  }
+
+  private merge(resolved: Json, siblings: Json): Json {
+    if (!this.strict) return mergeSiblings(resolved, siblings);
+    const annotations: Json = {};
+    const rest: Json = {};
+    for (const [k, v] of Object.entries(siblings)) {
+      (ANNOTATIONS.has(k) ? annotations : rest)[k] = v;
+    }
+    if (Object.keys(rest).length === 0) return { ...resolved, ...annotations };
+    return { ...annotations, allOf: [resolved, rest] };
   }
 
   resolve(
@@ -268,6 +369,8 @@ class RefResolver {
     at: string,
     asMap: boolean,
   ): unknown {
+    checkDeadline();
+    if (typeof node === "string") this.charge(node.length);
     if (--this.totalBudget < 0) {
       throw new InvalidSpec(
         "the spec is too large to expand: its $refs add up to too many schema nodes",
@@ -299,28 +402,34 @@ class RefResolver {
       if (!ref.startsWith("#/")) {
         throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
       }
-      if (stack.includes(ref)) {
+      const refId = this.idOf(ref);
+      if (stack.includes(refId)) {
         this.warnings.push(
           `recursive schema ${ref} was cut at ${at || "root"} (replaced by an open schema)`,
         );
         return {};
       }
-      const target = pointerGet(this.root, ref);
+      let target = this.targets.get(ref);
+      if (target === undefined) {
+        target = pointerGet(this.root, ref);
+        if (target !== undefined) this.targets.set(ref, target);
+      }
       if (target === undefined) {
         throw new InvalidSpec(`$ref points at nothing: ${ref}`);
       }
       const siblings = Object.fromEntries(
         Object.entries(node).filter(([key]) => key !== "$ref"),
       );
-      const resolved = this.resolve(target, [...stack, ref], at);
+      const resolved = this.resolve(target, [...stack, refId], at);
       return isObject(resolved) && Object.keys(siblings).length > 0
-        ? mergeSiblings(resolved, this.resolve(siblings, stack, at) as Json)
+        ? this.merge(resolved, this.resolve(siblings, stack, at) as Json)
         : resolved;
     }
 
     const out: Json = {};
     for (const [k, v] of Object.entries(node)) {
-      const here = at ? `${at}.${k}` : k;
+      const here = joinAt(at, k);
+      this.charge(k.length);
       if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
       else if (!asMap && SCHEMA_MAPS.has(k)) {
         out[k] = this.resolve(v, stack, here, true);
@@ -422,6 +531,8 @@ const MAX_NAME = 64;
  * ends with a short hash of the whole name, so two long names that share a
  * prefix stay different, and the same spec always yields the same names.
  */
+const suffixCounters = new WeakMap<Set<string>, Map<string, number>>();
+
 function trimUnderscores(text: string): string {
   let start = 0;
   let end = text.length;
@@ -478,6 +589,15 @@ const PATH_ITEM_FIELDS = new Set([
 ]);
 
 export function parseOpenApi(content: string): ParsedImport {
+  deadline = Date.now() + IMPORT_DEADLINE_MS;
+  try {
+    return parseOpenApiWithin(content);
+  } finally {
+    deadline = Number.POSITIVE_INFINITY;
+  }
+}
+
+function parseOpenApiWithin(content: string): ParsedImport {
   const { value: root, warnings: scanWarnings } = parseText(content);
   if (!isObject(root)) {
     throw invalid(
@@ -555,6 +675,7 @@ export function parseOpenApi(content: string): ParsedImport {
     for (const method of METHODS) {
       const operation = rawItem[method];
       if (operation === undefined) continue;
+      checkDeadline();
       const label = `${method.toUpperCase()} ${path}`;
       if (!isObject(operation)) {
         throw invalid(
@@ -687,8 +808,19 @@ function buildTool(
     // Leave room for the suffix so the result stays within 64 characters.
     const withSuffix = (n: number) =>
       `${name.slice(0, MAX_NAME - `_${n}`.length)}_${n}`;
-    let n = 2;
-    while (usedNames.has(withSuffix(n))) n += 1;
+    // Remember where the last search for this name ended, so thousands of
+    // operations sharing one name do not each start counting from 2 again.
+    let counters = suffixCounters.get(usedNames);
+    if (!counters) {
+      counters = new Map();
+      suffixCounters.set(usedNames, counters);
+    }
+    let n = counters.get(name) ?? 2;
+    while (usedNames.has(withSuffix(n))) {
+      n += 1;
+      checkDeadline();
+    }
+    counters.set(name, n + 1);
     warnings.push(
       `${method.toUpperCase()} ${path}: name '${name}' was already used; renamed to '${withSuffix(n)}'`,
     );
