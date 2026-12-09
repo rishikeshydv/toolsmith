@@ -326,7 +326,6 @@ export async function importTools(
       return true;
     });
     const keep = creatable.length > 0;
-    const keptFiles = keep ? (parsed.files ?? []) : [];
     // A file already on the server with different content is refused whether
     // or not this import creates a tool, so a changed helper is never ignored
     // without a word.
@@ -378,12 +377,12 @@ export async function importTools(
       })
       .from(serverFiles)
       .where(eq(serverFiles.serverId, serverId));
-    const incoming =
-      creatable.reduce(
-        (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
-        0,
-      ) +
-      keptFiles.reduce((total, f) => total + Buffer.byteLength(f.content), 0);
+    // The new files are already stored in this transaction, so `heldFiles`
+    // counts them; only the new definitions are still to add.
+    const incoming = creatable.reduce(
+      (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
+      0,
+    );
     const [rows] = await tx
       .select({ count: sql<number>`count(*)` })
       .from(tools)

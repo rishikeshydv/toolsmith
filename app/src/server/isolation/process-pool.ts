@@ -93,6 +93,29 @@ process.once("exit", () => {
   }
 });
 
+/**
+ * Frees space in a map of fading records: drops records that have faded to
+ * nothing and, if that is not enough, the oldest ones. Never clears the lot, so
+ * a crowd of accounts cannot wipe everyone's record by filling the map.
+ */
+function trim(
+  records: Map<string, { score?: number; secs?: number; at: number }>,
+  halfLifeMs: number,
+) {
+  const now = Date.now();
+  for (const [key, record] of records) {
+    const value = record.score ?? record.secs ?? 0;
+    if (value * 0.5 ** ((now - record.at) / halfLifeMs) < 0.05) {
+      records.delete(key);
+    }
+  }
+  let excess = records.size - 9_000;
+  for (const key of records.keys()) {
+    if (excess-- <= 0) break;
+    records.delete(key);
+  }
+}
+
 export class ProcessPool<Q, R> {
   private readonly slots: Slot[];
   private readonly waiting = new Map<string, Job<Q, R>[]>();
@@ -123,8 +146,10 @@ export class ProcessPool<Q, R> {
         new PoolBusyError("owner", "this caller has too many jobs running"),
       );
     }
+    // A caller turned away because the queue is full has done nothing wrong, so
+    // it is not charged: charging it made an honest caller who retried rank
+    // behind the very accounts that were holding the queue's places.
     if (this.queued >= this.options.maxQueue && !this.makeRoomFor(owner)) {
-      this.punish(owner, 0.2);
       return Promise.reject(
         new PoolBusyError("queue", "too many jobs are waiting"),
       );
@@ -186,8 +211,13 @@ export class ProcessPool<Q, R> {
     // A caller that already has a job on a child ranks behind every caller
     // that has nothing running: otherwise a crowd of accounts that have never
     // finished a job (and so cost nothing yet) would all tie with a newcomer.
-    const total = seconds + 5 * failures + 2 * (this.running.get(owner) ?? 0);
-    return total < 0.05 ? 0 : total;
+    // Each job a caller has waiting counts too, so the owners of a full queue
+    // do not all look as innocent as a newcomer.
+    const waiting = this.waiting.get(owner)?.length ?? 0;
+    const cost = seconds + 5 * failures;
+    return (
+      (cost < 0.05 ? 0 : cost) + 2 * (this.running.get(owner) ?? 0) + waiting
+    );
   }
 
   /** Counts a failure against a caller (used for failures the pool itself cannot see). */
@@ -203,7 +233,7 @@ export class ProcessPool<Q, R> {
    * start would all look as innocent as a newcomer.
    */
   private punish(owner: string, weight = 1) {
-    if (this.penalties.size > 10_000) this.penalties.clear();
+    if (this.penalties.size > 10_000) trim(this.penalties, 60_000);
     const now = Date.now();
     const old = this.penalties.get(owner);
     const score = old ? old.score * 0.5 ** ((now - old.at) / 60_000) : 0;
@@ -211,7 +241,7 @@ export class ProcessPool<Q, R> {
   }
 
   private charge(owner: string, seconds: number) {
-    if (this.usage.size > 10_000) this.usage.clear();
+    if (this.usage.size > 10_000) trim(this.usage, 30_000);
     const now = Date.now();
     const old = this.usage.get(owner);
     const before = old ? old.secs * 0.5 ** ((now - old.at) / 30_000) : 0;

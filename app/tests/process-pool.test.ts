@@ -421,4 +421,26 @@ describe("process pool", () => {
     expect(Date.now() - started).toBeLessThan(3000);
     await Promise.all([blocker, ...crowd]);
   }, 40_000);
+
+  test("test_M3_isolation_a_newcomer_takes_a_place_from_accounts_that_only_wait", async () => {
+    const pool = workPool(4, 20_000, 1);
+    const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
+    // Four accounts that have never finished a job fill the queue.
+    const crowd = [0, 1, 2, 3].map((i) =>
+      pool.run(`crowd${i}`, { who: `crowd${i}` }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    // A newcomer is not turned away, and keeps a clean record when it is
+    // turned away for another reason, so retrying never ranks it lower.
+    const newcomer = await Promise.race([
+      pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+        (r) => r.kind,
+        () => "refused",
+      ),
+      new Promise((r) => setTimeout(() => r("pending"), 200)),
+    ]);
+    expect(newcomer).toBe("pending");
+    const results = await Promise.all([blocker, ...crowd]);
+    expect(results.some((r) => r.kind === "expired")).toBe(true);
+  }, 30_000);
 });

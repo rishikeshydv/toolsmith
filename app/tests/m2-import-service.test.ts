@@ -226,4 +226,18 @@ describe("M2 saving an import", () => {
     expect((err as AppError).status).toBe(409);
     expect((await files(c.server.id))[0]!.content).toBe("x = 1\n");
   });
+
+  test("test_M2_D3_new_files_are_counted_once_against_the_server_size_limit", async () => {
+    const c = await newServer("imp-size-once");
+    const big = (tag: string) => `# ${tag}\n` + "x".repeat(40 * 1024 * 1024);
+    for (const [i, name] of ["one", "two"].entries()) {
+      await importTools(env.db, c.caller, c.server.id, {
+        definitions: [pyTool(`tool_${name}`, `${name}.py`)],
+        skipped: [],
+        warnings: [],
+        files: [{ path: `${name}.py`, content: big(String(i)) }],
+      });
+    }
+    expect(await files(c.server.id)).toHaveLength(2);
+  }, 120_000);
 });
