@@ -254,7 +254,9 @@ function findBadReference(schema: Record<string, unknown>): string | null {
     } else if (typeof node === "object" && node !== null) {
       for (const [key, value] of Object.entries(node)) {
         const here = at ? `${at}.${key}` : key;
-        if (!asMap && DATA_KEYWORDS.has(key)) continue;
+        if (!asMap && (DATA_KEYWORDS.has(key) || key.startsWith("x-"))) {
+          continue;
+        }
         if (!asMap && IDENTIFIER_KEYWORDS.has(key)) {
           return `uses ${key} (${here}), which is not supported; refer to a shared part with a plain $ref such as "#/$defs/name"`;
         }
