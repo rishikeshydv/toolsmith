@@ -358,6 +358,8 @@ export async function listRemovedTools(
  */
 /** The most tool definitions (all versions) one server may hold. */
 const MAX_SERVER_BYTES = 100 * 1024 * 1024;
+const MAX_TOOLS_PER_IMPORT = 5000;
+const MAX_SERVER_TOOLS = 20_000;
 
 export async function importTools(
   db: Db,
@@ -367,7 +369,22 @@ export async function importTools(
 ): Promise<ImportReport> {
   await loadServer(db, caller, serverId);
 
+  if (parsed.definitions.length > MAX_TOOLS_PER_IMPORT) {
+    throw new AppError(
+      400,
+      "too_many_tools",
+      `an import may create at most ${MAX_TOOLS_PER_IMPORT} tools; import it in parts`,
+    );
+  }
+
   return db.transaction(async (tx) => {
+    // Imports into one server take turns, so the size and count checks below
+    // always see the result of the previous import.
+    await tx
+      .select({ id: servers.id })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .for("update");
     for (const file of parsed.files ?? []) {
       const [existing] = await tx
         .select()
@@ -422,6 +439,20 @@ export async function importTools(
       (total, d) => total + JSON.stringify(d).length,
       0,
     );
+    const [rows] = await tx
+      .select({ count: sql<number>`count(*)` })
+      .from(tools)
+      .where(eq(tools.serverId, serverId));
+    if (
+      Number(rows?.count ?? 0) + parsed.definitions.length >
+      MAX_SERVER_TOOLS
+    ) {
+      throw new AppError(
+        400,
+        "server_too_large",
+        `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
+      );
+    }
     if (Number(held?.bytes ?? 0) + incoming > MAX_SERVER_BYTES) {
       throw new AppError(
         400,

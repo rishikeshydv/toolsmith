@@ -314,6 +314,9 @@ const ANNOTATIONS = new Set([
   "$comment",
 ]);
 
+/** Notes about patterns that could not be made strict, collected into the report. */
+let patternNotes: string[] = [];
+
 /** `nullable` means something only in OpenAPI 3.0; later versions ignore it. */
 let nullableIsKeyword = true;
 
@@ -360,6 +363,8 @@ function short(text: string, max = 120): string {
 }
 
 const MAX_SKIPPED = 5000;
+/** Skipped entries thrown away while parsing to keep memory bounded. */
+let droppedSkipped = 0;
 const MAX_WARNINGS = 1000;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */
@@ -615,6 +620,13 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
     if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
     else if (!asMap && k === "pattern" && typeof v === "string") {
       out[k] = fixPattern(v);
+    } else if (!asMap && k === "patternProperties" && isObject(v)) {
+      out[k] = Object.fromEntries(
+        Object.entries(normalizeSchema(v, true) as Json).map(([key, value]) => [
+          fixPattern(key),
+          value,
+        ]),
+      );
     } else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
     else out[k] = normalizeSchema(v);
   }
@@ -662,8 +674,16 @@ function fixPattern(pattern: string): string {
     }
   };
   if (valid(pattern)) return pattern;
-  const candidate = pattern.replace(/\\([^\w\s^$\\.*+?()[\]{}|/-])/g, "$1");
-  return valid(candidate) ? candidate : pattern;
+  const candidate = pattern
+    .replace(/\\([^\w\s^$\\.*+?()[\]{}|/-])/g, "$1")
+    .replace(/\\([_ ])/g, "$1");
+  if (valid(candidate)) return candidate;
+  if (patternNotes.length < 20) {
+    patternNotes.push(
+      `a pattern (${short(pattern, 60)}) is valid only in lenient regular-expression readers and may not work with strict JSON Schema tools`,
+    );
+  }
+  return pattern;
 }
 
 const MAX_NAME = 64;
@@ -723,6 +743,16 @@ function pickServerUrl(...levels: unknown[]): string | null {
   for (const servers of levels) {
     if (Array.isArray(servers) && isObject(servers[0])) {
       const url = fillServerVariables(servers[0]);
+      if (
+        url !== null &&
+        /\{[^{}]+\}/.test(url) &&
+        !warnedServers.has(servers[0])
+      ) {
+        warnedServers.add(servers[0]);
+        serverWarnings.push(
+          "a server URL has variables without a usable default; they were left as written",
+        );
+      }
       if (url === null && !warnedServers.has(servers[0])) {
         warnedServers.add(servers[0]);
         serverWarnings.push(
@@ -766,6 +796,8 @@ export function parseOpenApi(content: string): ParsedImport {
 function parseOpenApiWithin(content: string): ParsedImport {
   const { value: root, warnings: scanWarnings } = parseText(content);
   serverWarnings = [];
+  patternNotes = [];
+  droppedSkipped = 0;
   nullableIsKeyword =
     isObject(root) &&
     typeof root["openapi"] === "string" &&
@@ -821,6 +853,7 @@ function parseOpenApiWithin(content: string): ParsedImport {
   }
 
   for (const [path, rawItem] of Object.entries(isObject(paths) ? paths : {})) {
+    checkDeadline();
     if (path.startsWith("x-")) continue;
     if (!path.startsWith("/")) {
       throw invalid(`path must start with "/"`, `paths.${path}`);
@@ -928,14 +961,32 @@ function parseOpenApiWithin(content: string): ParsedImport {
 
     // Anything else in a path item is reported, never silently dropped. The
     // usual mistake is an upper-case method such as GET, which OpenAPI does not recognise.
-    for (const key of Object.keys(rawItem)) {
-      if (PATH_ITEM_FIELDS.has(key) || key.startsWith("x-")) continue;
-      skipped.push({
-        item: `${key} ${path}`,
-        reason: (METHODS as readonly string[]).includes(key.toLowerCase())
-          ? `HTTP methods in OpenAPI are lower case; '${key}' was ignored`
-          : `'${key}' is not a recognised path item field, so it was ignored`,
-      });
+    {
+      const unknown: string[] = [];
+      let unknownCount = 0;
+      for (const key in rawItem) {
+        if (PATH_ITEM_FIELDS.has(key) || key.startsWith("x-")) continue;
+        unknownCount += 1;
+        if (unknown.length < 6) unknown.push(key);
+        if (unknownCount % 1000 === 0) checkDeadline();
+      }
+      if (unknownCount <= 5) {
+        for (const key of unknown) {
+          skipped.push({
+            item: `${key} ${path}`,
+            reason: (METHODS as readonly string[]).includes(key.toLowerCase())
+              ? `HTTP methods in OpenAPI are lower case; '${key}' was ignored`
+              : `'${key}' is not a recognised path item field, so it was ignored`,
+          });
+        }
+      } else {
+        // One entry for the path item: a block of fields shared by a YAML
+        // alias must not add one entry per field per path.
+        skipped.push({
+          item: `fields of ${path}`,
+          reason: `${unknownCount} fields are not recognised path item fields (${unknown.slice(0, 5).join(", ")}, ...), so they were ignored`,
+        });
+      }
     }
 
     // OpenAPI 3.2 adds a QUERY method and custom methods. Report them instead of dropping them.
@@ -952,15 +1003,37 @@ function parseOpenApiWithin(content: string): ParsedImport {
           `paths.${path}.additionalOperations`,
         );
       }
-      for (const name of Object.keys(rawItem["additionalOperations"])) {
+      const custom: string[] = [];
+      let customCount = 0;
+      for (const name in rawItem["additionalOperations"]) {
+        customCount += 1;
+        if (custom.length < 6) custom.push(name);
+        if (customCount % 1000 === 0) checkDeadline();
+      }
+      if (customCount <= 5) {
+        for (const name of custom) {
+          skipped.push({
+            item: `${name.toUpperCase()} ${path}`,
+            reason:
+              "custom HTTP methods (additionalOperations) are not supported yet",
+          });
+        }
+      } else {
         skipped.push({
-          item: `${name.toUpperCase()} ${path}`,
-          reason:
-            "custom HTTP methods (additionalOperations) are not supported yet",
+          item: `additionalOperations of ${path}`,
+          reason: `${customCount} custom HTTP methods (${custom.slice(0, 5).join(", ")}, ...) are not supported yet`,
         });
       }
     }
-    if (definitions.length + skipped.length === reportedBefore) {
+    if (skipped.length > MAX_SKIPPED * 2) {
+      droppedSkipped += skipped.length - MAX_SKIPPED;
+      skipped.length = MAX_SKIPPED;
+    }
+    checkDeadline();
+    if (
+      definitions.length + skipped.length + droppedSkipped ===
+      reportedBefore
+    ) {
       skipped.push({
         item: `path ${path}`,
         reason: "the path item has no operations, so nothing was imported",
@@ -969,12 +1042,15 @@ function parseOpenApiWithin(content: string): ParsedImport {
   }
 
   warnings.push(...refs.warnings);
+  // Warnings about the whole spec come first, so the cap never hides them.
+  const head: string[] = [];
   if (securedOperations > 0) {
-    warnings.push(
+    head.push(
       `${securedOperations} operation(s) declare security requirements; upstream authentication is configured separately and is not imported`,
     );
   }
-  warnings.push(...serverWarnings);
+  head.push(...serverWarnings, ...patternNotes);
+  warnings.unshift(...head);
   return {
     definitions,
     skipped: capReport(
@@ -983,7 +1059,10 @@ function parseOpenApiWithin(content: string): ParsedImport {
         reason: short(s.reason, 300),
       })),
       MAX_SKIPPED,
-      (n) => ({ item: "more", reason: `and ${n} more skipped items` }),
+      (n) => ({
+        item: "more",
+        reason: `and ${n + droppedSkipped} more skipped items`,
+      }),
     ),
     warnings: capReport(
       warnings.map((w) => short(w, 300)),
