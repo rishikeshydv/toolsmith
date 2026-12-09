@@ -20,8 +20,17 @@ export const CURRENT_KEY_VERSION = 1;
  */
 const MIN_SECRET = 8;
 
-/** Only characters that are safe inside an HTTP header value. */
-const HEADER_SAFE = /^[\x21-\x7e]+$/;
+/**
+ * The characters an API key or bearer token may contain: the alphabet real
+ * keys use (base64, base64url, hex, JWTs, and a few symbols). Quotes,
+ * backslashes, angle brackets, ampersands, percent signs and similar are
+ * refused, because those are exactly the characters that different encoders
+ * (URL, JSON, HTML) rewrite differently, which is how an upstream that echoes
+ * its input could return a credential in a form that is not recognised.
+ */
+const KEY_CHARS = /^[A-Za-z0-9._~+/=:@!$*()-]+$/;
+const KEY_CHARS_MESSAGE =
+  "may contain only letters, digits and . _ ~ + / = : @ ! $ * ( ) -";
 
 export const secretPayloadSchema = z.discriminatedUnion("type", [
   z.object({
@@ -38,10 +47,7 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(MIN_SECRET, `the key must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(
-        HEADER_SAFE,
-        "the key must be printable characters with no spaces or line breaks",
-      ),
+      .regex(KEY_CHARS, `the key ${KEY_CHARS_MESSAGE}`),
   }),
   z.object({
     type: z.literal("bearer"),
@@ -49,10 +55,7 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(MIN_SECRET, `the token must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(
-        HEADER_SAFE,
-        "the token must be printable characters with no spaces or line breaks",
-      ),
+      .regex(KEY_CHARS, `the token ${KEY_CHARS_MESSAGE}`),
   }),
   z.object({
     type: z.literal("basic"),

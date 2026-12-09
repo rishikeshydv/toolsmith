@@ -162,12 +162,19 @@ export function validateArguments(
 }
 
 /**
- * Encodes one value for use as a single path segment. `encodeURIComponent`
- * leaves `.` and `..` alone, and a URL parser treats those as "stay here" and
- * "go up", which would let an argument step outside the tool's own path.
+ * Encodes one value for use as a single path segment. `.` and `..` cannot be
+ * made safe by encoding: a URL parser reads `%2E%2E` as "go up" as well, which
+ * would let an argument step outside the tool's own path. They are refused.
  */
-function encodePathValue(value: string): string {
-  if (value === "." || value === "..") return value.replace(/\./g, "%2E");
+function encodePathValue(value: string, name: string): string {
+  if (value === "." || value === "..") {
+    throw new AppError(
+      400,
+      "invalid_arguments",
+      `${name}: a path value cannot be '.' or '..'`,
+      [{ path: name, message: "cannot be '.' or '..'" }],
+    );
+  }
   return encodeURIComponent(value);
 }
 
@@ -248,7 +255,7 @@ function buildRequest(
         [{ path: name, message: "required for the URL path" }],
       );
     }
-    return encodePathValue(String(args[name]));
+    return encodePathValue(String(args[name]), name);
   });
 
   let url: URL;
@@ -449,8 +456,11 @@ export async function executeRest(
     // Scrub the whole buffer first, then cut, so a credential across the
     // size limit cannot leak its first part.
     const scrubbed = scrub(text, needles);
-    const overLimit = overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
-    const body = overLimit ? cutAtLimit(scrubbed, needles) : { text: scrubbed, truncated: false };
+    const overLimit =
+      overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
+    const body = overLimit
+      ? cutAtLimit(scrubbed, needles)
+      : { text: scrubbed, truncated: false };
     return {
       status: response.status,
       headers,

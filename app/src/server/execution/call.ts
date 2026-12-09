@@ -29,6 +29,13 @@ export async function callTool(
       { path: "arguments", message: "arguments must be an object" },
     ]);
   }
+  if (JSON.stringify(parsed.data.arguments).length > 1024 * 1024) {
+    throw new AppError(
+      413,
+      "arguments_too_large",
+      "the arguments are larger than 1 MB",
+    );
+  }
   const tool = await getTool(db, caller, toolId);
   if (tool.removed) {
     throw new AppError(

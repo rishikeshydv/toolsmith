@@ -96,7 +96,30 @@ const inputSchema = z
       });
       return;
     }
-    if (!ajv.validateSchema(schema)) {
+    // Check the declared dialect first: asking the validator about an
+    // unknown one throws instead of answering.
+    const declared = schema["$schema"];
+    if (
+      declared !== undefined &&
+      (typeof declared !== "string" || !SCHEMA_DIALECT.test(declared))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: `inputSchema declares $schema ${JSON.stringify(declared)}, but only JSON Schema 2020-12 is supported`,
+      });
+      return;
+    }
+    let valid = false;
+    try {
+      valid = ajv.validateSchema(schema) as boolean;
+    } catch (e) {
+      ctx.addIssue({
+        code: "custom",
+        message: `inputSchema cannot be checked: ${e instanceof Error ? e.message : "unknown error"}`,
+      });
+      return;
+    }
+    if (!valid) {
       ctx.addIssue({
         code: "custom",
         message: `inputSchema is not valid JSON Schema: ${ajv.errorsText(ajv.errors)}`,
@@ -109,8 +132,86 @@ const inputSchema = z
         code: "custom",
         message: `inputSchema has a pattern that is not a valid regular expression at ${bad.path}`,
       });
+      return;
+    }
+    const reference = findBadReference(schema);
+    if (reference) {
+      ctx.addIssue({ code: "custom", message: `inputSchema ${reference}` });
     }
   });
+
+const SCHEMA_DIALECT = /^https:\/\/json-schema\.org\/draft\/2020-12\/schema#?$/;
+
+/** Reads an own property only, so inherited names such as `constructor` never resolve. */
+function ownProp(node: unknown, key: string): unknown {
+  if (Array.isArray(node)) {
+    return /^(0|[1-9]\d*)$/.test(key) && Object.hasOwn(node, key)
+      ? node[Number(key)]
+      : undefined;
+  }
+  return typeof node === "object" && node !== null && Object.hasOwn(node, key)
+    ? (node as Record<string, unknown>)[key]
+    : undefined;
+}
+
+/**
+ * A saved schema must be usable when the tool is called, and calling checks
+ * it by compiling it. So: only the dialect this app speaks may be declared,
+ * and a `$ref` must point inside the schema itself and at something that
+ * exists (remote or dangling references make every call fail).
+ */
+function findBadReference(schema: Record<string, unknown>): string | null {
+  const declared = schema["$schema"];
+  if (
+    declared !== undefined &&
+    (typeof declared !== "string" || !SCHEMA_DIALECT.test(declared))
+  ) {
+    return `declares $schema ${JSON.stringify(declared)}, but only JSON Schema 2020-12 is supported`;
+  }
+  const walk = (node: unknown, at: string): string | null => {
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        const hit = walk(node[i], `${at}[${i}]`);
+        if (hit) return hit;
+      }
+    } else if (typeof node === "object" && node !== null) {
+      for (const [key, value] of Object.entries(node)) {
+        const here = at ? `${at}.${key}` : key;
+        if (key === "$ref" && typeof value === "string") {
+          if (!value.startsWith("#")) {
+            return `has a $ref to something outside the schema (${here}); only references inside it are supported`;
+          }
+          let target: unknown = schema;
+          for (const raw of value
+            .slice(1)
+            .split("/")
+            .filter((p, i) => !(i === 0 && p === ""))) {
+            let part: string;
+            try {
+              part = decodeURIComponent(raw);
+            } catch {
+              return `has a $ref that is not a valid pointer (${here})`;
+            }
+            target = ownProp(
+              target,
+              part.replace(/~1/g, "/").replace(/~0/g, "~"),
+            );
+          }
+          if (value !== "#" && target === undefined) {
+            return `has a $ref that points at nothing (${here}: ${value})`;
+          }
+        }
+        const hit = walk(value, here);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(schema, "");
+}
+
+/** The biggest a stored tool definition may be, as JSON. */
+const MAX_DEFINITION_BYTES = 512 * 1024;
 
 /**
  * Where a tool came from and how to reach it, so an imported tool does not
@@ -184,6 +285,13 @@ export const toolDefinitionSchema = z
     source: sourceSchema.optional(),
   })
   .superRefine((def, ctx) => {
+    if (JSON.stringify(def).length > MAX_DEFINITION_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: "the tool definition is larger than 512 KB",
+      });
+      return;
+    }
     const hit = findUnstorable(def);
     if (hit !== null) {
       ctx.addIssue({
