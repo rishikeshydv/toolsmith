@@ -109,21 +109,55 @@ def _parse(file: SourceFile) -> ast.Module | SourceIssue:
         return SourceIssue(file.path, 0, 0, f'cannot be parsed: {e}')
 
 
-def _exported_names(tree: ast.Module) -> set[str] | None:
-    """Returns the names in a static `__all__`, or None if there is none."""
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        if not any(isinstance(t, ast.Name) and t.id == '__all__'
-                   for t in node.targets):
-            continue
-        if isinstance(node.value, (ast.List, ast.Tuple)) and all(
-                isinstance(e, ast.Constant) and isinstance(e.value, str)
-                for e in node.value.elts):
-            return {
-                e.value for e in node.value.elts
-                if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+def _string_list(node: ast.expr | None) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple)) and all(
+            isinstance(e, ast.Constant) and isinstance(e.value, str)
+            for e in node.elts):
+        return [
+            e.value for e in node.elts
+            if isinstance(e, ast.Constant) and isinstance(e.value, str)]
     return None
+
+
+def _is_all(node: ast.expr) -> bool:
+    return isinstance(node, ast.Name) and node.id == '__all__'
+
+
+def _exported_names(tree: ast.Module) -> set[str] | None:
+    """Returns the names in a static `__all__`, or None if there is none.
+
+    Follows what Python does: the last assignment wins, and `+=`, `.extend`
+    and `.append` add to it. If any change cannot be read statically, the
+    answer is None (the underscore rule applies instead).
+    """
+    names: list[str] | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                _is_all(t) for t in node.targets):
+            names = _string_list(node.value)
+        elif isinstance(node, ast.AnnAssign) and _is_all(node.target):
+            names = _string_list(node.value)
+        elif isinstance(node, ast.AugAssign) and _is_all(node.target):
+            added = _string_list(node.value)
+            names = (
+                None if names is None or added is None else names + added)
+        elif (isinstance(node, ast.Expr)
+              and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute)
+              and _is_all(node.value.func.value)
+              and names is not None):
+            method = node.value.func.attr
+            args = node.value.args
+            if method == 'extend' and len(args) == 1:
+                added = _string_list(args[0])
+                names = None if added is None else names + added
+            elif (method == 'append' and len(args) == 1
+                  and isinstance(args[0], ast.Constant)
+                  and isinstance(args[0].value, str)):
+                names = names + [args[0].value]
+            else:
+                names = None
+    return None if names is None else set(names)
 
 
 _BLOCKS = (
@@ -282,6 +316,10 @@ def _build_definition(
                     schema = {'anyOf': [schema, {'type': 'null'}]}
             if found:
                 schema = {**schema, 'default': value}
+            else:
+                warnings.append(
+                    f'{func.name}: the default of {param.arg} is not a plain '
+                    'JSON literal, so no default was recorded')
         if param.arg in notes and notes[param.arg]:
             schema = {**schema, 'description': notes[param.arg]}
         properties[param.arg] = schema

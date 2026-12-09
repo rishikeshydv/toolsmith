@@ -90,3 +90,15 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **The app never trusts the importer's reply: every definition is re-validated with the app's own tool rules, and each tool must point at a file the importer returned** — a faulty or compromised importer cannot store tools the rules would reject.
 - **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
 - **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.
+
+## M2 third verification: fixes (all eight findings)
+
+- `$ref` expansion stops at depth 300 and skips that operation with "nested too deeply" (was a stack overflow and a 500).
+- Docstring `Args:` entry pattern made linear (was quadratic on long whitespace lines, causing a 60 s importer hang).
+- Tool-name cleanup trims underscores with a loop instead of a backtracking pattern.
+- A body property never overwrites a parameter: `body`, then `request_body`, then `request_body_2`, and so on.
+- YAML merge keys (`<<`) are applied, as other YAML readers do.
+- A path with no operations is reported as skipped; an empty `paths` gives a warning; `webhooks` or `additionalOperations` that are not mappings are refused.
+- `__all__` follows Python: last assignment wins, `+=`, `.extend`, `.append` and annotated assignments are read; anything unreadable falls back to the underscore rule.
+- Descriptions are cut at 1024 characters without splitting an emoji.
+- A default that is not a plain JSON literal now produces a warning instead of vanishing.

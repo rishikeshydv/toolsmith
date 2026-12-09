@@ -363,3 +363,51 @@ def test_M2_D3_nul_character_in_a_literal_is_reported() -> None:
            'def f(x: Literal["a\\x00b"]) -> int:\n  return 1\n')
     with pytest.raises(analyzer.SourceError):
         analyze_source(src)
+
+
+def _analyze(source: str) -> analyzer.Analysis:
+    return analyzer.analyze([analyzer.SourceFile('m.py', source)])
+
+
+def test_M2_D4_all_follows_what_python_does() -> None:
+    src = (
+        'def a(x: int) -> int: ...\n'
+        'def b(x: int) -> int: ...\n'
+        'def c(x: int) -> int: ...\n'
+        'def d(x: int) -> int: ...\n'
+        '__all__ = ["a"]\n'
+        '__all__ += ["b"]\n'
+        '__all__.extend(["c"])\n'
+        '__all__.append("d")\n')
+    assert tool_names(_analyze(src)) == ['a', 'b', 'c', 'd']
+
+
+def test_M2_D4_the_last_all_assignment_wins() -> None:
+    src = (
+        'def a(x: int) -> int: ...\n'
+        'def b(x: int) -> int: ...\n'
+        '__all__ = ["a"]\n'
+        '__all__ = ["b"]\n')
+    assert tool_names(_analyze(src)) == ['b']
+
+
+def test_M2_D4_an_annotated_all_is_read() -> None:
+    src = (
+        'def a(x: int) -> int: ...\n'
+        'def b(x: int) -> int: ...\n'
+        '__all__: list[str] = ["a"]\n')
+    assert tool_names(_analyze(src)) == ['a']
+
+
+def test_M2_D3_a_huge_whitespace_line_in_args_is_fast() -> None:
+    import time
+    doc = 'Args:\n    x' + ' ' * 400_000 + 'y\n'
+    src = f'def f(x: int) -> int:\n    """Does it.\n\n    {doc}    """\n'
+    start = time.monotonic()
+    _analyze(src)
+    assert time.monotonic() - start < 2
+
+
+def test_M2_D4_an_unusable_default_is_reported() -> None:
+    result = _analyze('def f(x: str = "\\ud800") -> str: ...\n')
+    assert any('default of x' in w for w in result.warnings)
