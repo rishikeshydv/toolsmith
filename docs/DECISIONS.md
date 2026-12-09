@@ -143,3 +143,12 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 - `__all__` follows Python: last assignment wins, `+=`, `.extend`, `.append` and annotated assignments are read; anything unreadable falls back to the underscore rule.
 - Descriptions are cut at 1024 characters without splitting an emoji.
 - A default that is not a plain JSON literal now produces a warning instead of vanishing.
+
+## M3 second verification: fixes
+
+- **Scrubbing** now also covers: JSON written with `\/` (PHP), every percent-encoding variant (each combination of the punctuation that encoders disagree on, both letter cases), the basic-auth username, and bodies in any charset the upstream declares (or a UTF-16 byte-order mark), which are decoded to text before scrubbing.
+- **Basic-auth username and password** now share the key alphabet (username without `:`). This removes the JSON/HTML/non-ASCII escaping forms entirely instead of listing them one by one. Trade-off, recorded: a service whose password needs `%`, `&`, quotes, spaces or non-ASCII cannot be used yet. Secrets created under the old rules that break the new ones will fail to open (development data only).
+- **Known limit, unchanged**: a list of encodings cannot catch an upstream that transforms the value on purpose (double encoding, hex, reversal, case change). Because a secret is not tied to a host, a workspace member can also point a tool at their own server and read the credential. Tying secrets to allowed hosts is a later item.
+- **ReDoS**: argument validation runs patterns on RE2 (the `re2` package, native, prebuilt binary downloaded at install; its build is allowed in `app/pnpm-workspace.yaml`). RE2 has no lookahead or backreferences, so such a pattern now fails at call time with `400 invalid_schema`.
+- **Deep nesting**: arguments deeper than 500 levels give `400 arguments_too_deep`; a tool definition deeper than 1500 levels is refused at save (iterative depth check, `shared/depth.ts`).
+- Not changed (reported as minor): schemas that save but cannot be called, `$anchor` refs refused at save, no "not callable" tip for non-http base URLs, TRACE offered in the UI.

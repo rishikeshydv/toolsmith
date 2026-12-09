@@ -80,7 +80,7 @@ describe("M3-D3 a credential never leaks, in any form an upstream might echo", (
       secret: {
         type: "basic",
         username: "tester",
-        password: "ZQXKEY-p!~'()*\"\\-tail",
+        password: "ZQXKEY-p!~()*+/=:@$-tail",
       },
     },
   ] as const;

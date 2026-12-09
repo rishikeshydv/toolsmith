@@ -29,6 +29,8 @@ const MIN_SECRET = 8;
  * its input could return a credential in a form that is not recognised.
  */
 const KEY_CHARS = /^[A-Za-z0-9._~+/=:@!$*()-]+$/;
+/** Same alphabet for a basic-auth username, minus ':' (which splits it from the password). */
+const USERNAME_CHARS = /^[A-Za-z0-9._~+/=@!$*()-]+$/;
 const KEY_CHARS_MESSAGE =
   "may contain only letters, digits and . _ ~ + / = : @ ! $ * ( ) -";
 
@@ -63,15 +65,15 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(1)
       .max(256)
-      .refine((v) => !v.includes(":"), "the username cannot contain ':'")
-      // eslint-disable-next-line no-control-regex
-      .refine((v) => !/[\x00-\x1f\x7f]/.test(v), "no control characters"),
+      .regex(
+        USERNAME_CHARS,
+        `the username ${KEY_CHARS_MESSAGE.replace(" : ", " ")}`,
+      ),
     password: z
       .string()
       .min(MIN_SECRET, `the password must be at least ${MIN_SECRET} characters`)
       .max(256)
-      // eslint-disable-next-line no-control-regex
-      .refine((v) => !/[\x00-\x1f\x7f]/.test(v), "no control characters"),
+      .regex(KEY_CHARS, `the password ${KEY_CHARS_MESSAGE}`),
   }),
 ]);
 
@@ -172,6 +174,21 @@ export function open(
 const lowerPercent = (s: string) =>
   s.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
 
+/** Punctuation that some percent-encoders leave as it is and others encode. */
+const OPTIONAL_KEEP = ["~", "!", "*", "(", ")", "'", "/"];
+
+function percentEncode(value: string, keep: string): string {
+  let out = "";
+  for (const byte of Buffer.from(value)) {
+    const ch = String.fromCharCode(byte);
+    out +=
+      /[A-Za-z0-9._-]/.test(ch) || keep.includes(ch)
+        ? ch
+        : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
 /**
  * Every form a credential could take when a server repeats it back: as it was
  * sent, URL-encoded by either encoder in use (`encodeURIComponent` and
@@ -192,6 +209,17 @@ function forms(value: string): string[] {
     add(lowerPercent(url));
   }
   add(JSON.stringify(value).slice(1, -1));
+  // PHP's json_encode (and others) write "/" as "\/".
+  add(JSON.stringify(value).slice(1, -1).replace(/\//g, "\\/"));
+  // Percent-encoders disagree on which punctuation stays as it is (Python's
+  // quote keeps "/" and "~", encodes "*"; JavaScript keeps "!*()"), so try
+  // every combination of the optional characters, in both letter cases.
+  for (let mask = 0; mask < 1 << OPTIONAL_KEEP.length; mask++) {
+    const keep = OPTIONAL_KEEP.filter((_, i) => mask & (1 << i)).join("");
+    const encoded = percentEncode(value, keep);
+    add(encoded);
+    add(lowerPercent(encoded));
+  }
   add(
     value
       .replace(/&/g, "&amp;")
@@ -221,6 +249,7 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
       ).toString("base64");
       return [
         ...forms(payload.password),
+        ...forms(payload.username),
         pair,
         pair.replace(/=+$/, ""),
         Buffer.from(`${payload.username}:${payload.password}`).toString(

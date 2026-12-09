@@ -1,9 +1,12 @@
 import { z } from "zod";
+import { exceedsDepth } from "../../shared/depth";
 import type { Db } from "../db";
 import { AppError } from "../errors";
 import { resolveSecret } from "../secrets-service";
 import { getServer, getTool, type Caller } from "../services";
 import { executeRest, type RestOptions, type RestResult } from "./rest";
+
+const MAX_ARGUMENT_DEPTH = 500;
 
 const inputSchema = z.object({
   arguments: z.record(z.string(), z.unknown()).default({}),
@@ -28,6 +31,13 @@ export async function callTool(
     throw new AppError(400, "invalid_input", 'send {"arguments": {...}}', [
       { path: "arguments", message: "arguments must be an object" },
     ]);
+  }
+  if (exceedsDepth(parsed.data.arguments, MAX_ARGUMENT_DEPTH)) {
+    throw new AppError(
+      400,
+      "arguments_too_deep",
+      `the arguments are nested more than ${MAX_ARGUMENT_DEPTH} levels deep`,
+    );
   }
   if (JSON.stringify(parsed.data.arguments).length > 1024 * 1024) {
     throw new AppError(

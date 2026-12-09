@@ -1,6 +1,7 @@
 import dns from "node:dns";
 import net from "node:net";
 import Ajv2020 from "ajv/dist/2020.js";
+import RE2 from "re2";
 import { Agent, fetch as undiciFetch } from "undici";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
@@ -119,7 +120,18 @@ function makeAgent(allowPrivate: boolean) {
 // --- Building the request ---
 
 // The same dialect (JSON Schema 2020-12) that saving a tool checks against.
-const ajv = new Ajv2020({ strict: false, allErrors: true });
+// Patterns run on RE2, which cannot backtrack catastrophically: a pattern such
+// as ^(a+)+$ would otherwise let one argument freeze the whole server.
+const ajv = new Ajv2020({
+  strict: false,
+  allErrors: true,
+  code: {
+    regExp: Object.assign(
+      (pattern: string, flags: string) => new RE2(pattern, flags),
+      { code: 'new (require("re2"))' },
+    ),
+  },
+});
 
 export function validateArguments(
   def: ToolDefinition,
@@ -138,6 +150,15 @@ export function validateArguments(
   let valid: boolean;
   try {
     valid = validate(args);
+  } catch (e) {
+    if (e instanceof RangeError) {
+      throw new AppError(
+        400,
+        "arguments_too_deep",
+        "the arguments are nested too deeply to check",
+      );
+    }
+    throw e;
   } finally {
     // Compiled schemas are cached by object; each call loads a new object, so
     // without this the cache would grow with every call.
@@ -352,6 +373,22 @@ function scrub(text: string, needles: string[]): string {
 }
 
 /**
+ * Turns the body bytes into text using the charset the upstream declared (or
+ * a byte-order mark), so a credential repeated in UTF-16 or Latin-1 is found
+ * as text and scrubbed. An unknown charset is read as UTF-8.
+ */
+function decodeBody(bytes: Buffer, contentType: string | null): string {
+  let label = /charset\s*=\s*"?([^";\s]+)/i.exec(contentType ?? "")?.[1];
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
+  else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
+  try {
+    return new TextDecoder(label ?? "utf-8").decode(bytes);
+  } catch {
+    return bytes.toString("utf8");
+  }
+}
+
+/**
  * Reads the response up to `MAX_RESPONSE_BYTES` plus `margin` more bytes.
  * The extra margin lets a credential that straddles the size limit be seen
  * whole and scrubbed before the body is cut (see `cutAtLimit`).
@@ -376,7 +413,13 @@ async function readCapped(
     }
     chunks.push(Buffer.from(chunk));
   }
-  return { text: Buffer.concat(chunks).toString("utf8"), overflow };
+  return {
+    text: decodeBody(
+      Buffer.concat(chunks),
+      response.headers.get("content-type"),
+    ),
+    overflow,
+  };
 }
 
 /**
