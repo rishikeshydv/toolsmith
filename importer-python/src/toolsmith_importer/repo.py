@@ -96,13 +96,18 @@ def _wanted(parts: Sequence[str], prefix: str) -> bool:
 
 
 def read_python_files(
-        archive: bytes, prefix: str = '') -> list[analyzer.SourceFile]:
+        archive: bytes,
+        prefix: str = '',
+        notes: list[str] | None = None,
+) -> list[analyzer.SourceFile]:
     """Pulls the `.py` files out of a repository archive.
 
     Args:
         archive: The `.tar.gz` bytes GitHub serves for a repository.
         prefix: If given, only files whose path starts with this folder are
           read, for example `src/mypkg/`.
+        notes: If given, files left out on purpose (ignored folders,
+          symbolic links) are described here as plain sentences.
 
     Returns:
         The files, with paths relative to the repository root.
@@ -116,17 +121,27 @@ def read_python_files(
     files: list[analyzer.SourceFile] = []
     declared = 0
     total = 0
+    ignored_folders = 0
+    links = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
             for member in tar:
                 declared += max(member.size, 0)
                 if declared > MAX_UNPACKED_BYTES:
                     raise RepoError('the repository is too large to read')
-                if not member.isreg() or not member.name.endswith('.py'):
+                if not member.name.endswith('.py'):
+                    continue
+                if member.issym() or member.islnk():
+                    links += 1  # Never followed; said so in the notes.
+                    continue
+                if not member.isreg():
                     continue
                 # Drop the "<repo>-<sha>/" folder GitHub puts at the top.
                 parts = posixpath.normpath(member.name).split('/')[1:]
                 if not parts or '..' in parts or parts[0] == '':
+                    continue
+                if any(p in _SKIPPED_DIRS for p in parts[:-1]):
+                    ignored_folders += 1
                     continue
                 if not _wanted(parts, prefix):
                     continue
@@ -153,18 +168,31 @@ def read_python_files(
                 files.append(analyzer.SourceFile('/'.join(parts), text))
     except (tarfile.TarError, EOFError, OSError) as e:
         raise RepoError(f'the archive could not be read: {e}') from e
+    if notes is not None:
+        if ignored_folders:
+            notes.append(
+                f'{ignored_folders} Python file(s) in folders such as build, '
+                'dist, env, venv and node_modules were not read')
+        if links:
+            notes.append(
+                f'{links} Python symbolic link(s) were not followed')
     if not files:
         raise RepoError('no Python files were found')
     return files
 
 
 def fetch_python_files(
-        url: str, prefix: str = '') -> list[analyzer.SourceFile]:
+        url: str,
+        prefix: str = '',
+        notes: list[str] | None = None,
+) -> list[analyzer.SourceFile]:
     """Downloads a public GitHub repository and returns its Python files.
 
     Args:
         url: A `https://github.com/<owner>/<repo>` URL.
         prefix: Optional folder to restrict to, such as `src/`.
+        notes: If given, things that were left out on purpose are appended
+          here as plain sentences.
 
     Returns:
         The Python files, relative to the repository root.
@@ -174,4 +202,4 @@ def fetch_python_files(
           contents are unusable.
     """
     owner, repo = parse_url(url)
-    return read_python_files(_download(owner, repo), prefix)
+    return read_python_files(_download(owner, repo), prefix, notes)

@@ -62,6 +62,21 @@ The verifier (`docs/verification/M2-1.md`) failed M2-D2, D3 and D4. What changed
 - **Python imports are capped at 10 MB of source in total** (before, only each file was capped).
 - Known and left alone: header parameters and same-name path/query parameters are dropped with a warning rather than blocking the tool; a race on tool names under real Postgres is untested.
 
+## M2 changes after the second independent verification (attempt 2: FAIL)
+
+The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge cases. Rather than patch them one at a time, the causes were fixed as classes, and randomised tests were added that damage thousands of specs and Python files and require "a clear 400, or a report that adds up, never a crash":
+
+- **Characters a database cannot store (NUL, unpaired surrogate halves) are refused up front with their location**, in OpenAPI text (JSON escapes such as `\ud800`) and in Python source (docstrings, defaults, `Literal` values). Python `Literal` values and defaults that JSON cannot carry exactly (infinity, integers beyond 2^53, lone surrogates) are skipped or left out, with a reason, instead of crashing.
+- **The key `__proto__` is refused** (JavaScript treats it specially), and a parameter or path variable named `__proto__` is refused. **`$ref` lookups use own properties only**, so `#/components/schemas/constructor` or `#/__proto__` point at nothing instead of at JavaScript built-ins.
+- **A document that refers to itself through YAML aliases is a 400**, not infinite recursion (found by the randomised test).
+- **Numbers JSON cannot hold (`1e400`, `.inf`) are a 400 naming the place.** Integers beyond 2^53 are kept approximately and the report says so (real specs use `int64` maxima, so refusing them would reject legitimate input).
+- **Nothing is dropped silently any more:** unknown or wrongly-cased path-item keys (`GET`, `gett`), operation callbacks, names in `__all__` that are not plain functions, and Python files and folders left out of a repo import (ignored folders, symbolic links) are all listed.
+- **A spec that is wrong inside fails as a whole:** `parameters` that is not a list, a `requestBody` with no `content`.
+- **A `{variable}` in a path with no parameter definition is added as a required string input, with a warning** — so the tool can still be called.
+- **A required header parameter's warning now says it is required and that the API may refuse calls without it** (headers are still not sent; see Known gaps).
+- **A byte-order mark at the start of a Python file is accepted, as Python itself does.** Empty tuple types and absurdly nested type hints no longer crash the importer.
+- Known gaps, not fixed: header and cookie parameters are not inputs (only path and query are); real Postgres and Python 3.11 are untested.
+
 ## M2 details (decided while building)
 
 - **A Python function is "typed" when every parameter has a type hint; the return hint is not required** — the input schema needs only the parameters, so requiring a return hint would skip useful tools for no gain.
