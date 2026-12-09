@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 // A stand-in for the Anthropic Messages API, for tests and for trying Try Chat without an API key.
 // Usage: node scripts/fake-anthropic.mjs [port]     (default 4020)
 //        then start the app with ANTHROPIC_API_KEY=anything ANTHROPIC_BASE_URL=http://127.0.0.1:4020
@@ -144,7 +146,7 @@ export function createFakeAnthropic() {
   return { server, requests };
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const port = Number(process.argv[2] ?? 4020);
   createFakeAnthropic().server.listen(port, "127.0.0.1", () => console.log(`fake Anthropic API on http://127.0.0.1:${port}`));
 }

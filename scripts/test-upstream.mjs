@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 // A tiny API for testing upstream authentication. Each route needs a different kind of credential.
 // Usage: node scripts/test-upstream.mjs [port]   (default 4010)
 //
@@ -87,7 +89,7 @@ export function createUpstream() {
   });
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const port = Number(process.argv[2] ?? 4010);
   createUpstream().listen(port, "127.0.0.1", () => console.log(`test upstream on http://127.0.0.1:${port}`));
 }

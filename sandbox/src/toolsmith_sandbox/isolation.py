@@ -7,8 +7,10 @@ never runs tool code in its own process.
 
 Two backends exist, chosen by the operating system:
 
-* macOS: `sandbox-exec` with a deny-by-default Seatbelt profile. Used for
-  development and tested here.
+* macOS: `sandbox-exec` with a deny-by-default Seatbelt profile. For
+  development only, and only when `SANDBOX_ALLOW_DEV_MACOS=1`: Seatbelt
+  cannot stop a tool from reading the command line and environment of other
+  processes run by the same user.
 * Linux: `bubblewrap` (`bwrap`) with every namespace unshared. In production
   this runs inside a gVisor container. It is written to the same contract but
   has not been run on a Linux host yet.
@@ -32,6 +34,15 @@ _DENIED_READS = (
     '/private/etc', '/etc', '/private/var', '/var', '/private/tmp', '/tmp',
     '/Users', '/Volumes', '/Applications', '/Library', '/opt', '/usr/local',
     '/home', '/root', '/mnt', '/srv', '/media')
+
+
+# The macOS backend is refused unless this is set to 1 (see `detect`).
+DEV_MACOS_VARIABLE = 'SANDBOX_ALLOW_DEV_MACOS'
+
+_WRITE_OPERATIONS = (
+    'file-write-data', 'file-write-create', 'file-write-unlink',
+    'file-write-mode', 'file-write-flags', 'file-write-times',
+    'file-write-xattr', 'file-write-setugid', 'file-write-owner')
 
 
 class SandboxUnavailableError(Exception):
@@ -114,7 +125,15 @@ class SeatbeltBackend:
             f'  (subpath "{_check_path(python_prefix)}")',
             f'  (subpath "{_check_path(workdir)}"))',
             f'(allow file-write* (subpath "{workdir}"))',
+            # Apple's base profile allows writing any file called
+            # .CFUserTextEncoding, and a socket to the system log. A bare
+            # "deny file-write*" does not override those more specific
+            # allowances, so each specific operation is denied outside the
+            # scratch folder.
+            *(f'(deny {op} (require-not (subpath "{workdir}")))'
+              for op in _WRITE_OPERATIONS),
             '(deny network*)',
+            '(deny network-outbound (literal "/private/var/run/syslog"))',
             '',
         ])
 
@@ -193,6 +212,13 @@ def detect() -> Backend:
           tool code must not be run here.
     """
     if sys.platform == 'darwin' and pathlib.Path(_SEATBELT).exists():
+        if os.environ.get(DEV_MACOS_VARIABLE) != '1':
+            raise SandboxUnavailableError(
+                'the macOS sandbox is for development only: it cannot stop '
+                "a tool from reading other processes' command lines and "
+                'environments (including secrets) run by the same user. '
+                f'Set {DEV_MACOS_VARIABLE}=1 to use it anyway, on a '
+                'machine with nothing secret in its environment')
         return SeatbeltBackend()
     if sys.platform.startswith('linux'):
         bwrap = shutil.which('bwrap')

@@ -549,3 +549,55 @@ describe("M4 chat edge cases", () => {
     expect(r.trace).toEqual([]);
   });
 });
+
+describe("M4 chat after the first verification", () => {
+  test("test_M4_D3_two_sends_on_one_chat_at_once_never_lose_a_traced_call", async () => {
+    const a = await setupServer("busy");
+    const first = await sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: 'CALL get_item {"id":"1"}' },
+      { ...options, client },
+    );
+    const send = (id: string) =>
+      sendChatMessage(
+        env.db,
+        a.caller,
+        a.server.id,
+        {
+          runId: first.runId,
+          model: "claude-sonnet-5-5",
+          message: `CALL get_item {"id":"${id}"}`,
+        },
+        { ...options, client },
+      );
+    const results = await Promise.allSettled([send("2"), send("3"), send("4")]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    for (const r of results) {
+      if (r.status === "rejected") {
+        expect(r.reason).toMatchObject({ status: 409, code: "chat_busy" });
+      }
+    }
+    // Every call that ran is in the stored trace, and the chat is usable again.
+    const chat = await getChat(env.db, a.caller, a.server.id, first.runId);
+    expect(chat.trace).toHaveLength(2);
+    await send("5");
+  });
+
+  test("test_M4_D3_a_run_id_that_is_not_a_uuid_is_a_400", async () => {
+    const a = await setupServer("badrun");
+    for (const runId of ["x\u0000y", "not-a-uuid", ""]) {
+      const err = await failure(
+        sendChatMessage(
+          env.db,
+          a.caller,
+          a.server.id,
+          { runId, model: "claude-sonnet-5-5", message: "hi" },
+          { ...options, client },
+        ),
+      );
+      expect(err.status).toBe(400);
+    }
+  });
+});

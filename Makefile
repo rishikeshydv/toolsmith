@@ -32,6 +32,6 @@ dev:
 	trap 'kill 0' INT TERM; \
 	go -C gateway run . & \
 	uv --directory importer-python run uvicorn toolsmith_importer.api:create_app --factory --port 8081 & \
-	uv --directory sandbox run uvicorn toolsmith_sandbox.api:create_app --factory --port 8082 & \
+	SANDBOX_ALLOW_DEV_MACOS=1 uv --directory sandbox run uvicorn toolsmith_sandbox.api:create_app --factory --port 8082 & \
 	pnpm --dir app dev & \
 	wait

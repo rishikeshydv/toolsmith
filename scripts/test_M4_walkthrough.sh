@@ -46,7 +46,7 @@ node "$root/scripts/fake-anthropic.mjs" "$model_port" >"$tmp/model.log" 2>&1 &
 pids+=($!)
 uv --directory "$root/importer-python" run uvicorn toolsmith_importer.api:create_app --factory --port "$imp_port" >"$tmp/importer.log" 2>&1 &
 pids+=($!)
-uv --directory "$root/sandbox" run uvicorn toolsmith_sandbox.api:create_app --factory --port "$sbx_port" >"$tmp/sandbox.log" 2>&1 &
+SANDBOX_ALLOW_DEV_MACOS=1 uv --directory "$root/sandbox" run uvicorn toolsmith_sandbox.api:create_app --factory --port "$sbx_port" >"$tmp/sandbox.log" 2>&1 &
 pids+=($!)
 mkdir -p "$tmp/data"
 PGLITE_DIR="$tmp/data/db" \

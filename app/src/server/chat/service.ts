@@ -36,7 +36,7 @@ const SYSTEM_PROMPT = [
 ].join(" ");
 
 const inputSchema = z.object({
-  runId: z.string().min(1).optional(),
+  runId: z.uuid().optional(),
   model: z.enum(MODEL_IDS, {
     error: `model must be one of: ${MODEL_IDS.join(", ")}`,
   }),
@@ -89,6 +89,10 @@ export interface ChatReply {
   /** How many times the model was called for this message. */
   steps: number;
   trace: TraceEntry[];
+  /** How many of the server's tools the model was offered (at most 128). */
+  toolsOffered: number;
+  /** Tools that exist but were not offered because of the 128 cap. */
+  toolsOmitted: number;
 }
 
 export interface ChatOptions {
@@ -189,6 +193,41 @@ export async function sendChatMessage(
   input: unknown,
   options: ChatOptions = {},
 ): Promise<ChatReply> {
+  // One message at a time per chat: two sends on the same conversation would
+  // both build on the same history, run real tool calls, and then collide
+  // when saving, losing calls that already happened from the trace.
+  const requested =
+    typeof input === "object" && input !== null && "runId" in input
+      ? (input as { runId: unknown }).runId
+      : undefined;
+  const key = typeof requested === "string" ? requested : null;
+  if (key !== null) {
+    if (busyRuns.has(key)) {
+      throw new AppError(
+        409,
+        "chat_busy",
+        "this chat is still answering the previous message; wait for it to finish",
+      );
+    }
+    busyRuns.add(key);
+  }
+  try {
+    return await sendChatMessageUnlocked(db, caller, serverId, input, options);
+  } finally {
+    if (key !== null) busyRuns.delete(key);
+  }
+}
+
+/** Chats with a message in flight in this process. */
+const busyRuns = new Set<string>();
+
+async function sendChatMessageUnlocked(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+  input: unknown,
+  options: ChatOptions = {},
+): Promise<ChatReply> {
   const parsed = inputSchema.safeParse(input);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => ({
@@ -250,9 +289,11 @@ export async function sendChatMessage(
   }
 
   // The server's active tools, in a fixed order so the request is stable.
-  const records = (await listTools(db, caller, serverId))
-    .sort((a, b) => a.definition.name.localeCompare(b.definition.name))
-    .slice(0, MAX_TOOLS);
+  const allRecords = (await listTools(db, caller, serverId)).sort((a, b) =>
+    a.definition.name.localeCompare(b.definition.name),
+  );
+  const records = allRecords.slice(0, MAX_TOOLS);
+  const toolsOmitted = allRecords.length - records.length;
   const byName = new Map(records.map((t) => [t.definition.name, t]));
   const tools: Anthropic.Tool[] = records.map((t) => ({
     name: t.definition.name,
@@ -450,6 +491,8 @@ export async function sendChatMessage(
     stopReason,
     steps: Math.min(steps, maxSteps),
     trace,
+    toolsOffered: records.length,
+    toolsOmitted,
   };
 }
 

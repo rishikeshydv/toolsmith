@@ -117,12 +117,12 @@ Tool responses also carry `warnings` (the same tips the editor shows). A hand-bu
 
 | Where | Isolation | Status |
 | --- | --- | --- |
-| macOS (development) | `sandbox-exec` with a deny-by-default profile | Tested, including hostile tools |
+| macOS (development only) | `sandbox-exec` with a deny-by-default profile | Tested, including hostile tools. **Refuses to start unless `SANDBOX_ALLOW_DEV_MACOS=1`** (`make dev` sets it), because it cannot stop a tool from reading the command line and environment of other processes run by the same user, secrets included |
 | Linux (production) | `bubblewrap` with every namespace unshared, inside gVisor | Written to the same contract, **not yet run on Linux** |
 
 A tool receives its arguments as JSON values, so a parameter typed as a date arrives as text. A tool that raises, times out or returns something that is not JSON shows up as a normal failed result with the error and what it printed.
 
-**Try Chat** (`Try Chat` link on a server page) lets you pick Claude Sonnet 5.5 or Claude Haiku 5.5 and chat with it; the model can call the server's tools. Each call is shown with what the model asked for, the request sent upstream (credentials removed), the response, and for Python the function and what it printed. A chat stays on the model it started with. The tool loop stops after 8 model calls.
+**Try Chat** (`Try Chat` link on a server page) lets you pick Claude Sonnet 5.5 or Claude Haiku 5.5 and chat with it; the model can call the server's tools. Each call is shown with what the model asked for, the request sent upstream (credentials removed), the response, and for Python the function and what it printed. A chat stays on the model it started with, and takes one message at a time (a second send while one is running gets `409 chat_busy`; this lock is per app process). If a server has more than 128 tools only the first 128 (by name) are offered, and the reply says how many were left out (`toolsOffered`, `toolsOmitted`). The tool loop stops after 8 model calls.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
