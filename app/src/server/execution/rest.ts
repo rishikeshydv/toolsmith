@@ -489,6 +489,7 @@ export async function executeRest(
       REDACTED,
       MAX_RESPONSE_BYTES,
       overflow,
+      margin,
     );
     return {
       status: response.status,

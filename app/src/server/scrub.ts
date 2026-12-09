@@ -200,19 +200,27 @@ function search(
   }
 }
 
-/** The merged spans of `text` (as [start, end) offsets) where a needle appears, however escaped. */
+/**
+ * The merged spans of `text` (as [start, end) offsets) where a needle
+ * appears, however escaped. Matches are counted in a difference array as they
+ * are found, so a body made of millions of overlapping matches costs time but
+ * no memory, and later decoding rounds add nothing that was already counted.
+ */
 export function findSpans(
   text: string,
   needles: string[],
 ): Array<[number, number]> {
   const usable = needles.filter((n) => n.length >= 8);
   if (usable.length === 0 || text.length === 0) return [];
-  const spans: Array<[number, number]> = [];
+  const diff = new Int32Array(text.length + 1);
+  let any = false;
   let stream = streamOf(text);
   for (let round = 0; round <= MAX_ROUNDS; round++) {
     for (const needle of usable) {
       search(stream, needle, (from, to) => {
-        spans.push([stream.starts[from]!, stream.ends[to]!]);
+        diff[stream.starts[from]!]! += 1;
+        diff[stream.ends[to]!]! -= 1;
+        any = true;
       });
     }
     if (round === MAX_ROUNDS) break;
@@ -220,12 +228,17 @@ export function findSpans(
     if (next.length === stream.length) break; // nothing was escaped
     stream = next;
   }
-  spans.sort((a, b) => a[0] - b[0]);
+  if (!any) return [];
   const merged: Array<[number, number]> = [];
-  for (const span of spans) {
-    const last = merged[merged.length - 1];
-    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
-    else merged.push([span[0], span[1]]);
+  let depth = 0;
+  let open = -1;
+  for (let i = 0; i <= text.length; i++) {
+    depth += diff[i]!;
+    if (depth > 0 && open < 0) open = i;
+    else if (depth <= 0 && open >= 0) {
+      merged.push([open, i]);
+      open = -1;
+    }
   }
   return merged;
 }
@@ -268,16 +281,19 @@ export function scrubAndCut(
   replacement: string,
   maxBytes: number,
   forceCut: boolean,
+  tailMargin = 0,
 ): { text: string; truncated: boolean } {
   const bytes = Buffer.from(text, "utf8");
   if (!forceCut && bytes.length <= maxBytes) {
     return { text: scrubText(text, needles, replacement), truncated: false };
   }
   // The longest start that fits in maxBytes, without splitting a character.
-  let cut = bytes
-    .subarray(0, maxBytes)
-    .toString("utf8")
-    .replace(/�+$/, "").length;
+  // Text that was read only in part always loses its last `tailMargin` bytes,
+  // whatever the charset it was decoded from.
+  const limit = forceCut
+    ? Math.max(0, Math.min(maxBytes, bytes.length - tailMargin))
+    : maxBytes;
+  let cut = bytes.subarray(0, limit).toString("utf8").replace(/�+$/, "").length;
   const spans = findSpans(text, needles);
   for (const [start, end] of spans) {
     if (start < cut && cut < end) {

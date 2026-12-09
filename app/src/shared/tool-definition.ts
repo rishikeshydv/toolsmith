@@ -216,6 +216,20 @@ const SCHEMA_MAPS = new Set([
   "dependentSchemas",
 ]);
 
+/**
+ * Keywords that give a schema an identity. Their names stay registered in the
+ * checker after a call, so one user's schema could break another's; they are
+ * not needed, because references inside one schema are plain `#/...` paths.
+ */
+const IDENTIFIER_KEYWORDS = new Set([
+  "$id",
+  "$anchor",
+  "$dynamicAnchor",
+  "$dynamicRef",
+  "$recursiveAnchor",
+  "$recursiveRef",
+]);
+
 function findBadReference(schema: Record<string, unknown>): string | null {
   const declared = schema["$schema"];
   if (
@@ -236,6 +250,9 @@ function findBadReference(schema: Record<string, unknown>): string | null {
       for (const [key, value] of Object.entries(node)) {
         const here = at ? `${at}.${key}` : key;
         if (!asMap && DATA_KEYWORDS.has(key)) continue;
+        if (!asMap && IDENTIFIER_KEYWORDS.has(key)) {
+          return `uses ${key} (${here}), which is not supported; refer to a shared part with a plain $ref such as "#/$defs/name"`;
+        }
         if (!asMap && key === "$ref" && typeof value === "string") {
           if (!value.startsWith("#")) {
             return `has a $ref to something outside the schema (${here}); only references inside it are supported`;

@@ -135,26 +135,60 @@ describe("M3 executor safety: a bounded, fair checker", () => {
     expect(outcomes).toContain("validation_timeout");
   }, 30_000);
 
-  test("test_M3_executor_a_failed_compile_does_not_poison_another_users_schema", async () => {
-    const id = "https://example.com/shared-schema";
-    const broken = withSchema({
-      $id: id,
-      type: "object",
-      properties: { a: { type: "string", pattern: "(?=a)b" } },
-    });
-    await expect(
-      executeRest(broken, { a: "x" }, null, { owner: "a" }),
-    ).rejects.toMatchObject({ code: "invalid_schema" });
+  test("test_M3_executor_a_schema_with_an_identifier_is_refused_at_save", () => {
+    for (const schema of [
+      { $id: "https://example.com/shared", type: "object" },
+      {
+        type: "object",
+        properties: { a: { $anchor: "x", type: "string" } },
+      },
+      { type: "object", $defs: { d: { $id: "https://example.com/d" } } },
+    ]) {
+      const parsed = toolDefinitionSchema.safeParse({
+        ...restTool(baseUrl, "/x"),
+        inputSchema: schema,
+      });
+      expect(parsed.success).toBe(false);
+    }
+  });
+
+  test("test_M3_executor_ordinary_parallel_calls_from_one_user_never_get_busy", async () => {
     reply = Buffer.from("fine");
-    const good = withSchema({
-      $id: id,
+    const def = withSchema({
       type: "object",
-      properties: { a: { type: "string" } },
+      properties: { n: { type: "integer" }, s: { type: "string" } },
+      required: ["n"],
     });
-    const result = await executeRest(good, { a: "x" }, null, {
-      owner: "b",
-      allowPrivate: true,
-    });
-    expect(result.body).toBe("fine");
+    const results = await Promise.allSettled(
+      Array.from({ length: 30 }, (_, i) =>
+        executeRest(def, { n: i, s: "x" }, null, {
+          owner: "one-user",
+          allowPrivate: true,
+        }),
+      ),
+    );
+    expect(results.every((r) => r.status === "fulfilled")).toBe(true);
+  });
+});
+
+describe("M3-D3 the scrubber's cost does not depend on the body", () => {
+  test("test_M3_D3_a_million_overlapping_matches_cost_little_memory_and_time", () => {
+    const needle = "AAAAAAAA";
+    const body = `%25252541${"A".repeat(1_000_000)}`;
+    const before = process.memoryUsage().heapUsed;
+    const started = Date.now();
+    const out = scrubText(body, [needle], "[redacted]");
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(150_000_000);
+    expect(out.endsWith("[redacted]")).toBe(true);
+  });
+
+  test("test_M3_D3_a_utf16_body_read_in_part_loses_its_tail", () => {
+    const partial = KEY.slice(0, 20);
+    const text = `${"a".repeat(1000)}${partial}`;
+    // Decoded text; the last 300 characters stand for the unread margin.
+    const out = scrubAndCut(text, [KEY], "[redacted]", 1_000_000, true, 300);
+    expect(out.text.length).toBeLessThanOrEqual(text.length - 300);
+    expect(out.text).not.toContain("QK9x");
   });
 });

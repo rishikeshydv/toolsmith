@@ -1,8 +1,8 @@
 import { Worker } from "node:worker_threads";
+import Ajv2020 from "ajv/dist/2020.js";
 import { AppError } from "../errors";
-// The worker loads these by name from a string, which the build cannot see.
-// Importing them here makes the production build copy them into its output.
-import "ajv/dist/2020.js";
+// The worker loads re2 by name from a string, which the build cannot see.
+// Importing it here makes the production build copy it into its output.
 import "re2";
 
 /**
@@ -235,8 +235,162 @@ function run(slot: Slot, job: Job) {
   }
 }
 
+// --- The cheap path: small, plain schemas are checked on the spot ---
+
 /**
- * Checks `args` against `schema` in a worker. `owner` says whose call this
+ * Keywords whose cost is at most about the size of the schema times the size
+ * of the data. A schema that uses only these, and is small, cannot take long,
+ * so it skips the workers (and their queue): ordinary parallel calls by one
+ * user, or a crowd of users, never wait behind someone else's slow schema.
+ * Left out on purpose: `$ref`, `pattern`, `patternProperties`,
+ * `propertyNames`, `uniqueItems`, `contains`, `unevaluated*`, `dependent*`,
+ * `if`/`then`/`else` and shared definitions.
+ */
+const CHEAP_KEYWORDS = new Set([
+  "type",
+  "properties",
+  "required",
+  "items",
+  "prefixItems",
+  "enum",
+  "const",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "additionalProperties",
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "not",
+  "format",
+  "nullable",
+  "$schema",
+  "description",
+  "title",
+  "default",
+  "examples",
+  "example",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "$comment",
+]);
+const DATA_ONLY = new Set(["default", "examples", "example", "const"]);
+const MAX_CHEAP_SCHEMA_NODES = 500;
+const MAX_CHEAP_ARGUMENT_NODES = 5000;
+const MAX_CHEAP_LIST = 100;
+
+function countNodes(value: unknown, limit: number): number {
+  let count = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node !== "object" || node === null) continue;
+    count += 1;
+    if (count > limit) return count;
+    for (const child of Object.values(node)) stack.push(child);
+  }
+  return count;
+}
+
+/** Tells whether the schema uses only cheap keywords and both sides are small. */
+function isCheap(
+  schema: Record<string, unknown>,
+  args: Record<string, unknown>,
+): boolean {
+  if (countNodes(args, MAX_CHEAP_ARGUMENT_NODES) > MAX_CHEAP_ARGUMENT_NODES) {
+    return false;
+  }
+  if (countNodes(schema, MAX_CHEAP_SCHEMA_NODES) > MAX_CHEAP_SCHEMA_NODES) {
+    return false;
+  }
+  // Each entry: a schema node, and whether it maps names to schemas.
+  const stack: Array<[unknown, boolean]> = [[schema, false]];
+  while (stack.length > 0) {
+    const [node, asMap] = stack.pop()!;
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push([item, false]);
+      continue;
+    }
+    if (typeof node !== "object" || node === null) continue;
+    for (const [key, value] of Object.entries(node)) {
+      if (asMap) {
+        stack.push([value, false]);
+        continue;
+      }
+      if (!CHEAP_KEYWORDS.has(key)) return false;
+      if (key === "enum") {
+        if (!Array.isArray(value) || value.length > MAX_CHEAP_LIST)
+          return false;
+        continue;
+      }
+      if (key === "required") {
+        if (!Array.isArray(value) || value.length > MAX_CHEAP_LIST)
+          return false;
+        continue;
+      }
+      if (DATA_ONLY.has(key)) continue;
+      stack.push([value, key === "properties"]);
+    }
+  }
+  return true;
+}
+
+let inlineAjv = new Ajv2020({ strict: false, allErrors: true });
+
+const cutText = (text: string | undefined) =>
+  typeof text === "string" ? text.slice(0, 200) : text;
+
+function runInline(
+  schema: Record<string, unknown>,
+  args: Record<string, unknown>,
+): ValidationOutcome {
+  let validate;
+  try {
+    validate = inlineAjv.compile(schema);
+  } catch (e) {
+    inlineAjv = new Ajv2020({ strict: false, allErrors: true });
+    return {
+      kind: "bad_schema",
+      message: cutText(e instanceof Error ? e.message : String(e)) ?? "",
+    };
+  }
+  try {
+    const valid = validate(args);
+    const all = validate.errors ?? [];
+    return {
+      kind: "done",
+      valid,
+      total: all.length,
+      errors: all.slice(0, MAX_ERRORS).map((e) => ({
+        instancePath: cutText(e.instancePath) ?? "",
+        message: cutText(e.message),
+        missingProperty: cutText(
+          e.params["missingProperty"] as string | undefined,
+        ),
+      })),
+    };
+  } catch (e) {
+    return {
+      kind: e instanceof RangeError ? "too_deep" : "failed",
+      message: cutText(e instanceof Error ? e.message : String(e)) ?? "",
+    };
+  } finally {
+    inlineAjv.removeSchema(schema);
+  }
+}
+
+/**
+ * Checks `args` against `schema`: small plain schemas on the spot, anything
+ * else in a worker. `owner` says whose call this
  * is (a user id), so waiting is shared out fairly between callers.
  */
 export function validateInWorker(
@@ -245,6 +399,7 @@ export function validateInWorker(
   owner = "anonymous",
   timeoutMs = VALIDATION_TIMEOUT_MS,
 ): Promise<ValidationOutcome> {
+  if (isCheap(schema, args)) return Promise.resolve(runInline(schema, args));
   const mine = inFlight.get(owner) ?? 0;
   if (mine >= MAX_PER_OWNER || queued >= MAX_QUEUE) {
     return Promise.reject(
