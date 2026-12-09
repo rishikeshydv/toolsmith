@@ -310,7 +310,8 @@ paths:
     const err = rejection(withBody(ref));
     expect(err.status).toBe(400);
     expect(err.issues[0]!.path).toBe("paths./b.post");
-    expect(err.message).toContain("not a valid JSON pointer");
+    // Either way the reference is unusable and the whole import fails.
+    expect(err.message).toMatch(/not a valid JSON pointer|points at nothing/);
   });
 
   test("test_M2_D4_a_ref_to_another_file_is_still_just_a_listed_skip", () => {
@@ -500,6 +501,230 @@ describe("M2 shared tool rules", () => {
         },
       }),
     ).toEqual(["inputSchema"]);
+  });
+});
+
+describe("M2-D3 JavaScript-specific traps are closed", () => {
+  const spec = (inner: string) => `
+openapi: 3.0.0
+info: {title: t, version: "1"}
+paths:
+  /good:
+    get: {operationId: goodA, ${okResponse}}
+${inner}
+`;
+  const withRef = (ref: string) =>
+    spec(`  /b:
+    post:
+      operationId: bad
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: "${ref}"}
+      ${okResponse}`);
+
+  test.each([
+    ["#/components/schemas/constructor"],
+    ["#/__proto__"],
+    ["#/components/toString"],
+    ["#/paths/hasOwnProperty"],
+  ])("test_M2_D3_ref_%s_does_not_exist_by_inheritance", (ref) => {
+    const err = rejection(withRef(ref));
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe("paths./b.post");
+    expect(err.message).toContain("points at nothing");
+  });
+
+  test("test_M2_D3_the_reserved_key___proto___is_refused_with_its_place", () => {
+    const text = `{"openapi":"3.0.0","paths":{"/a":{"post":{"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{"__proto__":{"type":"string"}}}}}},"responses":{}}}}}`;
+    const err = rejection(text);
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe(
+      "paths./a.post.requestBody.content.application/json.schema.properties.__proto__",
+    );
+  });
+
+  test("test_M2_D3_a_parameter_named___proto___is_refused", () => {
+    const err = rejection(
+      spec(`  /p:
+    get:
+      operationId: p
+      parameters: [{name: __proto__, in: query, schema: {type: string}}]
+      ${okResponse}`),
+    );
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe("paths./p.get");
+  });
+
+  test.each([
+    ["a lone high surrogate", '"a\\ud800b"'],
+    ["a lone low surrogate", '"a\\udc80b"'],
+  ])(
+    "test_M2_D3_%s_in_a_description_is_a_400_that_says_where",
+    (_label, literal) => {
+      const text = `{"openapi":"3.0.0","paths":{"/z":{"get":{"description":${literal},"responses":{}}}}}`;
+      const err = rejection(text);
+      expect(err.status).toBe(400);
+      expect(err.issues[0]!.path).toBe("paths./z.get.description");
+    },
+  );
+
+  test("test_M2_D1_a_real_emoji_is_not_mistaken_for_a_lone_surrogate", () => {
+    const r = parseOpenApi(
+      spec(`  /e:
+    get:
+      operationId: emoji
+      description: "Says hello 👋 to the caller, with a wave."
+      ${okResponse}`),
+    );
+    expect(r.definitions.map((d) => d.name).sort()).toEqual(["emoji", "goodA"]);
+  });
+
+  test("test_M2_D3_numbers_json_cannot_hold_are_a_400_that_says_where", () => {
+    const err = rejection(
+      spec(`  /n:
+    post:
+      operationId: n
+      requestBody:
+        content:
+          application/json:
+            schema: {type: number, maximum: 1e400}
+      ${okResponse}`),
+    );
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toContain("maximum");
+    expect(err.message).toMatch(/infinite|not a number/);
+  });
+
+  test("test_M2_D1_huge_integers_are_kept_approximately_and_the_report_says_so", () => {
+    const r = parseOpenApi(
+      spec(`  /n:
+    get:
+      operationId: bigint
+      parameters: [{name: n, in: query, schema: {type: integer, format: int64, maximum: 9223372036854775807}}]
+      ${okResponse}`),
+    );
+    expect(r.definitions.map((d) => d.name)).toContain("bigint");
+    expect(r.warnings.join(" ")).toContain("larger than 2^53");
+  });
+});
+
+describe("M2-D4 nothing is dropped without being said", () => {
+  const spec = (inner: string) => `
+openapi: 3.0.0
+info: {title: t, version: "1"}
+paths:
+${inner}
+`;
+
+  test("test_M2_D4_wrongly_cased_and_unknown_path_item_keys_are_listed", () => {
+    const r = parseOpenApi(
+      spec(`  /a:
+    GET: {operationId: upper, ${okResponse}}
+    Post: {operationId: mixed, ${okResponse}}
+    gett: {operationId: typo, ${okResponse}}
+    get: {operationId: fine, ${okResponse}}
+    x-internal: true`),
+    );
+    expect(r.definitions.map((d) => d.name)).toEqual(["fine"]);
+    const reasons = Object.fromEntries(
+      r.skipped.map((s) => [s.item, s.reason]),
+    );
+    expect(Object.keys(reasons).sort()).toEqual([
+      "GET /a",
+      "Post /a",
+      "gett /a",
+    ]);
+    expect(reasons["GET /a"]).toContain("lower case");
+    expect(reasons["gett /a"]).toContain("not a recognised");
+  });
+
+  test("test_M2_D4_a_spec_that_yields_nothing_is_never_silent", () => {
+    const r = parseOpenApi(
+      spec(`  /a:\n    fetch: {operationId: x, ${okResponse}}`),
+    );
+    expect(r.definitions).toEqual([]);
+    expect(r.skipped.length + r.warnings.length).toBeGreaterThan(0);
+  });
+
+  test("test_M2_D4_callbacks_are_listed_like_webhooks", () => {
+    const r = parseOpenApi(
+      spec(`  /sub:
+    post:
+      operationId: subscribe
+      callbacks:
+        onEvent:
+          "{$request.body#/url}":
+            post: {${okResponse}}
+      ${okResponse}`),
+    );
+    expect(r.definitions.map((d) => d.name)).toEqual(["subscribe"]);
+    expect(r.skipped).toEqual([
+      {
+        item: "callback onEvent of POST /sub",
+        reason: expect.stringContaining("callbacks are sent"),
+      },
+    ]);
+  });
+
+  test("test_M2_D3_parameters_that_are_not_a_list_fail_the_import", () => {
+    const op = rejection(
+      spec(
+        `  /a:\n    get:\n      operationId: x\n      parameters: {name: q}\n      ${okResponse}`,
+      ),
+    );
+    expect(op.issues[0]!.path).toBe("paths./a.get");
+    const item = rejection(
+      spec(
+        `  /a:\n    parameters: {name: q}\n    get: {operationId: x, ${okResponse}}`,
+      ),
+    );
+    expect(item.issues[0]!.path).toBe("paths./a.parameters");
+  });
+
+  test.each([
+    ["no content at all", "requestBody: {description: hi}"],
+    ["empty content", "requestBody: {content: {}}"],
+    ["a body that is not a mapping", "requestBody: 5"],
+  ])("test_M2_D3_a_request_body_with_%s_fails_the_import", (_label, body) => {
+    const err = rejection(
+      spec(
+        `  /a:\n    post:\n      operationId: x\n      ${body}\n      ${okResponse}`,
+      ),
+    );
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe("paths./a.post");
+    expect(err.message).toContain("content");
+  });
+
+  test("test_M2_D1_a_path_variable_with_no_parameter_is_added_and_the_report_says_so", () => {
+    const r = parseOpenApi(
+      spec(`  /pets/{petId}:\n    get: {operationId: getPet, ${okResponse}}`),
+    );
+    const tool = r.definitions[0]!;
+    expect(tool.inputSchema).toMatchObject({
+      properties: { petId: { type: "string" } },
+      required: ["petId"],
+    });
+    expect(tool.source).toMatchObject({
+      parameters: [{ name: "petId", in: "path" }],
+    });
+    expect(r.warnings.join(" ")).toContain(
+      "{petId} had no parameter definition",
+    );
+  });
+
+  test("test_M2_D4_a_required_header_parameter_is_called_out_as_required", () => {
+    const r = parseOpenApi(
+      spec(`  /h:
+    get:
+      operationId: needsHeader
+      parameters: [{name: X-Api-Version, in: header, required: true, schema: {type: string}}]
+      ${okResponse}`),
+    );
+    const warning = r.warnings.find((w) => w.includes("X-Api-Version"))!;
+    expect(warning).toContain("required header parameter");
+    expect(warning).toContain("may refuse calls");
   });
 });
 

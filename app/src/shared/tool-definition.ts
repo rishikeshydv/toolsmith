@@ -55,19 +55,31 @@ function findBadPattern(
   return null;
 }
 
-/** Where the first NUL character (U+0000) is, as a dotted path, or null. Databases cannot store it. */
-export function findNul(node: unknown, at = ""): string | null {
-  if (typeof node === "string") return node.includes("\u0000") ? at : null;
+/**
+ * A NUL character (U+0000) or an unpaired surrogate half. Both are legal in a
+ * JSON text, but neither can be stored in a database, so they are refused up
+ * front with a place to fix, instead of failing later inside an insert.
+ */
+const UNSTORABLE =
+  // eslint-disable-next-line no-control-regex -- matching NUL is the point.
+  /\u0000|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+export const UNSTORABLE_MESSAGE =
+  "contains a NUL or an unpaired surrogate character, which cannot be stored";
+
+/** Where the first such character is, as a dotted path, or null if there is none. */
+export function findUnstorable(node: unknown, at = ""): string | null {
+  if (typeof node === "string") return UNSTORABLE.test(node) ? at : null;
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i += 1) {
-      const hit = findNul(node[i], `${at}[${i}]`);
+      const hit = findUnstorable(node[i], `${at}[${i}]`);
       if (hit !== null) return hit;
     }
   } else if (typeof node === "object" && node !== null) {
     for (const [key, value] of Object.entries(node)) {
       const here = at ? `${at}.${key}` : key;
-      if (key.includes("\u0000")) return here;
-      const hit = findNul(value, here);
+      if (UNSTORABLE.test(key)) return here;
+      const hit = findUnstorable(value, here);
       if (hit !== null) return hit;
     }
   }
@@ -165,12 +177,12 @@ export const toolDefinitionSchema = z
     source: sourceSchema.optional(),
   })
   .superRefine((def, ctx) => {
-    const hit = findNul(def);
+    const hit = findUnstorable(def);
     if (hit !== null) {
       ctx.addIssue({
         code: "custom",
         path: hit === "" ? [] : hit.split("."),
-        message: "contains a NUL character (U+0000), which cannot be stored",
+        message: UNSTORABLE_MESSAGE,
       });
     }
   });

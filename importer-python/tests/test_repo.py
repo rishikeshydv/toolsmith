@@ -82,6 +82,21 @@ def test_M2_repo_skips_vendored_and_hidden_folders() -> None:
     assert [f.path for f in repo.read_python_files(archive)] == ['src/app.py']
 
 
+def test_M2_D4_repo_says_what_it_left_out_on_purpose() -> None:
+    archive = make_archive(
+        {
+            'src/app.py': b'a = 1\n',
+            'build/gen.py': b'x = 1\n',
+            'dist/more.py': b'x = 1\n',
+        },
+        links={'src/alias.py': 'app.py'})
+    notes: list[str] = []
+    files = repo.read_python_files(archive, notes=notes)
+    assert [f.path for f in files] == ['src/app.py']
+    assert any('2 Python file(s) in folders' in n for n in notes)
+    assert any('1 Python symbolic link(s)' in n for n in notes)
+
+
 def test_M2_repo_prefix_limits_to_a_folder() -> None:
     archive = make_archive({
         'src/a.py': b'a = 1\n', 'src2/b.py': b'b = 1\n', 'c.py': b'c = 1\n'})
