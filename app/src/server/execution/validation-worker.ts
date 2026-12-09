@@ -78,7 +78,13 @@ process.on("message", ({ id, request }) => {
   }
   // Native memory (RE2's compiled patterns) is outside the heap limit: retire
   // the child when its resident memory is large, so it never accumulates.
-  process.send({ id, response, retire: process.memoryUsage().rss > 300 * 1024 * 1024 });
+  const cpu = process.cpuUsage();
+  process.send({
+    id,
+    response,
+    // Large memory, or CPU time well before the kernel's 300-second limit.
+    retire: process.memoryUsage().rss > 300 * 1024 * 1024 || (cpu.user + cpu.system) / 1e6 > 120,
+  });
 });
 `;
 
@@ -212,8 +218,20 @@ function measure(value: unknown, limit: number): Shape {
   return shape;
 }
 
+/**
+ * Nested repetition (a quantified group inside another) is what makes a
+ * short pattern's program huge, so a pattern whose groups are quantified at
+ * all is not simple enough for the on-the-spot path. Escapes and character
+ * classes are set aside first, so `\\)` and `[)]` do not count.
+ */
+const hasQuantifiedGroup = (pattern: string): boolean =>
+  /\)[*+?{]/.test(
+    pattern.replace(/\\./g, "x").replace(/\[(?:\\.|[^\]\\])*\]/g, "x"),
+  );
+
 const smallPattern = (pattern: string): boolean =>
   pattern.length <= MAX_PATTERN_LENGTH &&
+  !hasQuantifiedGroup(pattern) &&
   [...pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)].every(
     (m) =>
       Number(m[1]) <= MAX_PATTERN_COUNT &&
@@ -395,6 +413,13 @@ export async function validateInWorker(
       );
     }
     throw e;
+  }
+  if (outcome.kind === "unavailable") {
+    throw new AppError(
+      502,
+      "checker_unavailable",
+      "the argument checker could not be started; try again later",
+    );
   }
   if (outcome.kind === "expired") {
     throw new AppError(

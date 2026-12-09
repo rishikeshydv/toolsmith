@@ -162,4 +162,46 @@ describe("M2 Python importer client", () => {
     await first;
     await expect(analyzePython(files, "same-user")).resolves.toBeDefined();
   });
+
+  test("test_M2_D3_an_upload_with_an_absurd_number_of_functions_is_refused_at_once", async () => {
+    const huge = {
+      files: [
+        {
+          path: "big.py",
+          content: "def f(x: int): pass\n".repeat(26_000),
+        },
+      ],
+    };
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(analyzePython(huge, "big")).rejects.toMatchObject({
+      status: 400,
+      code: "too_many_functions",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("test_M2_D3_a_python_import_waits_for_a_free_slot_instead_of_being_refused", async () => {
+    const releases: Array<() => void> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            releases.push(() =>
+              resolve(new Response(JSON.stringify(goodReply))),
+            );
+          }),
+      ),
+    );
+    const running = ["u1", "u2", "u3"].map((u) => analyzePython(files, u));
+    const fourth = analyzePython(files, "u4"); // waits, is not refused
+    await new Promise((r) => setTimeout(r, 50));
+    expect(releases).toHaveLength(3);
+    releases.shift()!();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(releases).toHaveLength(3); // the fourth has now started
+    for (const release of releases.splice(0)) release();
+    await Promise.all([...running, fourth]);
+  });
 });

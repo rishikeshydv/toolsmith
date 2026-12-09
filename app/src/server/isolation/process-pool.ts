@@ -1,5 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -28,7 +34,9 @@ export type PoolResult<R> =
   | { kind: "timeout" }
   | { kind: "crashed" }
   /** The job waited in the queue longer than allowed and was never started. */
-  | { kind: "expired" };
+  | { kind: "expired" }
+  /** No process could be started (no file handles, no disk, no process slots). */
+  | { kind: "unavailable" };
 
 /** Thrown when a caller has too many jobs, or too many are waiting. */
 export class PoolBusyError extends Error {
@@ -68,6 +76,18 @@ interface Slot {
 
 /** Total CPU seconds a child may use over its life before the kernel ends it. */
 const CHILD_CPU_SECONDS = 300;
+
+/** Temporary folders holding child sources, removed when the app exits. */
+const folders: string[] = [];
+process.once("exit", () => {
+  for (const folder of folders) {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
 
 export class ProcessPool<Q, R> {
   private readonly slots: Slot[];
@@ -160,7 +180,7 @@ export class ProcessPool<Q, R> {
         slot.child = null;
         slot.busy = false;
         this.release(job.owner);
-        job.resolve({ kind: "crashed" });
+        job.resolve({ kind: "unavailable" });
       }
     }
   }
@@ -170,21 +190,37 @@ export class ProcessPool<Q, R> {
    * a single command-line argument over 128 KB, and the import child is far
    * larger than that.
    */
-  private sourceFile(): string {
-    if (!this.file) {
-      const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-child-"));
-      this.file = path.join(dir, "child.cjs");
-      writeFileSync(this.file, this.options.source, { mode: 0o600 });
-      const folder = dir;
-      process.once("exit", () => {
-        try {
-          rmSync(folder, { recursive: true, force: true });
-        } catch {
-          /* best effort */
-        }
-      });
+  /** The file exists and has all of its content (it can be emptied by a failed write). */
+  private fileIsIntact(file: string): boolean {
+    try {
+      return statSync(file).size === Buffer.byteLength(this.options.source);
+    } catch {
+      return false;
     }
-    return this.file;
+  }
+
+  private sourceFile(): string {
+    // Checked every time: a temporary-folder cleaner may have removed it, or
+    // an earlier write may have failed halfway.
+    if (this.file && this.fileIsIntact(this.file)) return this.file;
+    this.file = null;
+    const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-child-"));
+    // Registered before anything is written, so a failed write leaves no
+    // folder behind even when removing it fails now.
+    folders.push(dir);
+    const file = path.join(dir, "child.cjs");
+    try {
+      writeFileSync(file, this.options.source, { mode: 0o600 });
+    } catch (error) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* removed at exit */
+      }
+      throw error;
+    }
+    this.file = file;
+    return file;
   }
 
   private spawnChild(): ChildProcess {
@@ -198,7 +234,9 @@ export class ProcessPool<Q, R> {
     // A child stuck in a long synchronous loop cannot notice that its parent
     // is gone, so the kernel is asked to end it after a fixed amount of CPU
     // time (`ulimit -t`): an orphan burns at most that long.
-    const viaShell = process.platform !== "win32";
+    // Without a shell (a minimal container image) the child starts directly,
+    // without the CPU limit.
+    const viaShell = process.platform !== "win32" && existsSync("/bin/sh");
     const child = spawn(
       viaShell ? "/bin/sh" : process.execPath,
       viaShell
@@ -214,6 +252,9 @@ export class ProcessPool<Q, R> {
         serialization: "advanced",
       },
     );
+    // A failed start reports itself as an `error` event on the next tick; with
+    // no listener that is an uncaught exception.
+    child.on("error", () => {});
     child.unref();
     // The channel keeps the child referenced; let the app exit regardless.
     (child as unknown as { channel?: { unref(): void } }).channel?.unref();

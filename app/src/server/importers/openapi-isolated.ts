@@ -68,6 +68,13 @@ export async function parseOpenApiIsolated(
     }
     throw e;
   }
+  if (outcome.kind === "unavailable") {
+    throw new AppError(
+      502,
+      "import_unavailable",
+      "the import service could not start a worker process; try again later",
+    );
+  }
   if (outcome.kind === "expired") {
     throw new AppError(
       502,

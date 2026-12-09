@@ -129,7 +129,7 @@ describe("M3 the on-the-spot check only takes small work", () => {
       },
     };
     expect(isCheap(schema, { s: "中".repeat(1990) })).toBe(false);
-    expect(isCheap(schema, { s: "abc" })).toBe(true);
+    expect(isCheap(schema, { s: "abc" })).toBe(false); // quantified groups
   });
 
   test("test_M3_executor_deep_long_keys_cost_one_error_not_eighteen_thousand", async () => {
@@ -152,4 +152,20 @@ describe("M3 the on-the-spot check only takes small work", () => {
     expect(Date.now() - started).toBeLessThan(3000);
     if (outcome.kind === "done") expect(outcome.total).toBeLessThanOrEqual(20);
   }, 20_000);
+
+  test("test_M3_executor_patterns_with_quantified_groups_are_not_checked_on_the_spot", () => {
+    const withPattern = (pattern: string) => ({
+      type: "object",
+      properties: { s: { type: "string", pattern } },
+    });
+    const a10 = "^(?:(?:(?:.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?){10}){10}){10}$";
+    expect(isCheap(withPattern(a10), { s: "x" })).toBe(false);
+    expect(isCheap(withPattern("^(a+)+$"), { s: "a" })).toBe(false);
+    expect(isCheap(withPattern("^(?:ab)*$"), { s: "ab" })).toBe(false);
+    expect(isCheap(withPattern("^(foo|bar)$"), { s: "foo" })).toBe(true);
+    expect(isCheap(withPattern("^[A-Z]{3}-[0-9]{4}$"), { s: "ABC-1234" })).toBe(
+      true,
+    );
+    expect(isCheap(withPattern("^\\)[)]{2}$"), { s: "))" })).toBe(true);
+  });
 });

@@ -45,6 +45,10 @@ class Skipped:
     reason: str
 
 
+# The most functions one analysis may describe (any kind, nested or not).
+MAX_FUNCTIONS = 25_000
+
+
 @dataclasses.dataclass(frozen=True)
 class SourceIssue:
     """A place where a file could not be read.
@@ -384,6 +388,17 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             trees.append((file, parsed))
     if issues:
         raise SourceError(issues)
+    # Counted by Python's own parser, so no spelling (form feeds, line
+    # continuations, byte-order marks) can get past it: the service must not
+    # spend minutes describing hundreds of thousands of functions.
+    function_count = sum(
+        1 for _, tree in trees for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    if function_count > MAX_FUNCTIONS:
+        raise SourceError([SourceIssue(
+            files[0].path if files else '', 0, 0,
+            f'the files define more than {MAX_FUNCTIONS} functions; '
+            'import them in parts')])
 
     definitions: list[dict[str, Any]] = []
     skipped: list[Skipped] = []
