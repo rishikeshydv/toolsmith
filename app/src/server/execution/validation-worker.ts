@@ -1,5 +1,9 @@
 import { Worker } from "node:worker_threads";
 import { AppError } from "../errors";
+// The worker loads these by name from a string, which the build cannot see.
+// Importing them here makes the production build copy them into its output.
+import "ajv/dist/2020.js";
+import "re2";
 
 /**
  * Checking arguments against a tool's input schema runs code whose cost is
