@@ -128,7 +128,14 @@ const sourceSchema = z.discriminatedUnion("kind", [
     ),
     /** Input property that carries the request body, if the operation has one. */
     bodyProperty: z.string().nullable(),
-    bodyContentType: z.string().nullable(),
+    /** A media type such as `application/json`; no line breaks or odd characters, because it becomes a header. */
+    bodyContentType: z
+      .string()
+      .regex(
+        /^[A-Za-z0-9!#$&^_.+*-]+\/[A-Za-z0-9!#$&^_.+*-]+(;[ -~]*)?$/,
+        "bodyContentType must be a media type such as application/json",
+      )
+      .nullable(),
   }),
   z.object({
     kind: z.literal("python"),
