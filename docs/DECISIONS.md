@@ -47,6 +47,21 @@ One line of reasoning per decision. Open decisions are tracked in MILESTONES.md.
 - **Imports are all-or-nothing** — everything is parsed and validated first, then saved in one database transaction; any invalid file or spec saves nothing.
 - **Name clash with an existing tool on the server: the incoming tool is skipped and listed in the report** — an import never overwrites a tool someone may have edited.
 
+## M2 changes after the first independent verification (attempt 1: FAIL)
+
+The verifier (`docs/verification/M2-1.md`) failed M2-D2, D3 and D4. What changed, and why:
+
+- **A `$ref` that points at nothing, or is not a valid pointer, now fails the whole import with a 400 naming the operation.** It used to be listed as "skipped" while the other operations were saved, which is a half-import. Only references that are valid but unsupported (to another file or URL) are still skipped with a reason.
+- **Python `bytes` is accepted as base64 text** (`{"type": "string", "contentEncoding": "base64"}`). Parameters whose type has no JSON form (`Callable`, user-defined classes) are still skipped and named in the report. **This narrows "typed" to "typed with a type that can be sent as JSON"**; the owner should confirm that reading. The `Callable` example was removed from the fixture set and is covered by an inline test instead.
+- **Nothing is dropped silently any more:** functions in `match` and `try/except*` blocks, methods of nested classes, functions inside other functions, and OpenAPI 3.2 `query` and custom methods are all listed with a reason.
+- **A NUL character (U+0000) anywhere in a spec, docstring or default is a 400 with its location** (it used to be a 500, because the database cannot store it). The same check is in the shared tool rules, so it covers hand-built tools too.
+- **A YAML alias bomb is a 400**, and an infinite float default like `1e999` no longer crashes the importer.
+- **A property named `nullable` is no longer deleted** (the 3.0 `nullable` keyword was being removed from property maps and literal data such as `default` and `enum`).
+- **Schemas are checked as JSON Schema 2020-12, and regular expressions in `pattern` must compile** — so fixed-length tuples (`prefixItems`) mean what they say, and a tool with an invalid pattern is refused.
+- **A request body must be JSON and say so (`Content-Type: application/json`), otherwise 415.** An empty body is allowed for calls that need none.
+- **Python imports are capped at 10 MB of source in total** (before, only each file was capped).
+- Known and left alone: header parameters and same-name path/query parameters are dropped with a warning rather than blocking the tool; a race on tool names under real Postgres is untested.
+
 ## M2 details (decided while building)
 
 - **A Python function is "typed" when every parameter has a type hint; the return hint is not required** — the input schema needs only the parameters, so requiring a return hint would skip useful tools for no gain.

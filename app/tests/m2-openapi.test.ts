@@ -275,6 +275,234 @@ paths:
   });
 });
 
+const okResponse = `responses: {"200": {description: x}}`;
+
+describe("M2-D3 a spec that is wrong inside fails as a whole", () => {
+  const withBody = (ref: string) => `
+openapi: 3.0.0
+info: {title: t, version: "1"}
+paths:
+  /good:
+    get: {operationId: goodA, ${okResponse}}
+  /b:
+    post:
+      operationId: broken
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: "${ref}"}
+      ${okResponse}
+`;
+
+  test("test_M2_D3_a_ref_that_points_at_nothing_fails_the_whole_import", () => {
+    const err = rejection(withBody("#/components/schemas/DoesNotExist"));
+    expect(err.status).toBe(400);
+    expect(err.code).toBe("invalid_source");
+    expect(err.issues[0]!.path).toBe("paths./b.post");
+    expect(err.message).toContain("DoesNotExist");
+  });
+
+  test.each([
+    ["not a pointer at all"],
+    ["#notapointer"],
+    ["#/components/%E0%A4%A"],
+  ])("test_M2_D3_malformed_ref_%s_fails_the_whole_import", (ref) => {
+    const err = rejection(withBody(ref));
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe("paths./b.post");
+    expect(err.message).toContain("not a valid JSON pointer");
+  });
+
+  test("test_M2_D4_a_ref_to_another_file_is_still_just_a_listed_skip", () => {
+    const r = parseOpenApi(withBody("other.yaml#/Thing"));
+    expect(r.definitions.map((d) => d.name)).toEqual(["goodA"]);
+    expect(r.skipped[0]!.reason).toContain("external $ref");
+  });
+
+  test("test_M2_D3_a_yaml_alias_bomb_is_a_400_not_a_crash", () => {
+    const lines = ["a: &a [x,x,x,x,x,x,x,x,x]"];
+    let previous = "a";
+    for (const name of "bcdefghij") {
+      lines.push(
+        `${name}: &${name} [${Array(9).fill(`*${previous}`).join(",")}]`,
+      );
+      previous = name;
+    }
+    const err = rejection(`${lines.join("\n")}\nopenapi: 3.0.0\npaths: {}\n`);
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/alias/i);
+  });
+
+  test("test_M2_D3_a_nul_character_is_a_400_that_says_where", () => {
+    const spec = JSON.stringify({
+      openapi: "3.0.0",
+      paths: {
+        "/a": { get: { description: "bad \u0000 here", responses: {} } },
+      },
+    });
+    const err = rejection(spec);
+    expect(err.status).toBe(400);
+    expect(err.issues[0]!.path).toBe("paths./a.get.description");
+    expect(err.message).toContain("NUL");
+  });
+});
+
+describe("M2-D1 schema details are kept faithfully", () => {
+  const specWithBody = (schema: string) => `
+openapi: 3.0.0
+info: {title: t, version: "1"}
+paths:
+  /a:
+    post:
+      operationId: make
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+${schema}
+      ${okResponse}
+`;
+
+  test("test_M2_D1_a_property_called_nullable_is_not_mistaken_for_the_keyword", () => {
+    const r = parseOpenApi(
+      specWithBody(`              type: object
+              required: [name, nullable]
+              properties:
+                name: {type: string}
+                nullable: {type: boolean}
+                maybe: {type: string, nullable: true}`),
+    );
+    const body = (
+      r.definitions[0]!.inputSchema as {
+        properties: {
+          body: { properties: Record<string, unknown>; required: string[] };
+        };
+      }
+    ).properties.body;
+    expect(Object.keys(body.properties).sort()).toEqual([
+      "maybe",
+      "name",
+      "nullable",
+    ]);
+    expect(body.required).toEqual(["name", "nullable"]);
+    // The real keyword still works.
+    expect(body.properties["maybe"]).toEqual({ type: ["string", "null"] });
+  });
+
+  test("test_M2_D1_literal_data_such_as_defaults_and_enums_is_left_alone", () => {
+    const r = parseOpenApi(
+      specWithBody(`              type: object
+              properties:
+                config:
+                  type: object
+                  default: {nullable: true, exclusiveMinimum: true}
+                kind:
+                  type: string
+                  enum: [nullable, other]`),
+    );
+    const props = (
+      r.definitions[0]!.inputSchema as {
+        properties: {
+          body: { properties: Record<string, Record<string, unknown>> };
+        };
+      }
+    ).properties.body.properties;
+    expect(props["config"]!["default"]).toEqual({
+      nullable: true,
+      exclusiveMinimum: true,
+    });
+    expect(props["kind"]!["enum"]).toEqual(["nullable", "other"]);
+  });
+
+  test("test_M2_D1_a_pattern_that_is_not_a_regular_expression_is_skipped_with_a_reason", () => {
+    const r = parseOpenApi(
+      specWithBody(`              type: object
+              properties:
+                code: {type: string, pattern: "([unclosed"}`),
+    );
+    expect(r.definitions).toEqual([]);
+    expect(r.skipped[0]!.reason).toMatch(/regular expression/);
+  });
+});
+
+describe("M2-D4 OpenAPI 3.2 operations are reported, not dropped", () => {
+  test("test_M2_D4_query_and_custom_methods_are_listed_as_skipped", () => {
+    const r = parseOpenApi(`
+openapi: 3.2.0
+info: {title: t, version: "1"}
+paths:
+  /search:
+    get: {operationId: getSearch, ${okResponse}}
+    query: {operationId: querySearch, ${okResponse}}
+    additionalOperations:
+      COPY: {operationId: copySearch, ${okResponse}}
+`);
+    expect(r.definitions.map((d) => d.name)).toEqual(["getSearch"]);
+    expect(r.skipped.map((s) => s.item).sort()).toEqual([
+      "COPY /search",
+      "QUERY /search",
+    ]);
+    expect(r.skipped.every((s) => s.reason.length > 0)).toBe(true);
+  });
+});
+
+describe("M2 shared tool rules", () => {
+  const base = {
+    name: "t",
+    description: "A tool that does a thing.",
+    inputSchema: { type: "object", properties: {} },
+    executionType: "rest",
+    authRef: null,
+  };
+  const issuePaths = (input: unknown) => {
+    const r = toolDefinitionSchema.safeParse(input);
+    return r.success ? null : r.error.issues.map((i) => i.path.join("."));
+  };
+
+  test("test_M2_D3_nul_characters_are_refused_wherever_they_are", () => {
+    expect(issuePaths({ ...base, description: "bad \u0000 text" })).toEqual([
+      "description",
+    ]);
+    expect(
+      issuePaths({
+        ...base,
+        inputSchema: {
+          type: "object",
+          properties: { a: { type: "string", description: "x\u0000" } },
+        },
+      }),
+    ).toEqual(["inputSchema.properties.a.description"]);
+  });
+
+  test("test_M2_D1_fixed_length_tuples_are_valid_json_schema", () => {
+    const tuple = {
+      type: "array",
+      prefixItems: [{ type: "integer" }, { type: "string" }],
+      minItems: 2,
+      maxItems: 2,
+    };
+    expect(
+      issuePaths({
+        ...base,
+        inputSchema: { type: "object", properties: { pair: tuple } },
+      }),
+    ).toBeNull();
+  });
+
+  test("test_M2_D1_a_schema_that_does_not_compile_is_refused", () => {
+    expect(
+      issuePaths({
+        ...base,
+        inputSchema: {
+          type: "object",
+          properties: { c: { type: "string", pattern: "([unclosed" } },
+        },
+      }),
+    ).toEqual(["inputSchema"]);
+  });
+});
+
 describe("M2-D3 invalid specs fail with a location", () => {
   test("test_M2_D3_broken_yaml_reports_line_and_column", () => {
     const err = rejection("openapi: 3.0.0\npaths:\n  /a:\n   get: [unclosed\n");

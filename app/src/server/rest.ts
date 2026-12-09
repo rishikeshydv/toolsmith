@@ -27,14 +27,26 @@ export async function handle(
     const { db, auth } = await getEnv();
     let body: unknown;
     if (request.method === "POST" || request.method === "PUT") {
-      try {
-        body = await request.json();
-      } catch {
-        throw new AppError(
-          400,
-          "invalid_json",
-          "request body must be valid JSON",
-        );
+      // No body is fine (some calls need none); a body must be JSON and say so.
+      const text = await request.text();
+      if (text.length > 0) {
+        const type = request.headers.get("content-type") ?? "";
+        if (!/^application\/([\w.+-]+\+)?json(\s*;|$)/i.test(type)) {
+          throw new AppError(
+            415,
+            "unsupported_media_type",
+            "send the body as JSON with the header Content-Type: application/json",
+          );
+        }
+        try {
+          body = JSON.parse(text);
+        } catch {
+          throw new AppError(
+            400,
+            "invalid_json",
+            "request body must be valid JSON",
+          );
+        }
       }
     }
     const result = await run({ db, auth, caller, request, body });

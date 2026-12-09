@@ -110,6 +110,14 @@ def test_M2_repo_refuses_too_many_files(
         repo.read_python_files(archive)
 
 
+def test_M2_repo_refuses_too_much_total_python_source(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(repo, 'MAX_TOTAL_BYTES', 20)
+    archive = make_archive({f'f{i}.py': b'x = 1\n' * 2 for i in range(3)})
+    with pytest.raises(repo.RepoError, match='10 MB'):
+        repo.read_python_files(archive)
+
+
 def test_M2_repo_refuses_huge_unpacked_size(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repo, 'MAX_UNPACKED_BYTES', 50)

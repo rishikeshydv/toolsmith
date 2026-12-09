@@ -132,6 +132,11 @@ def create_app() -> fastapi.FastAPI:
         problem = _check_paths(request.files)
         if problem:
             return problem
+        total = sum(len(f.content.encode()) for f in request.files)
+        if total > repo.MAX_TOTAL_BYTES:
+            return _error(
+                400, 'too_large',
+                'the files add up to more than 10 MB; send fewer files')
         return _respond([
             analyzer.SourceFile(f.path, f.content) for f in request.files])
 

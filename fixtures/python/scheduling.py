@@ -2,7 +2,7 @@
 
 import datetime
 from pathlib import Path
-from typing import Callable, Literal, Optional
+from typing import Literal, Optional
 
 
 def days_between(start: datetime.date, end: datetime.date) -> int:
@@ -47,10 +47,5 @@ def schedule_meeting(
 
 
 def parse_ics(raw: bytes) -> list[str]:
-    """Read an .ics file. The bytes type has no JSON equivalent."""
+    """Read an .ics file given as base64 text and return its lines."""
     return raw.decode().splitlines()
-
-
-def on_change(handler: Callable[[], None]) -> None:
-    """Register a callback. Callables cannot be sent as JSON."""
-    handler()

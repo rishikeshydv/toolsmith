@@ -6,7 +6,7 @@ export interface Issue {
 /** An error the API turns into a clean response with this status code. */
 export class AppError extends Error {
   constructor(
-    readonly status: 400 | 401 | 404 | 409 | 502,
+    readonly status: 400 | 401 | 404 | 409 | 415 | 502,
     readonly code: string,
     message: string,
     readonly issues: Issue[] = [],

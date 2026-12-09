@@ -16,6 +16,7 @@ const CODES = {
   401: "UNAUTHORIZED",
   404: "NOT_FOUND",
   409: "CONFLICT",
+  415: "UNSUPPORTED_MEDIA_TYPE",
   502: "BAD_GATEWAY",
 } as const;
 

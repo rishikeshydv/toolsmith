@@ -75,6 +75,34 @@ def test_M2_D3_duplicate_paths_are_refused(
     assert 'sent twice' in response.json()['error']['message']
 
 
+def test_M2_D3_total_upload_size_is_capped(
+        client: testclient.TestClient,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(repo, 'MAX_TOTAL_BYTES', 50)
+    response = client.post('/v1/analyze', json={'files': [
+        {'path': 'a.py', 'content': 'x = 1\n' * 6},
+        {'path': 'b.py', 'content': 'y = 2\n' * 6}]})
+    assert response.status_code == 400
+    assert response.json()['error']['code'] == 'too_large'
+
+
+def test_M2_D3_nul_in_a_docstring_is_a_400_that_names_the_function(
+        client: testclient.TestClient) -> None:
+    src = 'def bad(x: int) -> int:\n  """NUL \\x00 here."""\n  return x\n'
+    response = client.post('/v1/analyze', json=body(**{'bad.py': src}))
+    assert response.status_code == 400
+    error = response.json()['error']
+    assert error['issues'][0]['path'] == 'bad.py:1:1'
+    assert 'NUL' in error['issues'][0]['message']
+
+
+def test_M2_D3_infinite_default_is_a_200_not_a_server_error(
+        client: testclient.TestClient) -> None:
+    src = 'def f(x: float = 1e999) -> float:\n  return x\n'
+    response = client.post('/v1/analyze', json=body(**{'f.py': src}))
+    assert response.status_code == 200
+
+
 def test_M2_shared_secret_is_enforced_when_set(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('IMPORTER_TOKEN', 's3cret')
