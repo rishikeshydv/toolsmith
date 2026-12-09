@@ -1,3 +1,6 @@
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   PoolBusyError,
@@ -146,7 +149,7 @@ describe("process pool", () => {
     process.env["TMPDIR"] = "/nonexistent/for/this/test";
     try {
       for (let i = 0; i < 4; i++) {
-        expect((await pool.run("a", { n: i }, 5000)).kind).toBe("crashed");
+        expect((await pool.run("a", { n: i }, 5000)).kind).toBe("unavailable");
       }
     } finally {
       if (saved === undefined) delete process.env["TMPDIR"];
@@ -171,5 +174,37 @@ describe("process pool", () => {
     const outcome = await pool.run("a", {}, 60_000);
     expect(outcome.kind).toBe("crashed");
     expect(Date.now() - started).toBeLessThan(15_000);
+  }, 30_000);
+
+  test("test_M3_isolation_a_removed_source_file_is_written_again", async () => {
+    const saved = process.env["TMPDIR"];
+    const mine = mkdtempSync(path.join(os.tmpdir(), "pool-test-"));
+    process.env["TMPDIR"] = mine;
+    try {
+      const pool = new ProcessPool<
+        { n: number; retire?: boolean },
+        { n: number }
+      >({
+        source: ECHO,
+        size: 1,
+        memoryMb: 128,
+        maxPerOwner: 4,
+        maxQueue: 8,
+        maxWaitMs: 30_000,
+      });
+      // The first child retires after its answer, so the next job needs a new one.
+      expect((await pool.run("a", { n: 1, retire: true }, 10_000)).kind).toBe(
+        "ok",
+      );
+      // A temporary-folder cleaner removes everything.
+      for (const entry of readdirSync(mine)) {
+        rmSync(path.join(mine, entry), { recursive: true, force: true });
+      }
+      expect((await pool.run("a", { n: 2 }, 10_000)).kind).toBe("ok");
+    } finally {
+      if (saved === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = saved;
+      rmSync(mine, { recursive: true, force: true });
+    }
   }, 30_000);
 });
