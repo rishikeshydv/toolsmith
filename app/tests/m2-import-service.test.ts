@@ -161,4 +161,50 @@ describe("M2 saving an import", () => {
     expect(report.created).toHaveLength(0);
     expect(await files(f.server.id)).toHaveLength(0);
   });
+
+  const pyTool = (name: string, file: string) => ({
+    name,
+    description: "A tool defined in a Python file.",
+    inputSchema: { type: "object", properties: {} },
+    executionType: "python" as const,
+    authRef: null,
+    source: { kind: "python" as const, file, function: name },
+  });
+
+  test("test_M2_D3_helper_files_are_kept_when_a_tool_is_created", async () => {
+    const h = await newServer("imp-helpers");
+    await importTools(env.db, h.caller, h.server.id, {
+      definitions: [pyTool("quad", "tools.py")],
+      skipped: [],
+      warnings: [],
+      files: [
+        { path: "tools.py", content: "from helpers import double\n" },
+        { path: "helpers.py", content: "def double(x): return 2 * x\n" },
+        { path: "pkg/__init__.py", content: "" },
+      ],
+    });
+    expect((await files(h.server.id)).map((f) => f.path).sort()).toEqual([
+      "helpers.py",
+      "pkg/__init__.py",
+      "tools.py",
+    ]);
+  });
+
+  test("test_M2_D3_an_import_whose_tools_all_already_exist_stores_no_new_files", async () => {
+    const d = await newServer("imp-dup");
+    await importTools(env.db, d.caller, d.server.id, {
+      definitions: [pyTool("same_name", "a.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "a.py", content: "x = 1\n" }],
+    });
+    const report = await importTools(env.db, d.caller, d.server.id, {
+      definitions: [pyTool("same_name", "b.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "b.py", content: "y = 2\n" }],
+    });
+    expect(report.created).toHaveLength(0);
+    expect((await files(d.server.id)).map((f) => f.path)).toEqual(["a.py"]);
+  });
 });

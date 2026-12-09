@@ -38,3 +38,9 @@ def test_M2_D3_the_function_count_ignores_expressions() -> None:
     start = time.monotonic()
     analyzer.analyze([analyzer.SourceFile('m.py', source)])
     assert time.monotonic() - start < 5
+
+
+def test_M2_D3_the_resident_memory_of_a_process_can_be_read() -> None:
+    import os
+    assert isolated._resident_bytes(os.getpid()) > 1_000_000
+    assert isolated._resident_bytes(None) == 0

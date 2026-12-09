@@ -375,4 +375,23 @@ describe("process pool", () => {
       Date.now = real;
     }
   }, 40_000);
+
+  test("test_M3_isolation_a_newcomer_goes_before_callers_that_already_have_a_job_running", async () => {
+    const pool = workPool(100, 60_000, 2);
+    const order: string[] = [];
+    // Two attacker accounts each have a job running; each also has one waiting.
+    const running = ["a1", "a2"].map((who) =>
+      pool.run(who, { ms: 700, who }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const waitingAttackers = ["a1", "a2"].map((who) =>
+      pool.run(who, { ms: 50, who }, 10_000).then((r) => (order.push(who), r)),
+    );
+    // A brand-new caller arrives after them and must still go first.
+    const victim = pool
+      .run("victim", { who: "victim" }, 10_000)
+      .then((r) => (order.push("victim"), r));
+    await Promise.all([...running, ...waitingAttackers, victim]);
+    expect(order[0]).toBe("victim");
+  }, 40_000);
 });

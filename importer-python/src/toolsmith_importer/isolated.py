@@ -13,6 +13,7 @@ burning CPU.
 import dataclasses
 import multiprocessing
 import resource
+import subprocess
 import threading
 import time
 from collections.abc import Sequence
@@ -20,12 +21,15 @@ from typing import Any
 
 from toolsmith_importer import analyzer
 
-# CPU seconds one analysis may use; the kernel ends the child past this.
-CPU_SECONDS = 40
-# Address space the child may use where the system enforces it (Linux).
+# CPU seconds one analysis may use; the kernel ends the child past this. About
+# ten times what the largest real upload (200 big library files) needs.
+CPU_SECONDS = 15
+# Memory the child may use: the address-space limit where the system enforces
+# it (Linux), and a check of the child's resident memory every half second
+# where it does not (macOS).
 MEMORY_BYTES = 3 * 1024 ** 3
 # Wall-clock seconds the parent waits for the child.
-WAIT_SECONDS = 45.0
+WAIT_SECONDS = 20.0
 # Analyses that may run at once, and how long a request waits for a place.
 MAX_CONCURRENT = 3
 SLOT_WAIT_SECONDS = 30.0
@@ -88,6 +92,19 @@ def _child(
         connection.close()
 
 
+def _resident_bytes(pid: int | None) -> int:
+    """Returns the resident memory of a process, or 0 if it cannot be read."""
+    if pid is None:
+        return 0
+    try:
+        result = subprocess.run(
+            ['ps', '-o', 'rss=', '-p', str(pid)],
+            capture_output=True, text=True, timeout=2, check=False)
+        return int(result.stdout.strip() or 0) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
 def run(files: Sequence[analyzer.SourceFile]) -> Outcome:
     """Analyses the files in a child process.
 
@@ -115,8 +132,13 @@ def run(files: Sequence[analyzer.SourceFile]) -> Outcome:
         process.start()
         child.close()
         deadline = time.monotonic() + WAIT_SECONDS
+        next_memory_check = time.monotonic() + 0.5
         try:
             while time.monotonic() < deadline:
+                if time.monotonic() >= next_memory_check:
+                    next_memory_check = time.monotonic() + 0.5
+                    if _resident_bytes(process.pid) > MEMORY_BYTES:
+                        raise TooHeavyError
                 if parent.poll(0.1):
                     try:
                         outcome: Outcome = parent.recv()

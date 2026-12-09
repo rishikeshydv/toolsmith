@@ -306,16 +306,27 @@ export async function importTools(
       .from(servers)
       .where(eq(servers.id, serverId))
       .for("update");
-    // Only files that a tool will point at are kept: an import that creates
-    // no tool must not be a way to store files.
-    const usedFiles = new Set(
-      parsed.definitions.flatMap((d) =>
-        d.source?.kind === "python" ? [d.source.file] : [],
-      ),
+    const taken = new Set(
+      (
+        await tx
+          .select({ name: tools.name })
+          .from(tools)
+          .where(eq(tools.serverId, serverId))
+      ).map((t) => t.name),
     );
-    for (const file of (parsed.files ?? []).filter((f) =>
-      usedFiles.has(f.path),
-    )) {
+    // Tools that will really be created (a name already on the server, or
+    // repeated in this import, is skipped). Files are kept only when at least
+    // one tool is created, and then all of them: a tool may import a helper
+    // module or a package that has no tool of its own. An import that creates
+    // nothing stores nothing.
+    const seenNames = new Set<string>();
+    const creatable = parsed.definitions.filter((d) => {
+      if (taken.has(d.name) || seenNames.has(d.name)) return false;
+      seenNames.add(d.name);
+      return true;
+    });
+    const keptFiles = creatable.length > 0 ? (parsed.files ?? []) : [];
+    for (const file of keptFiles) {
       const [existing] = await tx
         .select()
         .from(serverFiles)
@@ -348,14 +359,6 @@ export async function importTools(
       }
     }
 
-    const taken = new Set(
-      (
-        await tx
-          .select({ name: tools.name })
-          .from(tools)
-          .where(eq(tools.serverId, serverId))
-      ).map((t) => t.name),
-    );
     // A server may hold only so much in tool definitions, history included:
     // reading its tool list builds one answer from all of them.
     const [held] = await tx
@@ -365,10 +368,18 @@ export async function importTools(
       .from(toolVersions)
       .innerJoin(tools, eq(tools.id, toolVersions.toolId))
       .where(eq(tools.serverId, serverId));
-    const incoming = parsed.definitions.reduce(
-      (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
-      0,
-    );
+    const [heldFiles] = await tx
+      .select({
+        bytes: sql<number>`coalesce(sum(octet_length(${serverFiles.content})), 0)`,
+      })
+      .from(serverFiles)
+      .where(eq(serverFiles.serverId, serverId));
+    const incoming =
+      creatable.reduce(
+        (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
+        0,
+      ) +
+      keptFiles.reduce((total, f) => total + Buffer.byteLength(f.content), 0);
     const [rows] = await tx
       .select({ count: sql<number>`count(*)` })
       .from(tools)
@@ -383,11 +394,14 @@ export async function importTools(
         `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
       );
     }
-    if (Number(held?.bytes ?? 0) + incoming > MAX_SERVER_BYTES) {
+    if (
+      Number(held?.bytes ?? 0) + Number(heldFiles?.bytes ?? 0) + incoming >
+      MAX_SERVER_BYTES
+    ) {
       throw new AppError(
         400,
         "server_too_large",
-        "this import would take the server over 100 MB of tool definitions; remove tools or import fewer",
+        "this import would take the server over 100 MB of tool definitions and files; remove tools or import fewer",
       );
     }
 

@@ -103,6 +103,8 @@ export class ProcessPool<Q, R> {
   private readonly penalties = new Map<string, { score: number; at: number }>();
   private readonly usage = new Map<string, { secs: number; at: number }>();
   private dispatches = 0;
+  /** Jobs each caller has running right now. */
+  private readonly running = new Map<string, number>();
   private file: string | null = null;
 
   constructor(private readonly options: PoolOptions) {
@@ -178,7 +180,10 @@ export class ProcessPool<Q, R> {
       ? penalty.score * 0.5 ** ((now - penalty.at) / 60_000)
       : 0;
     const seconds = used ? used.secs * 0.5 ** ((now - used.at) / 30_000) : 0;
-    const total = seconds + 5 * failures;
+    // A caller that already has a job on a child ranks behind every caller
+    // that has nothing running: otherwise a crowd of accounts that have never
+    // finished a job (and so cost nothing yet) would all tie with a newcomer.
+    const total = seconds + 5 * failures + 2 * (this.running.get(owner) ?? 0);
     return total < 0.05 ? 0 : total;
   }
 
@@ -229,7 +234,9 @@ export class ProcessPool<Q, R> {
     let best = Infinity;
     for (const owner of this.turn) {
       const job = this.waiting.get(owner)![0]!;
-      const key = fair ? job.queuedAt : this.priorityOf(owner);
+      const priority = fair ? 0 : this.priorityOf(owner);
+      // Equal priorities: the job that has waited longest goes first.
+      const key = priority * 1e13 + job.queuedAt;
       if (key < best) {
         best = key;
         chosen = job;
@@ -372,6 +379,7 @@ export class ProcessPool<Q, R> {
     }
     const id = this.nextId++;
     const startedAt = Date.now();
+    this.running.set(job.owner, (this.running.get(job.owner) ?? 0) + 1);
     let finished = false;
     const finish = (result: PoolResult<R>, discard: boolean) => {
       if (finished) return;
@@ -388,6 +396,9 @@ export class ProcessPool<Q, R> {
       }
       slot.busy = false;
       this.release(job.owner);
+      const stillRunning = (this.running.get(job.owner) ?? 1) - 1;
+      if (stillRunning <= 0) this.running.delete(job.owner);
+      else this.running.set(job.owner, stillRunning);
       this.charge(job.owner, (Date.now() - startedAt) / 1000);
       if (result.kind === "timeout" || result.kind === "crashed") {
         this.punish(job.owner);
