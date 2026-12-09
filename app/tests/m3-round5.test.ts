@@ -3,7 +3,6 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { executeRest } from "../src/server/execution/rest";
 import { scrubAndCut, scrubText } from "../src/server/scrub";
-import type { SecretPayload } from "../src/server/vault";
 import { toolDefinitionSchema } from "../src/shared/tool-definition";
 import { restTool } from "./helpers";
 
@@ -24,7 +23,6 @@ beforeAll(async () => {
 afterAll(() => server.close());
 
 const KEY = "QK9x+bP/iCYk6yat8f=Zt4WmN2pLq";
-const bearer: SecretPayload = { type: "bearer", token: KEY };
 
 describe("M3-D3 credentials escaped more than once", () => {
   test("test_M3_D3_a_login_redirect_that_carries_the_url_is_scrubbed", () => {

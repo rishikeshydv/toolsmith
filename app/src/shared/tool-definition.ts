@@ -17,10 +17,32 @@ const AUTH_REF_PATTERN = /^secret:[a-z0-9][a-z0-9_-]{0,63}$/;
 // what makes `prefixItems`, used for fixed-length tuples, mean something).
 const ajv = new Ajv2020({ strict: false });
 
-/** Finds a `pattern` that is not a valid regular expression, anywhere in a schema. */
+/** Keywords whose value is plain data, never a nested schema. */
+const PATTERN_DATA_KEYWORDS = new Set([
+  "enum",
+  "const",
+  "default",
+  "example",
+  "examples",
+]);
+/** Keywords whose value maps names to schemas, so its keys are names. */
+const PATTERN_SCHEMA_MAPS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+/**
+ * Finds a `pattern` that is not a valid regular expression, in the places
+ * where a schema keyword can be. Literal data (`default`, `example`, ...) and
+ * `x-` extensions may hold a key called `pattern` that is just data.
+ */
 function findBadPattern(
   node: unknown,
   at: string,
+  asMap = false,
 ): { path: string; pattern: string } | null {
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i += 1) {
@@ -30,13 +52,17 @@ function findBadPattern(
   } else if (typeof node === "object" && node !== null) {
     for (const [key, value] of Object.entries(node)) {
       const here = at ? `${at}.${key}` : key;
-      if (key === "pattern" && typeof value === "string") {
+      if (!asMap && (PATTERN_DATA_KEYWORDS.has(key) || key.startsWith("x-"))) {
+        continue;
+      }
+      if (!asMap && key === "pattern" && typeof value === "string") {
         try {
           new RegExp(value, "u");
         } catch {
           return { path: here, pattern: value };
         }
       } else if (
+        !asMap &&
         key === "patternProperties" &&
         typeof value === "object" &&
         value !== null
@@ -49,7 +75,11 @@ function findBadPattern(
           }
         }
       }
-      const hit = findBadPattern(value, here);
+      const hit = findBadPattern(
+        value,
+        here,
+        !asMap && PATTERN_SCHEMA_MAPS.has(key),
+      );
       if (hit) return hit;
     }
   }
