@@ -76,6 +76,8 @@ interface Slot {
 
 /** Total CPU seconds a child may use over its life before the kernel ends it. */
 const CHILD_CPU_SECONDS = 300;
+/** Extra time for the first job of a freshly started child. */
+const START_GRACE_MS = 2000;
 
 /** Temporary folders holding child sources, removed when the app exits. */
 const folders: string[] = [];
@@ -96,6 +98,7 @@ export class ProcessPool<Q, R> {
   private readonly inFlight = new Map<string, number>();
   private queued = 0;
   private nextId = 1;
+  private readonly penalties = new Map<string, { score: number; at: number }>();
   private file: string | null = null;
 
   constructor(private readonly options: PoolOptions) {
@@ -113,7 +116,7 @@ export class ProcessPool<Q, R> {
         new PoolBusyError("owner", "this caller has too many jobs running"),
       );
     }
-    if (this.queued >= this.options.maxQueue) {
+    if (this.queued >= this.options.maxQueue && !this.makeRoomFor(owner)) {
       return Promise.reject(
         new PoolBusyError("queue", "too many jobs are waiting"),
       );
@@ -144,9 +147,39 @@ export class ProcessPool<Q, R> {
     else this.inFlight.set(owner, left);
   }
 
+  /**
+   * How many recent timeouts or crashes this caller's jobs have caused, fading
+   * by half every minute. A caller whose jobs keep running out of time or
+   * killing their child is served after everyone else, and is the first to
+   * lose a place when the queue is full.
+   */
+  private penaltyOf(owner: string): number {
+    const entry = this.penalties.get(owner);
+    if (!entry) return 0;
+    return entry.score * 0.5 ** ((Date.now() - entry.at) / 60_000);
+  }
+
+  private punish(owner: string) {
+    if (this.penalties.size > 10_000) this.penalties.clear();
+    this.penalties.set(owner, {
+      score: this.penaltyOf(owner) + 1,
+      at: Date.now(),
+    });
+  }
+
   private nextJob(): Job<Q, R> | undefined {
     while (this.turn.length > 0) {
-      const owner = this.turn.shift()!;
+      // The waiting caller with the lowest penalty; ties keep their turn order.
+      let at = 0;
+      let best = Infinity;
+      for (let i = 0; i < this.turn.length; i++) {
+        const penalty = this.penaltyOf(this.turn[i]!);
+        if (penalty < best) {
+          best = penalty;
+          at = i;
+        }
+      }
+      const owner = this.turn.splice(at, 1)[0]!;
       const jobs = this.waiting.get(owner);
       const job = jobs?.shift();
       if (!jobs || !job) {
@@ -164,6 +197,31 @@ export class ProcessPool<Q, R> {
       return job;
     }
     return undefined;
+  }
+
+  /** Makes room by dropping the newest waiting job of the most penalised caller, if that is worse than `owner`. */
+  private makeRoomFor(owner: string): boolean {
+    let worst: string | null = null;
+    let worstPenalty = this.penaltyOf(owner) + 0.5;
+    for (const waitingOwner of this.waiting.keys()) {
+      const penalty = this.penaltyOf(waitingOwner);
+      if (penalty > worstPenalty) {
+        worst = waitingOwner;
+        worstPenalty = penalty;
+      }
+    }
+    if (worst === null) return false;
+    const jobs = this.waiting.get(worst)!;
+    const evicted = jobs.pop()!;
+    if (jobs.length === 0) {
+      this.waiting.delete(worst);
+      const at = this.turn.indexOf(worst);
+      if (at >= 0) this.turn.splice(at, 1);
+    }
+    this.queued -= 1;
+    this.release(evicted.owner);
+    evicted.resolve({ kind: "expired" });
+    return true;
   }
 
   private pump() {
@@ -268,6 +326,8 @@ export class ProcessPool<Q, R> {
   }
 
   private start(slot: Slot, job: Job<Q, R>) {
+    // A fresh process needs a moment to start; that is not the job's time.
+    const fresh = slot.child === null;
     const child = (slot.child ??= this.spawnChild());
     if (!child.pid || typeof child.send !== "function") {
       // The system refused to start the process (for example, too many open
@@ -292,6 +352,9 @@ export class ProcessPool<Q, R> {
       }
       slot.busy = false;
       this.release(job.owner);
+      if (result.kind === "timeout" || result.kind === "crashed") {
+        this.punish(job.owner);
+      }
       job.resolve(result);
       this.pump();
     };
@@ -306,7 +369,7 @@ export class ProcessPool<Q, R> {
     const onGone = () => finish({ kind: "crashed" }, true);
     const timer = setTimeout(
       () => finish({ kind: "timeout" }, true),
-      job.timeoutMs,
+      job.timeoutMs + (fresh ? START_GRACE_MS : 0),
     );
     child.on("message", onMessage);
     child.on("error", onGone);

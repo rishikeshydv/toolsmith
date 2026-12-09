@@ -238,4 +238,61 @@ describe("process pool", () => {
       rmSync(mine, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("test_M3_isolation_a_caller_whose_jobs_keep_timing_out_is_served_last", async () => {
+    const SLOW_OR_FAST = `process.on("message", ({ id, request }) => { if (request.hang) { for (;;) {} } process.send({ id, response: request }); });`;
+    const pool = new ProcessPool<
+      { hang?: boolean; who: string },
+      { who: string }
+    >({
+      source: SLOW_OR_FAST,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 100,
+      maxWaitMs: 60_000,
+    });
+    // The attacker's hanging jobs time out and earn a penalty.
+    for (let i = 0; i < 2; i++) {
+      expect(
+        (await pool.run("attacker", { hang: true, who: "attacker" }, 200)).kind,
+      ).toBe("timeout");
+    }
+    // Both now wait behind a running job; the victim must start first.
+    const order: string[] = [];
+    const blocker = pool.run("someone", { who: "blocker" }, 10_000);
+    const a = pool
+      .run("attacker", { who: "attacker" }, 10_000)
+      .then((r) => (order.push("attacker"), r));
+    const v = pool
+      .run("victim", { who: "victim" }, 10_000)
+      .then((r) => (order.push("victim"), r));
+    await Promise.all([blocker, a, v]);
+    expect(order).toEqual(["victim", "attacker"]);
+  }, 60_000);
+
+  test("test_M3_isolation_a_full_queue_makes_room_for_an_innocent_caller", async () => {
+    const SLOW_OR_FAST = `process.on("message", ({ id, request }) => { if (request.hang) { for (;;) {} } process.send({ id, response: request }); });`;
+    const pool = new ProcessPool<
+      { hang?: boolean; who: string },
+      { who: string }
+    >({
+      source: SLOW_OR_FAST,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 10,
+      maxQueue: 3,
+      maxWaitMs: 60_000,
+    });
+    expect((await pool.run("bad", { hang: true, who: "bad" }, 200)).kind).toBe(
+      "timeout",
+    );
+    const running = pool.run("bad", { hang: true, who: "bad" }, 500);
+    const queued = [1, 2, 3].map(() => pool.run("bad", { who: "bad" }, 5000));
+    // The queue is full of the penalised caller's jobs; a clean caller gets in.
+    const victim = await pool.run("victim", { who: "victim" }, 10_000);
+    expect(victim.kind).toBe("ok");
+    const results = await Promise.all([running, ...queued]);
+    expect(results.some((r) => r.kind === "expired")).toBe(true);
+  }, 60_000);
 });
