@@ -443,4 +443,22 @@ describe("process pool", () => {
     const results = await Promise.all([blocker, ...crowd]);
     expect(results.some((r) => r.kind === "expired")).toBe(true);
   }, 30_000);
+
+  test("test_M3_isolation_a_job_that_expired_while_waiting_does_not_cost_its_owner", async () => {
+    const pool = workPool(100, 700, 1);
+    const order: string[] = [];
+    const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
+    // "known" waits out its time behind the blocker, which is not its fault.
+    const first = await pool.run("known", { who: "known" }, 10_000);
+    expect(first.kind).toBe("expired");
+    // Its next job must rank like a newcomer's, not behind it.
+    const again = pool
+      .run("known", { who: "known" }, 10_000)
+      .then((r) => (order.push("known"), r));
+    const other = pool
+      .run("stranger", { who: "stranger" }, 10_000)
+      .then((r) => (order.push("stranger"), r));
+    await Promise.all([blocker, again, other]);
+    expect(order).toEqual(["known", "stranger"]);
+  }, 30_000);
 });

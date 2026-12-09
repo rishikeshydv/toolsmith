@@ -246,3 +246,11 @@ The sixteenth verification passed D1-D4, V1-V3 and the storage rule, and failed 
 - **N4 (penalty amnesty):** at 10,000 entries the whole failure map was cleared. It now drops faded entries first and then the oldest, never everything.
 - **N5:** a `.env` symlink to the owner's machine had been committed. It is untracked, `.env` files are git-ignored, and `.env.example` is added.
 - Not changed: the cold start in the first seconds of a 20+ account flood (and floods using a new account every upload) is the documented sign-up limit. The Ably Control spec refusal is correct YAML behaviour.
+
+## M2 seventeenth verification: fixes
+
+The seventeenth verification passed D1-D4, V1-V3, the storage rule, the 100 MB count (F3) and the `.env` cleanup, and the attempt-16 flood shapes now pass completely. It failed on one defect (F4) and noted one weakness (N3).
+
+- **F4: expiring in the queue cost the caller, so a caller stuck behind a flood ranked with the flood.** With 20-40 accounts each keeping one timing-out import going, a known victim's job tied with the attackers' (each waiting job adds 1), lost on age, expired, was charged 0.5 for it, and ranked behind the attackers from then on (0 of 3 against a stranger's 4 of 5). The same mistake as the refusal charge in attempt 16, through a different door. The rule is now simple: **only what a caller's own jobs did costs it anything** (child-seconds, a timeout or crash, going over its own per-caller limit). Waiting until expiry and being evicted from a full queue no longer cost anything, because they are caused by other callers' load. A test shows a caller whose job expired in the queue ranks like a newcomer afterwards.
+- **N3: the record trim dropped the longest-standing (costliest) records first.** At 10,000 entries it now drops faded records, then the cheapest ones, so the callers that cost the most are the last to be forgotten.
+- Consequence, stated plainly: with no cost against anyone, accounts whose jobs sit in the queue and never run are served first come, first served, like any newcomer, and each job that does run (or times out) is charged. Waiting behind a flood of single-job accounts therefore takes as long for a known account as for a stranger; that is the cold-start limit already documented, and only limiting sign-ups (M1-D4) closes it fully.

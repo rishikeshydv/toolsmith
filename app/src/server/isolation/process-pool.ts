@@ -103,17 +103,20 @@ function trim(
   halfLifeMs: number,
 ) {
   const now = Date.now();
+  const current = (record: { score?: number; secs?: number; at: number }) =>
+    (record.score ?? record.secs ?? 0) *
+    0.5 ** ((now - record.at) / halfLifeMs);
   for (const [key, record] of records) {
-    const value = record.score ?? record.secs ?? 0;
-    if (value * 0.5 ** ((now - record.at) / halfLifeMs) < 0.05) {
-      records.delete(key);
-    }
+    if (current(record) < 0.05) records.delete(key);
   }
-  let excess = records.size - 9_000;
-  for (const key of records.keys()) {
-    if (excess-- <= 0) break;
-    records.delete(key);
-  }
+  const excess = records.size - 9_000;
+  if (excess <= 0) return;
+  // Drop the cheapest records, so the callers that cost the most are the last
+  // to be forgotten.
+  const cheapest = [...records.entries()]
+    .sort((x, y) => current(x[1]) - current(y[1]))
+    .slice(0, excess);
+  for (const [key] of cheapest) records.delete(key);
 }
 
 export class ProcessPool<Q, R> {
@@ -169,7 +172,9 @@ export class ProcessPool<Q, R> {
       job.waitTimer = setTimeout(() => {
         if (this.dropWaiting(job)) {
           this.release(job.owner);
-          this.punish(job.owner, 0.5);
+          // Not charged: a job that waited out its time was held up by other
+          // callers' jobs, and charging it made a caller stuck behind a flood
+          // rank with the accounts causing the flood.
           job.resolve({ kind: "expired" });
         }
       }, this.options.maxWaitMs);
@@ -226,11 +231,10 @@ export class ProcessPool<Q, R> {
   }
 
   /**
-   * Counts a failure against a caller. A job that never got to run counts too
-   * (a smaller amount): a caller that keeps jobs in the queue until they
-   * expire, or keeps being turned away, is using the pool as much as one whose
-   * jobs run and fail, and without this a crowd of accounts whose jobs never
-   * start would all look as innocent as a newcomer.
+   * Counts a failure against a caller. Only what a caller's own jobs did
+   * counts (a timeout or crash, or going over its own limit); waiting in the
+   * queue, being evicted or being turned away because the queue is full are
+   * the result of other callers' load, and never cost the caller anything.
    */
   private punish(owner: string, weight = 1) {
     if (this.penalties.size > 10_000) trim(this.penalties, 60_000);
@@ -302,7 +306,6 @@ export class ProcessPool<Q, R> {
     const evicted = jobs[jobs.length - 1]!;
     this.dropWaiting(evicted);
     this.release(evicted.owner);
-    this.punish(evicted.owner, 0.3);
     evicted.resolve({ kind: "expired" });
     return true;
   }
