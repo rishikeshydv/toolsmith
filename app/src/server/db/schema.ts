@@ -183,6 +183,46 @@ export const secrets = pgTable(
   (t) => [unique("secrets_workspace_name_unique").on(t.workspaceId, t.name)],
 );
 
+/**
+ * A Try Chat conversation on one server. `messages` is the conversation in
+ * the model API's own format, kept exactly as exchanged so it can be sent back
+ * (including the model's thinking blocks, which must not be altered).
+ */
+export const chatRuns = pgTable(
+  "chat_runs",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id),
+    model: text("model").notNull(),
+    messages: jsonb("messages").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("chat_runs_server_idx").on(t.serverId)],
+);
+
+/** One entry per tool call made during a chat, in order, with what was sent and received. */
+export const chatTrace = pgTable(
+  "chat_trace",
+  {
+    id: text("id").primaryKey(),
+    runId: text("run_id")
+      .notNull()
+      .references(() => chatRuns.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    /** Which user message this call belongs to (1, 2, ...). */
+    turn: integer("turn").notNull(),
+    data: jsonb("data").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [unique("chat_trace_run_seq_unique").on(t.runId, t.seq)],
+);
+
 /** Source files uploaded with an import (Python), kept so tools can be run later. */
 export const serverFiles = pgTable(
   "server_files",

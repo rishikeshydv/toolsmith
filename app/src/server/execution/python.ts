@@ -110,7 +110,11 @@ export async function executePython(
   if (!response.ok) {
     const parsed = errorSchema.safeParse(json);
     if (parsed.success && response.status === 400) {
-      throw new AppError(400, parsed.data.error.code, parsed.data.error.message);
+      throw new AppError(
+        400,
+        parsed.data.error.code,
+        parsed.data.error.message,
+      );
     }
     throw unavailable(
       parsed.success

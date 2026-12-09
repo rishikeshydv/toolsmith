@@ -73,6 +73,7 @@ export default function ServerPage() {
         {workspaceId && (
           <Link href={`/workspaces/${workspaceId}/secrets`}>Secrets</Link>
         )}
+        <Link href={`/servers/${serverId}/chat`}>Try Chat</Link>
       </nav>
       <h1>{server.data?.name ?? "Server"}</h1>
 

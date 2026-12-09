@@ -12,6 +12,7 @@
 //   POST /form         returns the form fields it was sent
 //   GET  /redirect     302 to /echo
 //   GET  /big          a 2 MB response
+//   GET  /__log        every request received so far, as JSON: [{method, url, authorization}]
 import http from "node:http";
 
 export const CREDENTIALS = {
@@ -23,8 +24,16 @@ export const CREDENTIALS = {
 };
 
 export function createUpstream() {
+  // Every request this API receives, so a test can compare it with what a trace claims was sent.
+  // Read it with GET /__log (the log itself is not recorded).
+  const received = [];
   return http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname === "/__log") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(received));
+    }
+    received.push({ method: req.method, url: req.url, authorization: req.headers.authorization ?? null });
     const send = (status, body, headers = {}) => {
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(typeof body === "string" ? body : JSON.stringify(body));

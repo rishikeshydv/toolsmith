@@ -27,10 +27,11 @@ format:
 	uv --directory importer-python run ruff format .
 	uv --directory sandbox run ruff format .
 
-# Starts the gateway (:8080), the importer (:8081) and the app (:3000) together; Ctrl-C stops all three.
+# Starts the gateway (:8080), importer (:8081), sandbox worker (:8082) and app (:3000); Ctrl-C stops all.
 dev:
 	trap 'kill 0' INT TERM; \
 	go -C gateway run . & \
 	uv --directory importer-python run uvicorn toolsmith_importer.api:create_app --factory --port 8081 & \
+	uv --directory sandbox run uvicorn toolsmith_sandbox.api:create_app --factory --port 8082 & \
 	pnpm --dir app dev & \
 	wait

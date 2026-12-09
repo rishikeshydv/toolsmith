@@ -334,6 +334,21 @@ export async function listTools(
   return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
 }
 
+/** The source files stored with a server (uploaded Python), for running its tools. */
+export async function getServerFiles(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+): Promise<{ path: string; content: string }[]> {
+  await loadServer(db, caller, serverId);
+  const rows = await db
+    .select({ path: serverFiles.path, content: serverFiles.content })
+    .from(serverFiles)
+    .where(eq(serverFiles.serverId, serverId))
+    .orderBy(asc(serverFiles.path));
+  return rows;
+}
+
 /** Tools taken off this server that can still be restored. */
 export async function listRemovedTools(
   db: Db,

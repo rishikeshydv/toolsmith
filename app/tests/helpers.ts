@@ -37,9 +37,20 @@ export async function makeEnv() {
 export async function startUpstream() {
   const { createUpstream } = await import("../../scripts/test-upstream.mjs");
   const server = createUpstream();
+  // What the API itself saw, to compare with what a trace claims was sent.
+  const log: { method: string; url: string; authorization: string | null }[] =
+    [];
+  server.on("request", (req) => {
+    log.push({
+      method: req.method ?? "",
+      url: req.url ?? "",
+      authorization: req.headers.authorization ?? null,
+    });
+  });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   return {
+    log,
     baseUrl: `http://127.0.0.1:${port}`,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };

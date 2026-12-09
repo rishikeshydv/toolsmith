@@ -128,6 +128,22 @@ export default function ToolPage() {
                 </p>
               )}
               <pre>{pretty}</pre>
+              {result.python && (
+                <>
+                  <p className="muted">
+                    Ran in the sandbox ({result.python.backend}). Printed
+                    output:
+                  </p>
+                  {result.python.stdout ? (
+                    <pre>{result.python.stdout}</pre>
+                  ) : (
+                    <p className="muted">(nothing)</p>
+                  )}
+                  {result.python.stderr && (
+                    <pre className="error">{result.python.stderr}</pre>
+                  )}
+                </>
+              )}
             </div>
           )}
 
