@@ -1,21 +1,26 @@
-import { parentPort } from "node:worker_threads";
 import { AppError } from "../errors";
 import { parseOpenApi } from "./openapi";
 
 /**
- * The code that runs inside the import worker (see `openapi-isolated.ts`).
- * It is bundled, with everything it needs, by `scripts/build-import-worker.mjs`
- * into `openapi-worker-source.ts`; do not import this file from the app.
+ * The code that runs inside the import child process (see
+ * `openapi-isolated.ts`). It is bundled, with everything it needs, by
+ * `scripts/build-import-worker.mjs` into `openapi-worker-source.ts`; do not
+ * import this file from the app.
  */
-parentPort!.on(
+let served = 0;
+/** After this many imports the child retires and a fresh one takes over. */
+const RETIRE_AFTER = 20;
+
+process.on(
   "message",
-  ({ id, content }: { id: number; content: string }) => {
+  (message: { id: number; request: { content: string } }) => {
+    const { id, request } = message;
+    let response: unknown;
     try {
-      parentPort!.postMessage({ id, ok: true, result: parseOpenApi(content) });
+      response = { ok: true, result: parseOpenApi(request.content) };
     } catch (e) {
       if (e instanceof AppError) {
-        parentPort!.postMessage({
-          id,
+        response = {
           ok: false,
           error: {
             status: e.status,
@@ -23,22 +28,23 @@ parentPort!.on(
             message: e.message,
             issues: e.issues,
           },
-        });
+        };
       } else {
-        parentPort!.postMessage({
-          id,
+        const deep = e instanceof RangeError;
+        response = {
           ok: false,
           error: {
-            status: e instanceof RangeError ? 400 : 500,
-            code: e instanceof RangeError ? "too_complex" : "internal",
-            message:
-              e instanceof RangeError
-                ? "the spec is too deeply nested or too large to process"
-                : "internal error",
+            status: deep ? 400 : 500,
+            code: deep ? "too_complex" : "internal",
+            message: deep
+              ? "the spec is too deeply nested or too large to process"
+              : "internal error",
             issues: [],
           },
-        });
+        };
       }
     }
+    served += 1;
+    process.send!({ id, response, retire: served >= RETIRE_AFTER });
   },
 );
