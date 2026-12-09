@@ -53,6 +53,12 @@ export function createUpstream() {
         return send(200, { url: req.url, headers: req.headers, note: `got ${auth}` });
       }
       if (url.pathname === "/redirect") return send(302, "", { location: "/echo" });
+      if (url.pathname === "/boundary") {
+        // Padding, then the request URL (which carries a query-string key), so
+        // the key sits across the 1 MB cut when ?cut=N is small enough.
+        const cut = Number(url.searchParams.get("cut") ?? 0);
+        return send(200, "x".repeat(1024 * 1024 - cut) + req.url);
+      }
       if (url.pathname === "/big") return send(200, JSON.stringify({ data: "x".repeat(2 * 1024 * 1024) }));
       if (req.method === "GET" && url.pathname.startsWith("/items/")) {
         return send(200, {

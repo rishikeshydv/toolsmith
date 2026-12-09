@@ -1,6 +1,6 @@
 import dns from "node:dns";
 import net from "node:net";
-import { Ajv } from "ajv";
+import Ajv2020 from "ajv/dist/2020.js";
 import { Agent, fetch as undiciFetch } from "undici";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
@@ -55,6 +55,11 @@ for (const [net6, bits] of [
   ["fc00::", 7],
   ["fe80::", 10],
   ["ff00::", 8],
+  ["::", 96], // IPv4-compatible addresses such as ::127.0.0.1
+  ["64:ff9b::", 96], // NAT64: IPv4 reached through an IPv6 gateway
+  ["2002::", 16], // 6to4
+  ["2001::", 32], // Teredo
+  ["100::", 64], // discard-only
 ] as const) {
   blocked.addSubnet(net6, bits, "ipv6");
 }
@@ -117,11 +122,32 @@ function makeAgent(allowPrivate: boolean) {
 
 // --- Building the request ---
 
-const ajv = new Ajv({ strict: false, allErrors: true });
+// The same dialect (JSON Schema 2020-12) that saving a tool checks against.
+const ajv = new Ajv2020({ strict: false, allErrors: true });
 
-export function validateArguments(def: ToolDefinition, args: Record<string, unknown>) {
-  const validate = ajv.compile(def.inputSchema);
-  if (validate(args)) return;
+export function validateArguments(
+  def: ToolDefinition,
+  args: Record<string, unknown>,
+) {
+  let validate;
+  try {
+    validate = ajv.compile(def.inputSchema);
+  } catch (e) {
+    throw new AppError(
+      400,
+      "invalid_schema",
+      `this tool's input schema cannot be used: ${e instanceof Error ? e.message : "unknown error"}`,
+    );
+  }
+  let valid: boolean;
+  try {
+    valid = validate(args);
+  } finally {
+    // Compiled schemas are cached by object; each call loads a new object, so
+    // without this the cache would grow with every call.
+    ajv.removeSchema(def.inputSchema);
+  }
+  if (valid) return;
   const issues = (validate.errors ?? []).map((e) => ({
     path:
       e.instancePath.replace(/^\//, "").replace(/\//g, ".") ||
@@ -137,6 +163,23 @@ export function validateArguments(def: ToolDefinition, args: Record<string, unkn
       .join("; "),
     issues,
   );
+}
+
+/**
+ * Encodes one value for use as a single path segment. `.` and `..` cannot be
+ * made safe by encoding: a URL parser reads `%2E%2E` as "go up" as well, which
+ * would let an argument step outside the tool's own path. They are refused.
+ */
+function encodePathValue(value: string, name: string): string {
+  if (value === "." || value === "..") {
+    throw new AppError(
+      400,
+      "invalid_arguments",
+      `${name}: a path value cannot be '.' or '..'`,
+      [{ path: name, message: "cannot be '.' or '..'" }],
+    );
+  }
+  return encodeURIComponent(value);
 }
 
 function appendQuery(params: URLSearchParams, name: string, value: unknown) {
@@ -181,6 +224,26 @@ function buildRequest(
     );
   }
 
+  if (source.method === "trace") {
+    throw new AppError(
+      400,
+      "unsupported_method",
+      "TRACE requests are not supported",
+    );
+  }
+  if (
+    (source.method === "get" || source.method === "head") &&
+    source.bodyProperty &&
+    args[source.bodyProperty] !== undefined
+  ) {
+    throw new AppError(
+      400,
+      "invalid_request",
+      `a ${source.method.toUpperCase()} request cannot carry a body; remove '${source.bodyProperty}'`,
+      [{ path: source.bodyProperty, message: "not allowed for this method" }],
+    );
+  }
+
   // Fill {placeholders} in the path from the path inputs.
   const pathInputs = new Set(
     source.parameters.filter((p) => p.in === "path").map((p) => p.name),
@@ -198,7 +261,7 @@ function buildRequest(
         [{ path: name, message: "required for the URL path" }],
       );
     }
-    return encodeURIComponent(String(args[name]));
+    return encodePathValue(String(args[name]), name);
   });
 
   let url: URL;
@@ -302,26 +365,60 @@ function scrub(text: string, needles: string[]): string {
   return out;
 }
 
-async function readCapped(response: Awaited<ReturnType<typeof undiciFetch>>) {
-  if (!response.body) return { text: "", truncated: false };
+/**
+ * Reads the response up to `MAX_RESPONSE_BYTES` plus `margin` more bytes.
+ * The extra margin lets a credential that straddles the size limit be seen
+ * whole and scrubbed before the body is cut (see `cutAtLimit`).
+ */
+async function readCapped(
+  response: Awaited<ReturnType<typeof undiciFetch>>,
+  margin: number,
+) {
+  if (!response.body) return { text: "", overflow: false };
+  const limit = MAX_RESPONSE_BYTES + margin;
   const chunks: Buffer[] = [];
   let size = 0;
-  let truncated = false;
+  let overflow = false;
   for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
     size += chunk.length;
-    if (size > MAX_RESPONSE_BYTES) {
+    if (size > limit) {
       chunks.push(
-        Buffer.from(chunk).subarray(
-          0,
-          chunk.length - (size - MAX_RESPONSE_BYTES),
-        ),
+        Buffer.from(chunk).subarray(0, chunk.length - (size - limit)),
       );
-      truncated = true;
+      overflow = true;
       break;
     }
     chunks.push(Buffer.from(chunk));
   }
-  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+  return { text: Buffer.concat(chunks).toString("utf8"), overflow };
+}
+
+/**
+ * Cuts an already-scrubbed body to the size limit. The read stopped at an
+ * arbitrary byte, so the end may hold the first part of a credential that was
+ * never complete enough to match; any such trailing fragment is removed too.
+ */
+function cutAtLimit(scrubbed: string, needles: string[]) {
+  let text = scrubbed;
+  let removed = true;
+  while (removed) {
+    removed = false;
+    for (const needle of needles) {
+      for (let k = Math.min(needle.length - 1, text.length); k >= 1; k--) {
+        if (text.endsWith(needle.slice(0, k))) {
+          text = text.slice(0, text.length - k);
+          removed = true;
+          break;
+        }
+      }
+    }
+  }
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= MAX_RESPONSE_BYTES) return { text, truncated: true };
+  return {
+    text: bytes.subarray(0, MAX_RESPONSE_BYTES).toString("utf8"),
+    truncated: true,
+  };
 }
 
 /**
@@ -364,16 +461,25 @@ export async function executeRest(
       signal: AbortSignal.timeout(TIMEOUT_MS),
       dispatcher: agent,
     });
-    const { text, truncated } = await readCapped(response);
+    const margin = needles.reduce((m, n) => Math.max(m, n.length * 4), 0) + 16;
+    const { text, overflow } = await readCapped(response, margin);
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => {
       if (key !== "set-cookie") headers[key] = scrub(value, needles);
     });
+    // Scrub the whole buffer first, then cut, so a credential across the
+    // size limit cannot leak its first part.
+    const scrubbed = scrub(text, needles);
+    const overLimit =
+      overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
+    const body = overLimit
+      ? cutAtLimit(scrubbed, needles)
+      : { text: scrubbed, truncated: false };
     return {
       status: response.status,
       headers,
-      body: scrub(text, needles),
-      truncated,
+      body: body.text,
+      truncated: body.truncated,
       requestUrl: scrub(request.displayUrl, needles),
       method: request.method,
       durationMs: Date.now() - started,

@@ -213,5 +213,15 @@ export async function resolveSecret(
     .from(secrets)
     .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
   if (!row) throw notFound("secret");
-  return open(workspaceId, name, row);
+  try {
+    return open(workspaceId, name, row);
+  } catch {
+    // Wrong VAULT_MASTER_KEY, or the stored value was changed. Say so plainly,
+    // and nothing else: the reason must never include the value.
+    throw new AppError(
+      500,
+      "secret_unreadable",
+      `the stored secret '${name}' could not be decrypted (wrong VAULT_MASTER_KEY, or the stored data was damaged)`,
+    );
+  }
 }

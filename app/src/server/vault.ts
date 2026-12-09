@@ -20,8 +20,17 @@ export const CURRENT_KEY_VERSION = 1;
  */
 const MIN_SECRET = 8;
 
-/** Only characters that are safe inside an HTTP header value. */
-const HEADER_SAFE = /^[\x21-\x7e]+$/;
+/**
+ * The characters an API key or bearer token may contain: the alphabet real
+ * keys use (base64, base64url, hex, JWTs, and a few symbols). Quotes,
+ * backslashes, angle brackets, ampersands, percent signs and similar are
+ * refused, because those are exactly the characters that different encoders
+ * (URL, JSON, HTML) rewrite differently, which is how an upstream that echoes
+ * its input could return a credential in a form that is not recognised.
+ */
+const KEY_CHARS = /^[A-Za-z0-9._~+/=:@!$*()-]+$/;
+const KEY_CHARS_MESSAGE =
+  "may contain only letters, digits and . _ ~ + / = : @ ! $ * ( ) -";
 
 export const secretPayloadSchema = z.discriminatedUnion("type", [
   z.object({
@@ -38,10 +47,7 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(MIN_SECRET, `the key must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(
-        HEADER_SAFE,
-        "the key must be printable characters with no spaces or line breaks",
-      ),
+      .regex(KEY_CHARS, `the key ${KEY_CHARS_MESSAGE}`),
   }),
   z.object({
     type: z.literal("bearer"),
@@ -49,10 +55,7 @@ export const secretPayloadSchema = z.discriminatedUnion("type", [
       .string()
       .min(MIN_SECRET, `the token must be at least ${MIN_SECRET} characters`)
       .max(4096)
-      .regex(
-        HEADER_SAFE,
-        "the token must be printable characters with no spaces or line breaks",
-      ),
+      .regex(KEY_CHARS, `the token ${KEY_CHARS_MESSAGE}`),
   }),
   z.object({
     type: z.literal("basic"),
@@ -165,18 +168,65 @@ export function open(
   return secretPayloadSchema.parse(JSON.parse(plain));
 }
 
+/** Percent-escapes written in lower case (`%2f`), which some servers do. */
+const lowerPercent = (s: string) =>
+  s.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+
+/**
+ * Every form a credential could take when a server repeats it back: as it was
+ * sent, URL-encoded by either encoder in use (`encodeURIComponent` and
+ * `URLSearchParams` differ on `!~'()*`), with lower-case percent escapes,
+ * escaped for JSON, escaped for HTML, and base64 / base64url encoded.
+ * Missing a form would let a credential leak through an echoing upstream.
+ */
+function forms(value: string): string[] {
+  const out = new Set<string>();
+  const add = (s: string) => {
+    if (s.length >= 8) out.add(s);
+  };
+  add(value);
+  const component = encodeURIComponent(value);
+  const searchParam = new URLSearchParams({ k: value }).toString().slice(2);
+  for (const url of [component, searchParam]) {
+    add(url);
+    add(lowerPercent(url));
+  }
+  add(JSON.stringify(value).slice(1, -1));
+  add(
+    value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;"),
+  );
+  add(value.replace(/'/g, "&#x27;").replace(/"/g, "&#x22;"));
+  const bytes = Buffer.from(value);
+  add(bytes.toString("base64"));
+  add(bytes.toString("base64").replace(/=+$/, ""));
+  add(bytes.toString("base64url"));
+  return [...out];
+}
+
 /** Every string a payload could show up as, so it can be scrubbed from output. */
 export function sensitiveStrings(payload: SecretPayload): string[] {
   switch (payload.type) {
     case "apiKey":
-      return [payload.value, encodeURIComponent(payload.value)];
+      return forms(payload.value);
     case "bearer":
-      return [payload.token, encodeURIComponent(payload.token)];
+      return forms(payload.token);
     case "basic": {
       const pair = Buffer.from(
         `${payload.username}:${payload.password}`,
       ).toString("base64");
-      return [payload.password, encodeURIComponent(payload.password), pair];
+      return [
+        ...forms(payload.password),
+        pair,
+        pair.replace(/=+$/, ""),
+        Buffer.from(`${payload.username}:${payload.password}`).toString(
+          "base64url",
+        ),
+      ];
     }
   }
 }

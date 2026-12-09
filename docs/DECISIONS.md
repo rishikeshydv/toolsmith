@@ -101,6 +101,21 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **Wall-clock timeout (default 10 s, max 30 s), CPU, output (64 KB), file-size (10 MB) and result (1 MB) limits** — a tool cannot hold the worker or exhaust its memory by printing.
 - **Arguments reach Python as JSON values**, so a parameter typed as a date arrives as text; the tool parses it. Coercion by type hint is not done.
 
+## M3 changes after the first independent verification (attempt 1: FAIL)
+
+The verifier (`docs/verification/M3-1.md`) found that a credential could come back in a call result in forms the scrubber missed, and that some saved tools crashed when called. What changed:
+
+- **The scrub list now covers every form a server might echo:** as sent; URL-encoded by both `encodeURIComponent` and `URLSearchParams` (they differ on `!~'()*`) with upper- and lower-case percent escapes; JSON-escaped; HTML-escaped (named and numeric); base64, unpadded base64 and base64url.
+- **API keys and bearer tokens may only contain `A-Z a-z 0-9 . _ ~ + / = : @ ! $ * ( ) -`.** This is the alphabet real keys use. It removes the characters (quotes, backslashes, angle brackets, ampersands, percent, `#`, `?`, `;`, spaces) that different encoders rewrite differently, so a transformed echo cannot hide a credential. Basic-auth passwords stay unrestricted because the upstream only ever receives them base64-encoded. **Trade-off: a service whose keys contain other symbols cannot be used until this is relaxed.**
+- **Responses are scrubbed before they are cut to the 1 MB limit, and any fragment of a credential left at the cut is removed**, so a key straddling the limit cannot leak a prefix.
+- **A saved tool's input schema is checked the way calls will use it:** only JSON Schema 2020-12 may be declared, and a `$ref` must be inside the schema and point at something that exists. Calls use the same dialect, and compiled schemas are released after each call (they were cached forever).
+- **A path value of `.` or `..` is refused** (encoding cannot make it safe: URL parsers read `%2E%2E` as "go up").
+- **TRACE and a GET/HEAD with a body are refused with a 400; a body media type must look like one** (no line breaks, no spaces), since it becomes a header.
+- **More IPv6 forms of internal addresses are blocked** (IPv4-compatible, NAT64, 6to4, Teredo, discard).
+- **Size caps:** a tool definition may be at most 512 KB, call arguments 1 MB, and any request body 10 MB (413).
+- **A damaged stored secret, or a wrong `VAULT_MASTER_KEY`, is a clear error (`secret_unreadable`)**, never the value.
+- Known and left alone: scrubbing cannot recognise a credential an upstream transforms in some other way (for example base64 of a whole document); "replaced with [redacted]" lets a caller who can already guess a secret confirm the guess; a secret is not tied to a host, so any member of a workspace can point their own tool at their own server and receive the credential (consistent with the single-trust workspace model until P2 roles); concurrency was only tested on PGlite.
+
 ## M3 (decided while building)
 
 - **Vault: AES-256-GCM, key from `VAULT_MASTER_KEY`; the secret's workspace and name are bound into the encryption** — a stored value copied onto another secret fails to open. The key is required when data lives on disk or in Postgres, and a temporary one is made only for the throwaway in-memory dev database.
