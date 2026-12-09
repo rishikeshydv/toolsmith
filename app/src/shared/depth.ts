@@ -14,3 +14,18 @@ export function exceedsDepth(value: unknown, limit: number): boolean {
   }
   return false;
 }
+
+/**
+ * Tells whether any array inside a JSON-like value has more than `limit`
+ * items. Walks with an explicit stack.
+ */
+export function hasLongArray(value: unknown, limit: number): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node !== "object" || node === null) continue;
+    if (Array.isArray(node) && node.length > limit) return true;
+    for (const child of Object.values(node)) stack.push(child);
+  }
+  return false;
+}

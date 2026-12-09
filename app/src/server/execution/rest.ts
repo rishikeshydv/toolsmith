@@ -3,9 +3,14 @@ import net from "node:net";
 import Ajv2020 from "ajv/dist/2020.js";
 import RE2 from "re2";
 import { Agent, fetch as undiciFetch } from "undici";
+import { exceedsDepth, hasLongArray } from "../../shared/depth";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
-import { sensitiveStrings, type SecretPayload } from "../vault";
+import {
+  sensitivePatterns,
+  sensitiveStrings,
+  type SecretPayload,
+} from "../vault";
 
 const TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -119,6 +124,9 @@ function makeAgent(allowPrivate: boolean) {
 
 // --- Building the request ---
 
+const MAX_ARGUMENT_DEPTH = 500;
+const MAX_ARRAY_ITEMS = 5000;
+
 // The same dialect (JSON Schema 2020-12) that saving a tool checks against.
 // Patterns run on RE2, which cannot backtrack catastrophically: a pattern such
 // as ^(a+)+$ would otherwise let one argument freeze the whole server.
@@ -137,6 +145,22 @@ export function validateArguments(
   def: ToolDefinition,
   args: Record<string, unknown>,
 ) {
+  if (exceedsDepth(args, MAX_ARGUMENT_DEPTH)) {
+    throw new AppError(
+      400,
+      "arguments_too_deep",
+      `the arguments are nested more than ${MAX_ARGUMENT_DEPTH} levels deep`,
+    );
+  }
+  // Checking `uniqueItems` compares items pairwise, so a very long array
+  // could keep the server busy for minutes.
+  if (hasLongArray(args, MAX_ARRAY_ITEMS)) {
+    throw new AppError(
+      400,
+      "arguments_array_too_long",
+      `an array in the arguments has more than ${MAX_ARRAY_ITEMS} items`,
+    );
+  }
   let validate;
   try {
     validate = ajv.compile(def.inputSchema);
@@ -364,11 +388,17 @@ function buildRequest(
 
 // --- Output hygiene ---
 
-function scrub(text: string, needles: string[]): string {
+function scrub(
+  text: string,
+  needles: string[],
+  patterns: RegExp[] = [],
+): string {
   let out = text;
   for (const needle of needles) {
     if (needle.length >= 8) out = out.split(needle).join(REDACTED);
   }
+  // Then any mix of plain and escaped characters (see `sensitivePatterns`).
+  for (const pattern of patterns) out = out.replace(pattern, REDACTED);
   return out;
 }
 
@@ -469,6 +499,7 @@ export async function executeRest(
   const allowPrivate =
     options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
   const needles = secret ? sensitiveStrings(secret) : [];
+  const patterns = secret ? sensitivePatterns(secret) : [];
 
   // A literal IP address skips name lookup, so check it directly.
   if (
@@ -490,15 +521,15 @@ export async function executeRest(
       signal: AbortSignal.timeout(TIMEOUT_MS),
       dispatcher: agent,
     });
-    const margin = needles.reduce((m, n) => Math.max(m, n.length * 4), 0) + 16;
+    const margin = needles.reduce((m, n) => Math.max(m, n.length * 12), 0) + 16;
     const { text, overflow } = await readCapped(response, margin);
     const headers: Record<string, string> = {};
     response.headers.forEach((value, key) => {
-      if (key !== "set-cookie") headers[key] = scrub(value, needles);
+      if (key !== "set-cookie") headers[key] = scrub(value, needles, patterns);
     });
     // Scrub the whole buffer first, then cut, so a credential across the
     // size limit cannot leak its first part.
-    const scrubbed = scrub(text, needles);
+    const scrubbed = scrub(text, needles, patterns);
     const overLimit =
       overflow || Buffer.byteLength(scrubbed) > MAX_RESPONSE_BYTES;
     const body = overLimit
@@ -509,7 +540,7 @@ export async function executeRest(
       headers,
       body: body.text,
       truncated: body.truncated,
-      requestUrl: scrub(request.displayUrl, needles),
+      requestUrl: scrub(request.displayUrl, needles, patterns),
       method: request.method,
       durationMs: Date.now() - started,
     };

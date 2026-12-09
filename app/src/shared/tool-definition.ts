@@ -90,6 +90,14 @@ export function findUnstorable(node: unknown, at = ""): string | null {
 const inputSchema = z
   .record(z.string(), z.unknown())
   .superRefine((schema, ctx) => {
+    // First of all: the checks below walk the schema recursively.
+    if (exceedsDepth(schema, MAX_DEFINITION_DEPTH)) {
+      ctx.addIssue({
+        code: "custom",
+        message: `inputSchema is nested more than ${MAX_DEFINITION_DEPTH} levels deep`,
+      });
+      return;
+    }
     if (schema["type"] !== "object") {
       ctx.addIssue({
         code: "custom",
@@ -161,6 +169,23 @@ function ownProp(node: unknown, key: string): unknown {
  * and a `$ref` must point inside the schema itself and at something that
  * exists (remote or dangling references make every call fail).
  */
+/** Keywords whose value is plain data, never a nested schema. */
+const DATA_KEYWORDS = new Set([
+  "enum",
+  "const",
+  "default",
+  "example",
+  "examples",
+]);
+/** Keywords whose value maps names to schemas. */
+const SCHEMA_MAPS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
 function findBadReference(schema: Record<string, unknown>): string | null {
   const declared = schema["$schema"];
   if (
@@ -169,7 +194,9 @@ function findBadReference(schema: Record<string, unknown>): string | null {
   ) {
     return `declares $schema ${JSON.stringify(declared)}, but only JSON Schema 2020-12 is supported`;
   }
-  const walk = (node: unknown, at: string): string | null => {
+  // `asMap`: this object maps names to schemas (`properties`), so its keys are
+  // names, not keywords. Literal data (`default`, `example`, ...) is never a schema.
+  const walk = (node: unknown, at: string, asMap = false): string | null => {
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
         const hit = walk(node[i], `${at}[${i}]`);
@@ -178,7 +205,8 @@ function findBadReference(schema: Record<string, unknown>): string | null {
     } else if (typeof node === "object" && node !== null) {
       for (const [key, value] of Object.entries(node)) {
         const here = at ? `${at}.${key}` : key;
-        if (key === "$ref" && typeof value === "string") {
+        if (!asMap && DATA_KEYWORDS.has(key)) continue;
+        if (!asMap && key === "$ref" && typeof value === "string") {
           if (!value.startsWith("#")) {
             return `has a $ref to something outside the schema (${here}); only references inside it are supported`;
           }
@@ -202,7 +230,7 @@ function findBadReference(schema: Record<string, unknown>): string | null {
             return `has a $ref that points at nothing (${here}: ${value})`;
           }
         }
-        const hit = walk(value, here);
+        const hit = walk(value, here, !asMap && SCHEMA_MAPS.has(key));
         if (hit) return hit;
       }
     }
