@@ -125,6 +125,7 @@ class SeatbeltBackend:
             harness: str,
             workdir: str,
     ) -> Command:
+        """Builds the `sandbox-exec` command with the profile inline."""
         # The profile is passed inline (`-p`), so it is never a file the
         # tool could read or replace.
         return Command(
@@ -157,6 +158,7 @@ class BubblewrapBackend:
             harness: str,
             workdir: str,
     ) -> Command:
+        """Builds the `bwrap` command with every namespace unshared."""
         argv = [
             self._bwrap,
             '--unshare-all',      # network, pid, ipc, uts, user, cgroup

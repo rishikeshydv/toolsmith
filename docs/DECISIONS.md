@@ -91,6 +91,16 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
 - **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.
 
+## M4 sandbox (decided while building)
+
+- **The Python sandbox is a fresh confined process per call, confined by the operating system** — macOS `sandbox-exec` (deny-by-default profile) for development, Linux `bubblewrap` (all namespaces unshared) inside gVisor for production (OD-2). **A machine that cannot confine code refuses to run tool code; there is no "unsafe" mode.**
+- **The Linux backend is written to the same contract but has not been run on a Linux host.** Docker is not installed on the development machine and gVisor runs only on Linux, so the production path is unverified until it runs on the EC2 sandbox hosts.
+- **Known residual on macOS: a tool can list `/` (the names of the top-level folders) but read nothing inside them** — Python will not start if that is denied.
+- **The runner treats the tool's scratch folder as hostile: the result file is opened without following links and must be a plain file** — otherwise a tool could make it a link to any file on the machine and have the runner, which is outside the sandbox, read it back.
+- **Tool code gets an empty environment, only the standard library, no network and a private temporary folder deleted afterwards** — third-party packages arrive with pinned per-server dependencies in M5.
+- **Wall-clock timeout (default 10 s, max 30 s), CPU, output (64 KB), file-size (10 MB) and result (1 MB) limits** — a tool cannot hold the worker or exhaust its memory by printing.
+- **Arguments reach Python as JSON values**, so a parameter typed as a date arrives as text; the tool parses it. Coercion by type hint is not done.
+
 ## M3 (decided while building)
 
 - **Vault: AES-256-GCM, key from `VAULT_MASTER_KEY`; the secret's workspace and name are bound into the encryption** — a stored value copied onto another secret fails to open. The key is required when data lives on disk or in Postgres, and a temporary one is made only for the throwaway in-memory dev database.

@@ -106,7 +106,8 @@ def create_app(backend: isolation.Backend | None = None) -> fastapi.FastAPI:
     def run_tool(request: RunRequestIn) -> Any:
         total = sum(len(f.content.encode()) for f in request.files)
         if total > MAX_TOTAL_BYTES:
-            return _error(400, 'too_large', 'the files add up to more than 10 MB')
+            return _error(
+                400, 'too_large', 'the files add up to more than 10 MB')
         paths = [f.path for f in request.files]
         if len(set(paths)) != len(paths):
             return _error(400, 'invalid_input', 'a file path was sent twice')

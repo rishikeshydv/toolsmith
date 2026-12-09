@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,11 +85,57 @@ def _safe_relative(path: str) -> str:
             or any(p in ('', '.', '..') for p in parts)
             or not path.endswith('.py')
             or parts[0].startswith(_RESERVED_PREFIX)):
-        raise InvalidRequestError(f'unsafe or unsupported file path: {path!r}')
+        raise InvalidRequestError(
+            f'unsafe or unsupported file path: {path!r}')
     return path
 
 
-def _drain(stream: Any, limit: int, sink: list[bytes], flag: list[bool]) -> None:
+def _read_result(path: pathlib.Path) -> str | None:
+    """Reads the result file the tool left, or None if there is no usable one.
+
+    The tool controls this folder, so the file is treated as hostile: it is
+    opened without following links (a tool could make it point at any file
+    on the machine, which this process, outside the sandbox, could read) and
+    must be a plain file of reasonable size (not a pipe or device).
+
+    Args:
+        path: Where the harness writes its result.
+
+    Returns:
+        The file's text, or None.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULT_BYTES:
+            return None
+        return handle.read(MAX_RESULT_BYTES).decode('utf-8', errors='replace')
+
+
+def _remove_tree(path: pathlib.Path) -> None:
+    """Deletes the scratch folder even if the tool made parts unremovable."""
+    # A tool may have removed its own permission on a folder (chmod 000), which
+    # stops deletion. Unlock real folders top-down, never following links.
+    pending = [str(path)]
+    while pending:
+        folder = pending.pop()
+        try:
+            os.chmod(folder, 0o700)
+            with os.scandir(folder) as entries:
+                pending.extend(
+                    e.path for e in entries
+                    if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _drain(
+        stream: Any, limit: int, sink: list[bytes], flag: list[bool]) -> None:
     """Reads a pipe to the end, keeping at most `limit` bytes."""
     kept = 0
     while True:
@@ -114,7 +161,10 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
         process.kill()
 
 
-def run(request: RunRequest, backend: isolation.Backend | None = None) -> RunResult:
+def run(
+        request: RunRequest,
+        backend: isolation.Backend | None = None,
+) -> RunResult:
     """Runs a tool call confined by the operating system.
 
     The code runs in a fresh process with an empty environment, no network,
@@ -139,7 +189,8 @@ def run(request: RunRequest, backend: isolation.Backend | None = None) -> RunRes
     for path in request.files:
         _safe_relative(path)
     if not request.function.isidentifier():
-        raise InvalidRequestError(f'not a function name: {request.function!r}')
+        raise InvalidRequestError(
+            f'not a function name: {request.function!r}')
     timeout = min(max(request.timeout_seconds, 0.5), MAX_TIMEOUT_SECONDS)
 
     workdir = pathlib.Path(tempfile.mkdtemp(prefix='toolsmith-run-')).resolve()
@@ -169,7 +220,8 @@ def run(request: RunRequest, backend: isolation.Backend | None = None) -> RunRes
             str(workdir))
 
         started = time.monotonic()
-        process = subprocess.Popen(  # noqa: S603 - argv is built here, not by the caller.
+        # argv is built here from fixed pieces, never from caller input.
+        process = subprocess.Popen(
             command.argv,
             cwd=workdir,
             env={},
@@ -203,42 +255,44 @@ def run(request: RunRequest, backend: isolation.Backend | None = None) -> RunRes
             reader.join(timeout=2)
         duration_ms = int((time.monotonic() - started) * 1000)
 
-        base = dict(
-            stdout=_decode(out), stderr=_decode(err), truncated=cut[0],
-            duration_ms=duration_ms, backend=command.backend)
-        if timed_out:
-            return RunResult(
-                ok=False, result=None, error={
-                    'type': 'Timeout',
-                    'message': f'the tool did not finish within {timeout:g} s',
-                    'traceback': ''}, **base)
+        stdout, stderr = _decode(out), _decode(err)
 
-        result_file = workdir / 'result.json'
-        if not result_file.exists() or result_file.stat().st_size > MAX_RESULT_BYTES:
+        def finish(
+                ok: bool,
+                result: Any = None,
+                error: dict[str, str] | None = None,
+        ) -> RunResult:
+            return RunResult(
+                ok=ok, result=result, error=error, stdout=stdout,
+                stderr=stderr, truncated=cut[0], duration_ms=duration_ms,
+                backend=command.backend)
+
+        def failure(kind: str, message: str, trace: str = '') -> RunResult:
+            return finish(
+                False, error={
+                    'type': kind, 'message': message, 'traceback': trace})
+
+        if timed_out:
+            return failure(
+                'Timeout', f'the tool did not finish within {timeout:g} s')
+
+        text = _read_result(workdir / 'result.json')
+        if text is None:
             code = process.returncode
             reason = (f'killed by signal {-code}' if code < 0
                       else f'exited with status {code}')
-            return RunResult(
-                ok=False, result=None, error={
-                    'type': 'NoResult',
-                    'message': f'the tool produced no result ({reason})',
-                    'traceback': ''}, **base)
+            return failure(
+                'NoResult', f'the tool produced no result ({reason})')
         try:
-            payload = json.loads(result_file.read_text(encoding='utf-8'))
+            payload = json.loads(text)
             if payload['ok']:
-                return RunResult(
-                    ok=True, result=payload['result'], error=None, **base)
+                return finish(True, result=payload['result'])
             error = payload['error']
-            return RunResult(
-                ok=False, result=None, error={
-                    'type': str(error['type']),
-                    'message': str(error['message']),
-                    'traceback': str(error.get('traceback', ''))}, **base)
+            return failure(
+                str(error['type']), str(error['message']),
+                str(error.get('traceback', '')))
         except (ValueError, KeyError, TypeError):
-            return RunResult(
-                ok=False, result=None, error={
-                    'type': 'BadResult',
-                    'message': 'the tool wrote a result that is not valid',
-                    'traceback': ''}, **base)
+            return failure(
+                'BadResult', 'the tool wrote a result that is not valid')
     finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+        _remove_tree(workdir)

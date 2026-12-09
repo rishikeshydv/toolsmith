@@ -316,6 +316,55 @@ def test_M4_D4_sibling_calls_do_not_see_each_others_data() -> None:
     assert (first.result, second.result) == (1, 1)
 
 
+@needs_sandbox
+def test_M4_D4_a_result_file_that_is_a_link_to_another_file_is_not_followed(
+        tmp_path: pathlib.Path) -> None:
+    # A tool can make result.json point at any JSON file on the machine. The
+    # runner reads that file from outside the sandbox, so it must not follow.
+    outside = tmp_path / 'private.json'
+    outside.write_text('{"ok": true, "result": "STOLEN-FROM-OUTSIDE"}')
+    result = call(
+        'import os\n'
+        'def run(target: str) -> int:\n'
+        '    os.symlink(target, "result.json")\n'
+        '    raise SystemExit(0)\n',
+        arguments={'target': str(outside)})
+    assert 'STOLEN-FROM-OUTSIDE' not in repr(result)
+    assert result.ok is False
+
+
+@needs_sandbox
+def test_M4_D4_a_result_file_that_is_a_pipe_does_not_hang_the_runner() -> None:
+    result = call(
+        'import os\n'
+        'def run() -> int:\n'
+        '    os.mkfifo("result.json")\n'
+        '    raise SystemExit(0)\n',
+        timeout=3.0)
+    # The tool blocks itself on its own pipe; the runner stops it at the
+    # timeout instead of hanging, and reports no result.
+    assert result.ok is False
+    assert result.error is not None
+    assert result.error['type'] in ('Timeout', 'NoResult')
+    assert result.duration_ms < 8000
+
+
+@needs_sandbox
+def test_M4_D4_a_folder_the_tool_made_unremovable_is_still_cleaned_up() -> None:
+    import glob
+    import tempfile
+    before = set(glob.glob(os.path.join(tempfile.gettempdir(), 'toolsmith-run-*')))
+    call(
+        'import os\n'
+        'def run() -> int:\n'
+        '    os.mkdir("locked")\n'
+        '    open("locked/f.txt", "w").write("x")\n'
+        '    os.chmod("locked", 0)\n'
+        '    return 1\n')
+    after = set(glob.glob(os.path.join(tempfile.gettempdir(), 'toolsmith-run-*')))
+    assert after - before == set()
+
+
 # --- request validation happens before anything runs ---
 
 @pytest.mark.parametrize('path', [
