@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
 import {
-  findNul,
+  findUnstorable,
+  UNSTORABLE_MESSAGE,
   toolDefinitionSchema,
   type ToolDefinition,
 } from "../../shared/tool-definition";
@@ -37,8 +38,88 @@ function invalid(message: string, path: string): AppError {
 /** Thrown inside one operation to skip just that operation. */
 class SkipOperation extends Error {}
 
+interface Scan {
+  /** Something that makes the whole document unusable, with where it is. */
+  fatal: { path: string; message: string } | null;
+  warnings: string[];
+}
+
+/**
+ * Walks the parsed document once for things that would otherwise fail later,
+ * in the database or in JavaScript itself, with no hint of where:
+ * characters that cannot be stored, the key `__proto__` (which JavaScript
+ * treats specially), and numbers outside what a JSON number can hold.
+ */
+function scanDocument(root: unknown): Scan {
+  const warnings: string[] = [];
+  let fatal: Scan["fatal"] = null;
+  const fail = (path: string, message: string) => {
+    fatal ??= { path: path || "document", message };
+  };
+
+  // Objects on the path from the root to here. YAML aliases can make a
+  // document contain itself, which would otherwise walk forever.
+  const ancestors = new Set<object>();
+
+  const walk = (node: unknown, at: string) => {
+    if (fatal) return;
+    if (typeof node === "object" && node !== null) {
+      if (ancestors.has(node)) {
+        fail(
+          at,
+          "refers back to itself (a circular YAML alias), which cannot be imported",
+        );
+        return;
+      }
+      ancestors.add(node);
+      try {
+        walkContainer(node, at);
+      } finally {
+        ancestors.delete(node);
+      }
+      return;
+    }
+    if (typeof node === "string") {
+      if (findUnstorable(node) !== null) fail(at, UNSTORABLE_MESSAGE);
+    } else if (typeof node === "number") {
+      if (!Number.isFinite(node)) {
+        fail(
+          at,
+          "has a number that is infinite or not a number, which JSON cannot hold",
+        );
+      } else if (
+        Number.isInteger(node) &&
+        !Number.isSafeInteger(node) &&
+        warnings.length < 5
+      ) {
+        warnings.push(
+          `${at}: the integer ${node} is larger than 2^53, so it is stored approximately`,
+        );
+      }
+    }
+  };
+
+  const walkContainer = (node: object, at: string) => {
+    if (Array.isArray(node)) {
+      node.forEach((n, i) => walk(n, `${at}[${i}]`));
+      return;
+    }
+    for (const [key, value] of Object.entries(node)) {
+      const here = at ? `${at}.${key}` : key;
+      if (key === "__proto__") {
+        fail(here, "uses the reserved key __proto__, which cannot be imported");
+      } else if (findUnstorable(key) !== null) {
+        fail(here, UNSTORABLE_MESSAGE);
+      }
+      walk(value, here);
+    }
+  };
+  walk(root, "");
+  return { fatal, warnings };
+}
+
 /** Reads JSON or YAML (JSON is valid YAML) and says where it breaks. */
-function parseText(content: string): unknown {
+function parseText(content: string): { value: unknown; warnings: string[] } {
   const doc = parseDocument(content, { prettyErrors: true });
   const err = doc.errors[0];
   if (err) {
@@ -58,18 +139,23 @@ function parseText(content: string): unknown {
       "document",
     );
   }
-  const nul = findNul(value);
-  if (nul !== null) {
-    throw invalid(
-      "contains a NUL character (\\u0000), which cannot be stored",
-      nul || "document",
-    );
-  }
-  return value;
+  const scan = scanDocument(value);
+  if (scan.fatal) throw invalid(scan.fatal.message, scan.fatal.path);
+  return { value, warnings: scan.warnings };
 }
 
-/** A $ref that points at nothing, or is not a valid pointer. The spec itself is wrong. */
-class InvalidRef extends Error {}
+/** The spec is wrong in a way that makes one operation, and so the import, invalid. */
+class InvalidSpec extends Error {}
+
+/** Reads an own property only, so `constructor` or `__proto__` never "exist" by inheritance. */
+function ownGet(node: unknown, key: string): unknown {
+  if (Array.isArray(node)) {
+    return /^(0|[1-9]\d*)$/.test(key) && Object.hasOwn(node, key)
+      ? node[Number(key)]
+      : undefined;
+  }
+  return isObject(node) && Object.hasOwn(node, key) ? node[key] : undefined;
+}
 
 function pointerGet(root: Json, ref: string): unknown {
   let node: unknown = root;
@@ -78,11 +164,11 @@ function pointerGet(root: Json, ref: string): unknown {
     try {
       key = decodeURIComponent(raw);
     } catch {
-      throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
+      throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
     }
     key = key.replace(/~1/g, "/").replace(/~0/g, "~");
-    if (!isObject(node) && !Array.isArray(node)) return undefined;
-    node = (node as Json)[key];
+    node = ownGet(node, key);
+    if (node === undefined) return undefined;
   }
   return node;
 }
@@ -119,10 +205,10 @@ class RefResolver {
         if (EXTERNAL_REF.test(ref)) {
           throw new SkipOperation(`external $ref is not supported: ${ref}`);
         }
-        throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
       }
       if (!ref.startsWith("#/")) {
-        throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
       }
       if (stack.includes(ref)) {
         this.warnings.push(
@@ -132,7 +218,7 @@ class RefResolver {
       }
       const target = pointerGet(this.root, ref);
       if (target === undefined) {
-        throw new InvalidRef(`$ref points at nothing: ${ref}`);
+        throw new InvalidSpec(`$ref points at nothing: ${ref}`);
       }
       const siblings = Object.fromEntries(
         Object.entries(node).filter(([key]) => key !== "$ref"),
@@ -248,8 +334,20 @@ interface Param {
   schema: unknown;
 }
 
+/** Fields a path item may have besides its operations; anything else is reported, not dropped. */
+const PATH_ITEM_FIELDS = new Set([
+  "summary",
+  "description",
+  "servers",
+  "parameters",
+  "$ref",
+  "query",
+  "additionalOperations",
+  ...METHODS,
+]);
+
 export function parseOpenApi(content: string): ParsedImport {
-  const root = parseText(content);
+  const { value: root, warnings: scanWarnings } = parseText(content);
   if (!isObject(root)) {
     throw invalid(
       "the document must be a mapping (an OpenAPI object)",
@@ -281,7 +379,7 @@ export function parseOpenApi(content: string): ParsedImport {
   const refs = new RefResolver(root);
   const definitions: ToolDefinition[] = [];
   const skipped: SkippedItem[] = [];
-  const warnings: string[] = [];
+  const warnings: string[] = [...scanWarnings];
   const usedNames = new Set<string>();
   let securedOperations = 0;
 
@@ -307,6 +405,12 @@ export function parseOpenApi(content: string): ParsedImport {
         reason: `path item is a $ref (${rawItem["$ref"]}); referenced path items are not supported`,
       });
       continue;
+    }
+    if (
+      rawItem["parameters"] !== undefined &&
+      !Array.isArray(rawItem["parameters"])
+    ) {
+      throw invalid("parameters must be a list", `paths.${path}.parameters`);
     }
 
     for (const method of METHODS) {
@@ -352,7 +456,7 @@ export function parseOpenApi(content: string): ParsedImport {
       } catch (e) {
         if (e instanceof SkipOperation) {
           skipped.push({ item: label, reason: e.message });
-        } else if (e instanceof InvalidRef) {
+        } else if (e instanceof InvalidSpec) {
           // The spec points at something that is not there: the document is
           // wrong, so the whole import fails and nothing is saved.
           throw invalid(e.message, `paths.${path}.${method}`);
@@ -360,6 +464,29 @@ export function parseOpenApi(content: string): ParsedImport {
           throw e;
         }
       }
+
+      // Callbacks are requests the API sends to the caller, like webhooks.
+      if (isObject(operation["callbacks"])) {
+        for (const callback of Object.keys(operation["callbacks"])) {
+          skipped.push({
+            item: `callback ${callback} of ${label}`,
+            reason:
+              "callbacks are sent by the API to you; there is nothing for an agent to call",
+          });
+        }
+      }
+    }
+
+    // Anything else in a path item is reported, never silently dropped. The
+    // usual mistake is an upper-case method such as GET, which OpenAPI does not recognise.
+    for (const key of Object.keys(rawItem)) {
+      if (PATH_ITEM_FIELDS.has(key) || key.startsWith("x-")) continue;
+      skipped.push({
+        item: `${key} ${path}`,
+        reason: (METHODS as readonly string[]).includes(key.toLowerCase())
+          ? `HTTP methods in OpenAPI are lower case; '${key}' was ignored`
+          : `'${key}' is not a recognised path item field, so it was ignored`,
+      });
     }
 
     // OpenAPI 3.2 adds a QUERY method and custom methods. Report them instead of dropping them.
@@ -428,6 +555,12 @@ function buildTool(
   }
 
   // Path-level parameters apply to every operation, unless the operation redefines them.
+  if (
+    operation["parameters"] !== undefined &&
+    !Array.isArray(operation["parameters"])
+  ) {
+    throw new InvalidSpec("parameters must be a list");
+  }
   const rawParams = [
     ...(Array.isArray(operation["parameters"]) ? operation["parameters"] : []),
     ...(Array.isArray(pathItem["parameters"]) ? pathItem["parameters"] : []),
@@ -439,13 +572,18 @@ function buildTool(
     if (!isObject(p) || typeof p["name"] !== "string") {
       throw new SkipOperation("a parameter has no name");
     }
+    if (p["name"] === "__proto__") {
+      throw new InvalidSpec(
+        "a parameter is named __proto__, which is reserved and cannot be imported",
+      );
+    }
     const where = p["in"];
     const key = `${where}:${p["name"]}`;
     if (seen.has(key)) continue; // the operation's own definition wins
     seen.add(key);
     if (where !== "path" && where !== "query") {
       warnings.push(
-        `${name}: ${String(where)} parameter '${p["name"]}' is not exposed as tool input`,
+        `${name}: ${p["required"] === true ? "required " : ""}${String(where)} parameter '${p["name"]}' is not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need it`,
       );
       continue;
     }
@@ -494,6 +632,37 @@ function buildTool(
     if (p.required) required.push(p.name);
   }
 
+  // A {placeholder} in the path needs a value. If the spec forgot to declare
+  // the parameter, add it as a required string so the tool can still be called.
+  for (const placeholder of [...path.matchAll(/\{([^}]+)\}/g)].map(
+    (m) => m[1]!,
+  )) {
+    if (placeholder === "__proto__") {
+      throw new InvalidSpec(
+        "the path has a variable named __proto__, which is reserved",
+      );
+    }
+    if (keptParams.some((p) => p.in === "path" && p.name === placeholder))
+      continue;
+    if (seenNames.has(placeholder)) {
+      throw new SkipOperation(
+        `the path variable {${placeholder}} clashes with another input of the same name`,
+      );
+    }
+    seenNames.add(placeholder);
+    keptParams.push({
+      name: placeholder,
+      in: "path",
+      required: true,
+      schema: { type: "string" },
+    });
+    properties[placeholder] = { type: "string" };
+    required.push(placeholder);
+    warnings.push(
+      `${name}: the path variable {${placeholder}} had no parameter definition; it was added as a required string`,
+    );
+  }
+
   // Request body: prefer JSON; otherwise take whatever content type is declared.
   let bodyProperty: string | null = null;
   let bodyContentType: string | null = null;
@@ -501,6 +670,18 @@ function buildTool(
     operation["requestBody"] === undefined
       ? undefined
       : refs.resolve(operation["requestBody"]);
+  if (operation["requestBody"] !== undefined) {
+    // OpenAPI requires a requestBody to say what it contains.
+    if (
+      !isObject(body) ||
+      !isObject(body["content"]) ||
+      Object.keys(body["content"]).length === 0
+    ) {
+      throw new InvalidSpec(
+        "requestBody must have a non-empty 'content' mapping",
+      );
+    }
+  }
   if (isObject(body) && isObject(body["content"])) {
     const types = Object.keys(body["content"]);
     bodyContentType = types.find((t) => /json/i.test(t)) ?? types[0] ?? null;

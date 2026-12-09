@@ -289,6 +289,75 @@ def test_M2_D3_nul_character_in_a_docstring_is_reported_with_its_place(
     assert 'bad' in issue.message
 
 
+def test_M2_D3_unpaired_surrogate_in_a_docstring_is_reported_with_its_place(
+) -> None:
+    src = ("def bad(x: int) -> int:\n  '''Broken \\udc80 escape.'''\n"
+           '  return x\n')
+    with pytest.raises(analyzer.SourceError) as caught:
+        analyze_source(src)
+    (issue,) = caught.value.issues
+    assert (issue.file, issue.line) == ('s.py', 1)
+    assert 'surrogate' in issue.message
+
+
+@pytest.mark.parametrize('annotation', [
+    'Literal[1e999]',
+    'Literal["a\\ud800b"]',
+    'Literal[0x' + 'f' * 4000 + ']',
+    'Literal[2 ** 60]',
+])
+def test_M2_D4_literals_json_cannot_carry_exactly_are_skipped_with_a_reason(
+        annotation: str) -> None:
+    src = (f'from typing import Literal\n'
+           f'def f(x: {annotation}) -> int:\n  return 1\n')
+    try:
+        result = analyze_source(src)
+    except analyzer.SourceError:
+        return  # Also acceptable: refused with a place to fix.
+    assert result.definitions == []
+    assert 'Literal' in result.skipped[0].reason
+    assert len(result.skipped[0].reason) < 400
+
+
+def test_M2_D2_defaults_json_cannot_carry_exactly_are_left_out() -> None:
+    src = ('def f(a: str = "\\ud800", b: int = 123456789012345678901234567890,'
+           ' c: float = 1e999) -> int:\n  return 1\n')
+    result = analyze_source(src)
+    props = result.definitions[0]['inputSchema']['properties']
+    assert all('default' not in p for p in props.values())
+    json.dumps(result.definitions, allow_nan=False)
+
+
+def test_M2_D2_the_empty_tuple_type_is_an_array_that_must_be_empty() -> None:
+    result = analyze_source('def f(x: tuple[()]) -> int:\n  return 1\n')
+    assert result.definitions[0]['inputSchema']['properties']['x'] == {
+        'type': 'array', 'maxItems': 0}
+
+
+def test_M2_D4_an_absurdly_nested_type_hint_is_skipped_not_a_crash() -> None:
+    src = 'def f(x: ' + ' | '.join(['int'] * 3000) + ') -> int:\n  return 1\n'
+    result = analyze_source(src)
+    assert result.definitions == []
+    assert 'too deeply' in result.skipped[0].reason
+
+
+def test_M2_D2_a_file_with_a_byte_order_mark_is_read() -> None:
+    result = analyze_source('﻿def f(x: int) -> int:\n  return x\n')
+    assert tool_names(result) == ['f']
+
+
+def test_M2_D4_names_in_all_that_are_not_functions_are_listed() -> None:
+    src = ('__all__ = ["real", "sq", "Widget", "missing"]\n'
+           'sq = lambda x: x\n'
+           'class Widget:\n    pass\n'
+           'def real(x: int) -> int:\n    return x\n')
+    result = analyze_source(src)
+    assert tool_names(result) == ['real']
+    assert {s.item for s in result.skipped} == {
+        's.py::sq', 's.py::Widget', 's.py::missing'}
+    assert all('__all__' in s.reason for s in result.skipped)
+
+
 def test_M2_D3_nul_character_in_a_literal_is_reported() -> None:
     src = ('from typing import Literal\n'
            'def f(x: Literal["a\\x00b"]) -> int:\n  return 1\n')

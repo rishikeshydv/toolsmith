@@ -98,7 +98,9 @@ class SourceError(Exception):
 
 def _parse(file: SourceFile) -> ast.Module | SourceIssue:
     try:
-        return ast.parse(file.content, filename=file.path)
+        # Python accepts a leading byte-order mark; the parser wants it removed.
+        return ast.parse(
+            file.content.removeprefix('﻿'), filename=file.path)
     except SyntaxError as e:
         return SourceIssue(
             file.path, e.lineno or 0, e.offset or 0, e.msg or 'syntax error')
@@ -192,15 +194,23 @@ def _unscanned_functions(
     return out
 
 
-def _find_nul(value: object) -> bool:
-    """Returns True if any string inside a JSON-like value holds a NUL."""
+_UNSTORABLE = re.compile('[\x00\ud800-\udfff]')
+
+
+def _find_unstorable(value: object) -> bool:
+    """Tells whether a JSON-like value holds a NUL or an unpaired surrogate.
+
+    Both are legal in Python strings and JSON text, but a database cannot
+    store them, so they have to be refused with a place to fix.
+    """
     if isinstance(value, str):
-        return '\x00' in value
+        return _UNSTORABLE.search(value) is not None
     if isinstance(value, dict):
         return any(
-            _find_nul(k) or _find_nul(v) for k, v in value.items())
+            _find_unstorable(k) or _find_unstorable(v)
+            for k, v in value.items())
     if isinstance(value, list):
-        return any(_find_nul(v) for v in value)
+        return any(_find_unstorable(v) for v in value)
     return False
 
 
@@ -255,6 +265,10 @@ def _build_definition(
             raise ValueError(
                 f"parameter '{param.arg}' has an unsupported type "
                 f'({e})') from e
+        except RecursionError as e:
+            raise ValueError(
+                f"parameter '{param.arg}' has a type hint nested too deeply "
+                'to read') from e
 
         default = defaults.get(param.arg)
         if default is None:
@@ -361,16 +375,30 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                 except ValueError as e:
                     skipped.append(Skipped(item, str(e)))
                     continue
-                if _find_nul(definition):
-                    # A NUL character cannot be stored, so the source is
+                if _find_unstorable(definition):
+                    # Such a character cannot be stored, so the source is
                     # rejected as a whole, with the place to fix.
                     nul_issues.append(SourceIssue(
                         file.path, node.lineno, node.col_offset + 1,
                         f'{node.name}: the docstring or a default contains '
-                        'a NUL character (\\x00), which cannot be stored'))
+                        'a NUL or an unpaired surrogate character, which '
+                        'cannot be stored'))
                     continue
                 definitions.append(definition)
                 used_names[node.name] = item
+
+        if exported is not None:
+            # A name in __all__ that is not a plain function would otherwise
+            # vanish without a word: a class, a variable, a lambda, an import.
+            defined = {
+                n.name for n in tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for name in sorted(exported - defined):
+                skipped.append(Skipped(
+                    f'{file.path}::{name}',
+                    'listed in __all__ but not a plain top-level function '
+                    '(it may be a class, a variable, a lambda or an '
+                    'import)'))
 
     if nul_issues:
         raise SourceError(nul_issues)

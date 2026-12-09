@@ -123,7 +123,9 @@ def test_M2_analyze_repo_uses_the_fetched_files(
         monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, str] = {}
 
-    def fake_fetch(url: str, prefix: str = '') -> list[analyzer.SourceFile]:
+    def fake_fetch(
+            url: str, prefix: str = '', notes: list[str] | None = None,
+    ) -> list[analyzer.SourceFile]:
         seen.update(url=url, prefix=prefix)
         return [analyzer.SourceFile(
             'pkg/m.py', 'def f(x: int) -> int:\n  return x\n')]

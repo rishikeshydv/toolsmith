@@ -56,7 +56,10 @@ def _error(
             'code': code, 'message': message, 'issues': issues or []}})
 
 
-def _respond(files: list[analyzer.SourceFile]) -> responses.JSONResponse:
+def _respond(
+        files: list[analyzer.SourceFile],
+        notes: list[str] | None = None,
+) -> responses.JSONResponse:
     try:
         result = analyzer.analyze(files)
     except analyzer.SourceError as e:
@@ -68,7 +71,7 @@ def _respond(files: list[analyzer.SourceFile]) -> responses.JSONResponse:
         'definitions': result.definitions,
         'skipped': [
             {'item': s.item, 'reason': s.reason} for s in result.skipped],
-        'warnings': result.warnings,
+        'warnings': [*result.warnings, *(notes or [])],
         'files': [{'path': f.path, 'content': f.content} for f in files],
     })
 
@@ -142,11 +145,12 @@ def create_app() -> fastapi.FastAPI:
 
     @app.post('/v1/analyze-repo', dependencies=guarded)
     def analyze_repo(request: AnalyzeRepoRequest) -> Any:
+        notes: list[str] = []
         try:
-            files = repo.fetch_python_files(request.url, request.path)
+            files = repo.fetch_python_files(request.url, request.path, notes)
         except repo.RepoError as e:
             return _error(400, 'invalid_source', str(e), [
                 {'path': request.url, 'message': str(e)}])
-        return _respond(files)
+        return _respond(files, notes)
 
     return app

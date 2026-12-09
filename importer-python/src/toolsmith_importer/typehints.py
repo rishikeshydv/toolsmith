@@ -7,7 +7,8 @@ happens to be called `List` would be misread, which is an accepted limit.
 """
 
 import ast
-import json
+import math
+import re
 from typing import Any
 
 _SCALARS: dict[str, dict[str, Any]] = {
@@ -33,8 +34,41 @@ _MAPPINGS = frozenset({'dict', 'Dict', 'Mapping', 'MutableMapping'})
 _NULL: dict[str, Any] = {'type': 'null'}
 
 
+_MAX_SAFE_INT = 2 ** 53
+_SURROGATES = re.compile('[\ud800-\udfff]')
+
+
 class UnsupportedTypeError(Exception):
     """A type hint that cannot be expressed as JSON Schema."""
+
+
+def json_safe(value: object) -> bool:
+    """Tells whether a value survives a trip through JSON unchanged.
+
+    Infinity and NaN have no JSON form, integers beyond 2**53 lose precision
+    in most JSON readers, and an unpaired surrogate cannot be stored.
+
+    Args:
+        value: A value read from source code.
+
+    Returns:
+        True if it can be sent as JSON exactly as written.
+    """
+    if isinstance(value, bool) or value is None:
+        return True
+    if isinstance(value, int):
+        return abs(value) <= _MAX_SAFE_INT
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, str):
+        return _SURROGATES.search(value) is None
+    if isinstance(value, (list, tuple)):
+        return all(json_safe(v) for v in value)
+    if isinstance(value, dict):
+        return all(
+            isinstance(k, str) and json_safe(k) and json_safe(v)
+            for k, v in value.items())
+    return False
 
 
 def _name_of(node: ast.expr) -> str | None:
@@ -75,7 +109,12 @@ def _literal(node: ast.Subscript) -> dict[str, Any]:
     for arg in _subscript_args(node):
         if not isinstance(arg, ast.Constant) or isinstance(
                 arg.value, (bytes, complex, type(Ellipsis))):
-            raise UnsupportedTypeError(ast.unparse(node))
+            raise UnsupportedTypeError('a Literal of this kind of value')
+        if not json_safe(arg.value):
+            # Not echoed back: the value may be enormous or unprintable.
+            raise UnsupportedTypeError(
+                'a Literal value that JSON cannot carry exactly (infinity, '
+                'a huge integer, or an unpaired surrogate)')
         values.append(arg.value)
     return {'enum': values}
 
@@ -132,6 +171,8 @@ def to_json_schema(node: ast.expr) -> dict[str, Any]:
         if name in _SEQUENCES and len(args) == 1:
             return {'type': 'array', 'items': to_json_schema(args[0])}
         if name in ('tuple', 'Tuple'):
+            if not args:  # tuple[()] is the empty tuple.
+                return {'type': 'array', 'maxItems': 0}
             if len(args) == 2 and isinstance(args[1], ast.Constant) and (
                     args[1].value is Ellipsis):
                 return {'type': 'array', 'items': to_json_schema(args[0])}
@@ -164,9 +205,19 @@ def literal_default(node: ast.expr) -> tuple[bool, Any]:
     """
     try:
         value = ast.literal_eval(node)
-        # allow_nan=False: a literal like 1e999 reads as infinity, which JSON
-        # cannot carry, so it is treated as "not a plain literal".
-        json.dumps(value, allow_nan=False)
-    except (ValueError, TypeError, SyntaxError, RecursionError):
+    except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError):
         return False, None
-    return True, value
+    # A literal like 1e999 reads as infinity, and a 30-digit integer loses
+    # precision in JSON. Neither is "a plain literal", so no default is kept.
+    if not json_safe(value):
+        return False, None
+    return True, _as_json(value)
+
+
+def _as_json(value: Any) -> Any:
+    """Turns tuples into lists, so a default holds only plain JSON types."""
+    if isinstance(value, (list, tuple)):
+        return [_as_json(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _as_json(v) for k, v in value.items()}
+    return value
