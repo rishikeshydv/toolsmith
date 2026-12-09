@@ -48,6 +48,13 @@ process.on(
       }
     }
     served += 1;
-    process.send!({ id, response, retire: served >= RETIRE_AFTER });
+    process.send!({
+      id,
+      response,
+      // Retire after enough jobs, or when memory (heap or not) is large.
+      retire:
+        served >= RETIRE_AFTER ||
+        process.memoryUsage().rss > 1024 * 1024 * 1024,
+    });
   },
 );

@@ -58,7 +58,7 @@ process.on("message", ({ id, request }) => {
     validate = ajv.compile(schema);
   } catch (e) {
     ajv = makeAjv();
-    process.send({ id, response: { kind: "bad_schema", message: cut(String((e && e.message) || e)) } });
+    process.send({ id, response: { kind: "bad_schema", message: cut(String((e && e.message) || e)) }, retire: false });
     return;
   }
   try {
@@ -76,7 +76,9 @@ process.on("message", ({ id, request }) => {
       message: cut(String((e && e.message) || e)),
     };
   }
-  process.send({ id, response });
+  // Native memory (RE2's compiled patterns) is outside the heap limit: retire
+  // the child when its resident memory is large, so it never accumulates.
+  process.send({ id, response, retire: process.memoryUsage().rss > 300 * 1024 * 1024 });
 });
 `;
 
@@ -175,26 +177,33 @@ const MAX_LIST = 100;
 const MAX_PATTERNS = 3;
 const MAX_PATTERN_LENGTH = 60;
 const MAX_PATTERN_COUNT = 10;
-const MAX_TEXT_WITH_PATTERN = 2000;
+// RE2's cost grows with the program size times the text in UTF-8 BYTES, so
+// patterns are allowed only next to very little text.
+const MAX_BYTES_WITH_PATTERN = 300;
 
 interface Shape {
   values: number;
   text: number;
+  /** The same text in UTF-8 bytes. */
+  bytes: number;
   longestName: number;
 }
 
 /** Counts every value, the characters of every string and name, and the longest name. */
 function measure(value: unknown, limit: number): Shape {
-  const shape: Shape = { values: 0, text: 0, longestName: 0 };
+  const shape: Shape = { values: 0, text: 0, bytes: 0, longestName: 0 };
   const stack: unknown[] = [value];
   while (stack.length > 0) {
     const node = stack.pop();
     shape.values += 1;
     if (shape.values > limit) return shape;
-    if (typeof node === "string") shape.text += node.length;
-    else if (typeof node === "object" && node !== null) {
+    if (typeof node === "string") {
+      shape.text += node.length;
+      shape.bytes += Buffer.byteLength(node);
+    } else if (typeof node === "object" && node !== null) {
       for (const [key, child] of Object.entries(node)) {
         shape.text += key.length;
+        shape.bytes += Buffer.byteLength(key);
         if (key.length > shape.longestName) shape.longestName = key.length;
         stack.push(child);
       }
@@ -267,7 +276,7 @@ export function isCheap(
       stack.push([value, key === "properties"]);
     }
   }
-  return patterns === 0 || a.text <= MAX_TEXT_WITH_PATTERN;
+  return patterns === 0 || a.bytes <= MAX_BYTES_WITH_PATTERN;
 }
 
 const re2Engine = {
@@ -280,7 +289,9 @@ const re2Engine = {
 const makeInlineAjv = () =>
   new Ajv2020({
     strict: false,
-    allErrors: true,
+    // The first error only: collecting every error multiplies the number of
+    // errors by the length of their paths (a long key repeated at depth).
+    allErrors: false,
     validateFormats: false,
     code: re2Engine,
   });

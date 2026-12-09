@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -49,6 +49,8 @@ export interface PoolOptions {
   maxQueue: number;
   /** How long a job may wait in the queue before it is refused. */
   maxWaitMs: number;
+  /** Total CPU seconds a child may use over its life before the kernel ends it. */
+  cpuSeconds?: number;
 }
 
 interface Job<Q, R> {
@@ -63,6 +65,9 @@ interface Slot {
   child: ChildProcess | null;
   busy: boolean;
 }
+
+/** Total CPU seconds a child may use over its life before the kernel ends it. */
+const CHILD_CPU_SECONDS = 300;
 
 export class ProcessPool<Q, R> {
   private readonly slots: Slot[];
@@ -147,7 +152,16 @@ export class ProcessPool<Q, R> {
       const job = this.nextJob();
       if (!job) return;
       slot.busy = true;
-      this.start(slot, job);
+      try {
+        this.start(slot, job);
+      } catch {
+        // Nothing could even be started (no file handles, no disk): fail the
+        // job and free the slot, never leave it busy for good.
+        slot.child = null;
+        slot.busy = false;
+        this.release(job.owner);
+        job.resolve({ kind: "crashed" });
+      }
     }
   }
 
@@ -161,20 +175,40 @@ export class ProcessPool<Q, R> {
       const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-child-"));
       this.file = path.join(dir, "child.cjs");
       writeFileSync(this.file, this.options.source, { mode: 0o600 });
+      const folder = dir;
+      process.once("exit", () => {
+        try {
+          rmSync(folder, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+      });
     }
     return this.file;
   }
 
   private spawnChild(): ChildProcess {
+    const nodeArgs = [
+      `--max-old-space-size=${this.options.memoryMb}`,
+      // A little deeper than the default, so a deeply nested input is
+      // handled as it is in the main process.
+      "--stack-size=2000",
+      this.sourceFile(),
+    ];
+    // A child stuck in a long synchronous loop cannot notice that its parent
+    // is gone, so the kernel is asked to end it after a fixed amount of CPU
+    // time (`ulimit -t`): an orphan burns at most that long.
+    const viaShell = process.platform !== "win32";
     const child = spawn(
-      process.execPath,
-      [
-        `--max-old-space-size=${this.options.memoryMb}`,
-        // A little deeper than the default, so a deeply nested input is
-        // handled as it is in the main process.
-        "--stack-size=2000",
-        this.sourceFile(),
-      ],
+      viaShell ? "/bin/sh" : process.execPath,
+      viaShell
+        ? [
+            "-c",
+            `ulimit -t ${this.options.cpuSeconds ?? CHILD_CPU_SECONDS} 2>/dev/null; exec "$0" "$@"`,
+            process.execPath,
+            ...nodeArgs,
+          ]
+        : nodeArgs,
       {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
         serialization: "advanced",
@@ -194,6 +228,12 @@ export class ProcessPool<Q, R> {
 
   private start(slot: Slot, job: Job<Q, R>) {
     const child = (slot.child ??= this.spawnChild());
+    if (!child.pid || typeof child.send !== "function") {
+      // The system refused to start the process (for example, too many open
+      // files): a failed start, not a child to kill.
+      slot.child = null;
+      throw new Error("child process could not be started");
+    }
     const id = this.nextId++;
     let finished = false;
     const finish = (result: PoolResult<R>, discard: boolean) => {
@@ -205,7 +245,9 @@ export class ProcessPool<Q, R> {
       child.off("exit", onGone);
       if (discard) {
         if (slot.child === child) slot.child = null;
-        child.kill("SIGKILL");
+        // `kill` on a child that never started has no pid, and Node then
+        // signals the caller's whole process group, the app included.
+        if (child.pid) child.kill("SIGKILL");
       }
       slot.busy = false;
       this.release(job.owner);

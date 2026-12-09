@@ -115,4 +115,41 @@ describe("M3 the on-the-spot check only takes small work", () => {
     }
     expect(inlineStats().compiles - before).toBeLessThanOrEqual(1);
   }, 60_000);
+
+  test("test_M3_executor_three_small_patterns_next_to_a_lot_of_cjk_text_are_not_checked_on_the_spot", () => {
+    const pattern =
+      "(?:(?:(?:.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?){10}){10}){10}z";
+    const schema = {
+      type: "object",
+      properties: {
+        s: {
+          type: "string",
+          allOf: [{ pattern }, { pattern }, { pattern }],
+        },
+      },
+    };
+    expect(isCheap(schema, { s: "中".repeat(1990) })).toBe(false);
+    expect(isCheap(schema, { s: "abc" })).toBe(true);
+  });
+
+  test("test_M3_executor_deep_long_keys_cost_one_error_not_eighteen_thousand", async () => {
+    let schema: Record<string, unknown> = {
+      type: "array",
+      items: { allOf: allOf(95) },
+    };
+    for (let i = 0; i < 100; i++) schema = { additionalProperties: schema };
+    let args: unknown = Array.from({ length: 190 }, () => 0);
+    for (let i = 0; i < 100; i++) {
+      args = { [`${"~".repeat(97)}${String(i).padStart(3, "0")}`]: args };
+    }
+    const full = { type: "object", ...schema };
+    const started = Date.now();
+    const outcome = await validateInWorker(
+      full,
+      args as Record<string, unknown>,
+      "deep",
+    );
+    expect(Date.now() - started).toBeLessThan(3000);
+    if (outcome.kind === "done") expect(outcome.total).toBeLessThanOrEqual(20);
+  }, 20_000);
 });
