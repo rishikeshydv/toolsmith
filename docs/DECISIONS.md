@@ -91,6 +91,17 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
 - **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.
 
+## M4 Try Chat and the call path (decided while building)
+
+- **The playground, Try Chat and (later) the gateway share one call path** (`runToolRecord`) — a tool behaves the same wherever it is called, and the trace comes from the same data.
+- **The model loop is written by hand with the official SDK (`client.messages.create`), not a framework** — the trace needs to wrap every call, and the loop is short. Tools are sent with their stored `input_schema`; no forced tool choice (the 5.x models reject it); the model's content blocks (including thinking) are stored and sent back unchanged.
+- **A chat stays on the model it started with** — a model's thinking blocks are only valid for the model that produced them, so switching mid-chat would break the stored conversation.
+- **The tool loop stops after 8 model calls and a server's first 128 tools are offered (by name)** — bounds cost and request size; the stop is reported (`step_limit`), never silent.
+- **Tool results are passed to the model as plain text, cut at 20,000 characters, with errors marked `is_error`, and the system prompt tells the model results are data, not instructions** — results come from outside systems and can try to steer the model.
+- **A refusal, a length cut-off and a model API failure are each reported plainly**, and the stored conversation never ends in a tool call without an answer, so the chat can carry on after any of them.
+- **No server-side fallback model is configured** — Haiku 5.5 has none, and the fallback parameters could not be tested without a real key. Revisit when a key is available.
+- **Real-model behaviour is unverified**: the tests and walkthrough use a stand-in that follows a script. They prove the loop, tracing, request validity and credential hygiene, not how Sonnet or Haiku decide to use tools.
+
 ## M4 sandbox (decided while building)
 
 - **The Python sandbox is a fresh confined process per call, confined by the operating system** — macOS `sandbox-exec` (deny-by-default profile) for development, Linux `bubblewrap` (all namespaces unshared) inside gVisor for production (OD-2). **A machine that cannot confine code refuses to run tool code; there is no "unsafe" mode.**

@@ -111,6 +111,42 @@ On a server's page you can add a tool with a form (no JSON), edit one, drag tool
 
 Tool responses also carry `warnings` (the same tips the editor shows). A hand-built REST tool has a `source` of kind `rest` (`method`, `path`, `serverUrl`, `parameters`: which inputs go in the path or query, `bodyProperty`, `bodyContentType`). Python tools cannot be called yet; the sandbox comes in M4.
 
+### Python tools, the sandbox and Try Chat (M4)
+
+**Python tools run in a sandbox.** `POST /api/v1/tools/{id}/call` (and the "Try it" panel) now runs a Python tool by sending the server's stored files to the sandbox worker (`sandbox/`, port 8082, started by `make dev`). Each call runs in a fresh process that the operating system confines: no network, no files except Python itself and a private scratch folder (deleted afterwards), no new programs, an empty environment, and limits on time (10 s, max 30 s), CPU, output (64 KB), file size and result size. Tools get the standard library only; third-party packages come with M5. If a machine cannot confine code the worker refuses to run anything; there is no unconfined mode.
+
+| Where | Isolation | Status |
+| --- | --- | --- |
+| macOS (development) | `sandbox-exec` with a deny-by-default profile | Tested, including hostile tools |
+| Linux (production) | `bubblewrap` with every namespace unshared, inside gVisor | Written to the same contract, **not yet run on Linux** |
+
+A tool receives its arguments as JSON values, so a parameter typed as a date arrives as text. A tool that raises, times out or returns something that is not JSON shows up as a normal failed result with the error and what it printed.
+
+**Try Chat** (`Try Chat` link on a server page) lets you pick Claude Sonnet 5.5 or Claude Haiku 5.5 and chat with it; the model can call the server's tools. Each call is shown with what the model asked for, the request sent upstream (credentials removed), the response, and for Python the function and what it printed. A chat stays on the model it started with. The tool loop stops after 8 model calls.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY` | none | Needed for Try Chat. Without it the chat page says so and the API answers 400 `chat_not_configured` |
+| `ANTHROPIC_BASE_URL` | Anthropic's API | Point the app at another server speaking the same API (the stand-in below) |
+| `SANDBOX_URL` | `http://localhost:8082` | Where the app finds the sandbox worker |
+| `SANDBOX_TOKEN` | unset | If set on **both** sides, the worker requires `Authorization: Bearer <token>`. The worker runs code, so keep it reachable only by the app |
+
+| Call | What it does |
+| --- | --- |
+| `GET /api/v1/chat/config` | The models offered, and whether an API key is configured |
+| `POST /api/v1/servers/{id}/chat` | `{"model": "claude-sonnet-5-5", "message": "...", "runId": "optional"}`. Returns `reply`, `stopReason` and `trace` (one entry per tool call) |
+| `GET /api/v1/servers/{id}/chat/{runId}` | A stored chat: the conversation and its full trace |
+
+**Trying Try Chat without an API key:** `node scripts/fake-anthropic.mjs 4020` is a stand-in for the model API. It follows a script in your message, `CALL tool_name {"json":"args"} THEN CALL other_tool {}`, and checks requests the way the real API does. Start the app with `ANTHROPIC_API_KEY=anything ANTHROPIC_BASE_URL=http://127.0.0.1:4020`. It proves the plumbing, not how a real model behaves.
+
+### Checks for M4
+
+```bash
+make test                              # includes the sandbox's hostile-tool tests and the chat tests
+scripts/test_M4_walkthrough.sh         # starts the app, importer, REAL sandbox worker, a test API and the stand-in model;
+                                       # 51 checks over real HTTP, including hostile Python tools and trace-vs-API-log checks
+```
+
 ### Checks for M3
 
 ```bash
