@@ -60,3 +60,13 @@ One line of reasoning per decision. Open decisions are tracked in MILESTONES.md.
 - **The app never trusts the importer's reply: every definition is re-validated with the app's own tool rules, and each tool must point at a file the importer returned** — a faulty or compromised importer cannot store tools the rules would reject.
 - **The same file path with different content is refused (409); identical content is accepted** — changing code underneath existing tools would be a silent edit.
 - **Membership is checked before parsing or contacting the importer on every import endpoint** — strangers cannot spend parsing or GitHub-fetch effort.
+
+## OD-3, OD-4, OD-5 (decided by the owner, 2026-12-09)
+
+- **OD-3: Try Chat supports two Claude models (Sonnet 5.5 and Haiku 5.5)** — one provider and one API key keeps M4 simple; it does not prove cross-vendor behaviour, which is a known limit of the MVP.
+- **OD-4: Reference MCP clients are the official MCP SDK client (driven by a script) and MCP Inspector** — both are neutral, free and scriptable for a verifier.
+- **OD-5: Pin the latest stable MCP spec revision the official Go SDK supports, served over Streamable HTTP** — the revision is looked up and recorded when M5 starts, so it is a fact, not a guess.
+
+## Blanket approval to MVP (2026-12-09)
+
+- The owner approved building M3 through GATE-MVP, including the plan's independent verifier runs, without per-step confirmation. Things the plan reserves for a human and that I cannot create myself (AWS staging, an Anthropic API key for Try Chat, a first CI run on the right GitHub account) stay open and are reported rather than faked.

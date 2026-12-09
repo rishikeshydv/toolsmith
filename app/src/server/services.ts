@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import {
   toolDefinitionSchema,
@@ -11,7 +11,7 @@ import { AppError, notFound, type Issue } from "./errors";
 
 import type { ImportReport, ParsedImport } from "./importers/report";
 
-const { member, serverFiles, servers, toolVersions, tools } = schema;
+const { member, secrets, serverFiles, servers, toolVersions, tools } = schema;
 
 /** Who is calling. Every service function checks this user's workspace membership. */
 export interface Caller {
@@ -38,7 +38,11 @@ function parseOrThrow<T extends z.ZodType>(
   throw new AppError(400, "invalid_input", summary, issues);
 }
 
-async function assertMember(db: Db, caller: Caller, workspaceId: string) {
+export async function assertMember(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+) {
   const [row] = await db
     .select({ id: member.id })
     .from(member)
@@ -136,6 +140,39 @@ async function readVersion(
   };
 }
 
+/**
+ * A tool may only point at a vault secret that exists in its own workspace.
+ * Accepts the open transaction when called inside one.
+ */
+async function assertAuthRefExists(
+  db: Db,
+  workspaceId: string,
+  authRef: string | null,
+) {
+  if (authRef === null) return;
+  const name = authRef.slice("secret:".length);
+  const [row] = await db
+    .select({ id: secrets.id })
+    .from(secrets)
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
+  if (!row) {
+    throw new AppError(
+      400,
+      "unknown_secret",
+      `authRef: no secret named '${name}' exists in this workspace`,
+      [{ path: "authRef", message: `no secret named '${name}' in this workspace` }],
+    );
+  }
+}
+
+function toolIsRemoved() {
+  return new AppError(
+    409,
+    "tool_removed",
+    "this tool is removed; restore it before changing it",
+  );
+}
+
 function nameTaken(name: string) {
   return new AppError(
     409,
@@ -145,49 +182,62 @@ function nameTaken(name: string) {
   );
 }
 
+/** Inserts a tool at version 1 inside an open transaction, after the usual checks. */
+async function insertNewTool(
+  tx: Db,
+  caller: Caller,
+  server: { id: string; workspaceId: string },
+  definition: ToolDefinition,
+): Promise<ToolRecord> {
+  await assertAuthRefExists(tx, server.workspaceId, definition.authRef);
+  const [clash] = await tx
+    .select({ id: tools.id })
+    .from(tools)
+    .where(
+      and(
+        eq(tools.serverId, server.id),
+        eq(tools.name, definition.name),
+        isNull(tools.removedAt),
+      ),
+    );
+  if (clash) throw nameTaken(definition.name);
+
+  const toolId = randomUUID();
+  await tx.insert(tools).values({
+    id: toolId,
+    serverId: server.id,
+    name: definition.name,
+    currentVersion: 1,
+  });
+  const [row] = await tx
+    .insert(toolVersions)
+    .values({
+      id: randomUUID(),
+      toolId,
+      version: 1,
+      definition,
+      createdBy: caller.userId,
+    })
+    .returning();
+  return {
+    id: toolId,
+    serverId: server.id,
+    version: 1,
+    definition,
+    createdAt: row!.createdAt,
+  };
+}
+
 export async function createTool(
   db: Db,
   caller: Caller,
   serverId: string,
   input: unknown,
 ): Promise<ToolRecord> {
-  await loadServer(db, caller, serverId);
+  const server = await loadServer(db, caller, serverId);
   const definition = parseOrThrow(toolDefinitionSchema, input);
 
-  return db.transaction(async (tx) => {
-    const [clash] = await tx
-      .select({ id: tools.id })
-      .from(tools)
-      .where(
-        and(eq(tools.serverId, serverId), eq(tools.name, definition.name)),
-      );
-    if (clash) throw nameTaken(definition.name);
-
-    const toolId = randomUUID();
-    await tx.insert(tools).values({
-      id: toolId,
-      serverId,
-      name: definition.name,
-      currentVersion: 1,
-    });
-    const [row] = await tx
-      .insert(toolVersions)
-      .values({
-        id: randomUUID(),
-        toolId,
-        version: 1,
-        definition,
-        createdBy: caller.userId,
-      })
-      .returning();
-    return {
-      id: toolId,
-      serverId,
-      version: 1,
-      definition,
-      createdAt: row!.createdAt,
-    };
-  });
+  return db.transaction((tx) => insertNewTool(tx, caller, server, definition));
 }
 
 export async function updateTool(
@@ -196,7 +246,8 @@ export async function updateTool(
   toolId: string,
   input: unknown,
 ): Promise<ToolRecord> {
-  await loadTool(db, caller, toolId);
+  const existing = await loadTool(db, caller, toolId);
+  const server = await loadServer(db, caller, existing.serverId);
   const definition = parseOrThrow(toolDefinitionSchema, input);
 
   return db.transaction(async (tx) => {
@@ -207,7 +258,9 @@ export async function updateTool(
       .where(eq(tools.id, toolId))
       .for("update");
     if (!tool) throw notFound("tool");
+    if (tool.removedAt) throw toolIsRemoved();
 
+    await assertAuthRefExists(tx, server.workspaceId, definition.authRef);
     if (definition.name !== tool.name) {
       const [clash] = await tx
         .select({ id: tools.id })
@@ -216,6 +269,7 @@ export async function updateTool(
           and(
             eq(tools.serverId, tool.serverId),
             eq(tools.name, definition.name),
+            isNull(tools.removedAt),
           ),
         );
       if (clash) throw nameTaken(definition.name);
@@ -265,7 +319,22 @@ export async function listTools(
   const rows = await db
     .select()
     .from(tools)
-    .where(eq(tools.serverId, serverId))
+    .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
+    .orderBy(asc(tools.createdAt));
+  return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
+}
+
+/** Tools taken off this server that can still be restored. */
+export async function listRemovedTools(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+): Promise<ToolRecord[]> {
+  await loadServer(db, caller, serverId);
+  const rows = await db
+    .select()
+    .from(tools)
+    .where(and(eq(tools.serverId, serverId), isNotNull(tools.removedAt)))
     .orderBy(asc(tools.createdAt));
   return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
 }
@@ -324,7 +393,7 @@ export async function importTools(
         await tx
           .select({ name: tools.name })
           .from(tools)
-          .where(eq(tools.serverId, serverId))
+          .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
       ).map((t) => t.name),
     );
     const report: ImportReport = {
@@ -360,6 +429,153 @@ export async function importTools(
       report.created.push({ name: definition.name, toolId });
     }
     return report;
+  });
+}
+
+/**
+ * Sets a tool back to how an earlier version looked. History is never
+ * rewritten: this adds a new version whose content equals the chosen one.
+ */
+export async function revertTool(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+  version: number,
+): Promise<ToolRecord> {
+  const target = await getTool(db, caller, toolId, version);
+  return updateTool(db, caller, toolId, target.definition);
+}
+
+/** Takes a tool off its server. It keeps its history and can be restored. */
+export async function removeTool(db: Db, caller: Caller, toolId: string) {
+  const tool = await loadTool(db, caller, toolId);
+  const removedAt = tool.removedAt ?? new Date();
+  await db.update(tools).set({ removedAt }).where(eq(tools.id, toolId));
+  return { id: toolId, removedAt };
+}
+
+/** Puts a removed tool back, unless its name or secret is no longer available. */
+export async function restoreTool(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+): Promise<ToolRecord> {
+  const loaded = await loadTool(db, caller, toolId);
+  const server = await loadServer(db, caller, loaded.serverId);
+  return db.transaction(async (tx) => {
+    const [tool] = await tx
+      .select()
+      .from(tools)
+      .where(eq(tools.id, toolId))
+      .for("update");
+    if (!tool) throw notFound("tool");
+    const current = await readVersion(tx, tool, tool.currentVersion);
+    if (tool.removedAt) {
+      const [clash] = await tx
+        .select({ id: tools.id })
+        .from(tools)
+        .where(
+          and(
+            eq(tools.serverId, tool.serverId),
+            eq(tools.name, tool.name),
+            isNull(tools.removedAt),
+          ),
+        );
+      if (clash) throw nameTaken(tool.name);
+      await assertAuthRefExists(tx, server.workspaceId, current.definition.authRef);
+      await tx.update(tools).set({ removedAt: null }).where(eq(tools.id, toolId));
+    }
+    return current;
+  });
+}
+
+/** Every active tool in a workspace, with the server it lives on. */
+export async function listWorkspaceTools(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+) {
+  await assertMember(db, caller, workspaceId);
+  const rows = await db
+    .select({ tool: tools, server: servers })
+    .from(tools)
+    .innerJoin(servers, eq(tools.serverId, servers.id))
+    .where(and(eq(servers.workspaceId, workspaceId), isNull(tools.removedAt)))
+    .orderBy(asc(servers.name), asc(tools.name));
+  return Promise.all(
+    rows.map(async ({ tool, server }) => ({
+      server: { id: server.id, name: server.name },
+      tool: await readVersion(db, tool, tool.currentVersion),
+    })),
+  );
+}
+
+/**
+ * Copies a tool from another server in the same workspace (the library) onto
+ * this one. A Python tool brings its source file along. The copy starts at
+ * version 1 with its own history.
+ */
+export async function copyTool(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+  input: unknown,
+): Promise<ToolRecord> {
+  const { fromToolId, name } = parseOrThrow(
+    z.object({
+      fromToolId: z.string().min(1),
+      name: z.string().optional(),
+    }),
+    input,
+  );
+  const target = await loadServer(db, caller, serverId);
+  const sourceTool = await loadTool(db, caller, fromToolId);
+  const sourceServer = await loadServer(db, caller, sourceTool.serverId);
+  if (sourceServer.workspaceId !== target.workspaceId) {
+    throw new AppError(
+      400,
+      "different_workspace",
+      "tools can only be copied between servers in the same workspace",
+    );
+  }
+  const original = await readVersion(db, sourceTool, sourceTool.currentVersion);
+  const definition = parseOrThrow(toolDefinitionSchema, {
+    ...original.definition,
+    ...(name ? { name } : {}),
+  });
+
+  return db.transaction(async (tx) => {
+    if (definition.source?.kind === "python") {
+      const file = definition.source.file;
+      const [from] = await tx
+        .select()
+        .from(serverFiles)
+        .where(
+          and(eq(serverFiles.serverId, sourceServer.id), eq(serverFiles.path, file)),
+        );
+      if (from) {
+        const [there] = await tx
+          .select()
+          .from(serverFiles)
+          .where(and(eq(serverFiles.serverId, serverId), eq(serverFiles.path, file)));
+        if (there && there.content !== from.content) {
+          throw new AppError(
+            409,
+            "file_changed",
+            `${file} already exists on this server with different content`,
+          );
+        }
+        if (!there) {
+          await tx.insert(serverFiles).values({
+            id: randomUUID(),
+            serverId,
+            path: file,
+            content: from.content,
+          });
+        }
+      }
+    }
+    return insertNewTool(tx, caller, target, definition);
   });
 }
 

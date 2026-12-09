@@ -38,7 +38,8 @@ const inputSchema = z
  */
 const sourceSchema = z.discriminatedUnion("kind", [
   z.object({
-    kind: z.literal("openapi"),
+    /** `openapi` for imported operations, `rest` for tools built by hand. Same fields. */
+    kind: z.enum(["openapi", "rest"]),
     method: z.enum([
       "get",
       "put",

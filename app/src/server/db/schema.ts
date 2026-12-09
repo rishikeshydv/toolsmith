@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
@@ -7,6 +8,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 // --- Auth tables (shape required by Better Auth; an organization is a workspace) ---
@@ -124,8 +126,15 @@ export const tools = pgTable(
     name: text("name").notNull(),
     currentVersion: integer("current_version").notNull(),
     createdAt: timestamp("created_at").notNull().defaultNow(),
+    /** Set when a tool is removed; it can be restored. Removed tools keep their history. */
+    removedAt: timestamp("removed_at"),
   },
-  (t) => [unique("tools_server_name_unique").on(t.serverId, t.name)],
+  // The name rule covers only tools that are not removed, so a name can be reused.
+  (t) => [
+    uniqueIndex("tools_server_name_active_unique")
+      .on(t.serverId, t.name)
+      .where(sql`${t.removedAt} is null`),
+  ],
 );
 
 /** Append-only: a save inserts a new row and never changes an old one. */
@@ -144,6 +153,34 @@ export const toolVersions = pgTable(
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [unique("tool_versions_tool_version_unique").on(t.toolId, t.version)],
+);
+
+/**
+ * The secrets vault. The credential itself exists only as `ciphertext`
+ * (AES-256-GCM); `public_meta` holds non-secret facts such as the header name.
+ * Tools refer to a secret by name (`secret:<name>`), never by value.
+ */
+export const secrets = pgTable(
+  "secrets",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => organization.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    type: text("type").notNull(),
+    publicMeta: jsonb("public_meta").notNull(),
+    ciphertext: text("ciphertext").notNull(),
+    iv: text("iv").notNull(),
+    tag: text("tag").notNull(),
+    keyVersion: integer("key_version").notNull().default(1),
+    createdBy: text("created_by")
+      .notNull()
+      .references(() => user.id),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [unique("secrets_workspace_name_unique").on(t.workspaceId, t.name)],
 );
 
 /** Source files uploaded with an import (Python), kept so tools can be run later. */
