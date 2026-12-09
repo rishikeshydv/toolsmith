@@ -102,3 +102,10 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - `__all__` follows Python: last assignment wins, `+=`, `.extend`, `.append` and annotated assignments are read; anything unreadable falls back to the underscore rule.
 - Descriptions are cut at 1024 characters without splitting an emoji.
 - A default that is not a plain JSON literal now produces a warning instead of vanishing.
+
+## M2 fourth verification: fixes
+
+- **App freeze**: the YAML library's duplicate-key check was quadratic, so it is switched off and replaced by a linear check that keeps the same error and place. The `$ref` expansion also has a total budget across a whole import (10 million schema nodes), so many operations sharing a big schema cannot add up to minutes; going over it refuses the spec with a clear 400. A 5 MB spec with 80,000 schemas went from 50 s to 1.3 s.
+- **Python 502s**: description text is trimmed with the same character set as JavaScript (U+FEFF was the gap); type-hint depth is capped (60 levels, counting through quoted forward references) and the unstorable-character search no longer recurses; repo files whose names are not valid text are left out with a note.
+- **Schema meaning**: `nullable` next to `allOf`/`oneOf`/`enum`/no type becomes `anyOf` with `null` (type arrays get `null` added); a `required` or `properties` next to a `$ref` is joined with the target's; `default`, `example`, `enum`, `const` literals are never treated as schemas, so a `$ref` key inside them stays as written; a `$ref` to a named anchor skips the operation with a reason instead of refusing the spec.
+- Kept as it was: an importer reply with any definition the app cannot accept is still treated as an importer fault (502), since the importer is not trusted. Left open (minor): `__all__` inside `try:` is ignored without a warning, negative `Literal` numbers are skipped, a numeric `operationId` is ignored.

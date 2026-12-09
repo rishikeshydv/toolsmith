@@ -131,6 +131,14 @@ def read_python_files(
                     raise RepoError('the repository is too large to read')
                 if not member.name.endswith('.py'):
                     continue
+                if re.search('[\ud800-\udfff\x00]', member.name):
+                    # tarfile keeps undecodable bytes as lone surrogates,
+                    # which cannot be stored or sent back as JSON.
+                    if notes is not None:
+                        notes.append(
+                            'a Python file whose name is not valid text '
+                            'was left out')
+                    continue
                 if member.issym() or member.islnk():
                     links += 1  # Never followed; said so in the notes.
                     continue
