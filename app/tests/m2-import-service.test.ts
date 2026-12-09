@@ -207,4 +207,23 @@ describe("M2 saving an import", () => {
     expect(report.created).toHaveLength(0);
     expect((await files(d.server.id)).map((f) => f.path)).toEqual(["a.py"]);
   });
+
+  test("test_M2_D3_a_changed_file_is_refused_even_when_the_import_creates_nothing", async () => {
+    const c = await newServer("imp-changed");
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("only_tool", "helper.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "helper.py", content: "x = 1\n" }],
+    });
+    const err = await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("only_tool", "helper.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "helper.py", content: "x = 2\n" }],
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).status).toBe(409);
+    expect((await files(c.server.id))[0]!.content).toBe("x = 1\n");
+  });
 });

@@ -325,8 +325,12 @@ export async function importTools(
       seenNames.add(d.name);
       return true;
     });
-    const keptFiles = creatable.length > 0 ? (parsed.files ?? []) : [];
-    for (const file of keptFiles) {
+    const keep = creatable.length > 0;
+    const keptFiles = keep ? (parsed.files ?? []) : [];
+    // A file already on the server with different content is refused whether
+    // or not this import creates a tool, so a changed helper is never ignored
+    // without a word.
+    for (const file of parsed.files ?? []) {
       const [existing] = await tx
         .select()
         .from(serverFiles)
@@ -349,7 +353,7 @@ export async function importTools(
           ],
         );
       }
-      if (!existing) {
+      if (!existing && keep) {
         await tx.insert(serverFiles).values({
           id: randomUUID(),
           serverId,

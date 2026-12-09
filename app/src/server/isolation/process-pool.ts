@@ -118,11 +118,13 @@ export class ProcessPool<Q, R> {
   run(owner: string, request: Q, timeoutMs: number): Promise<PoolResult<R>> {
     const mine = this.inFlight.get(owner) ?? 0;
     if (mine >= this.options.maxPerOwner) {
+      this.punish(owner, 0.2);
       return Promise.reject(
         new PoolBusyError("owner", "this caller has too many jobs running"),
       );
     }
     if (this.queued >= this.options.maxQueue && !this.makeRoomFor(owner)) {
+      this.punish(owner, 0.2);
       return Promise.reject(
         new PoolBusyError("queue", "too many jobs are waiting"),
       );
@@ -142,6 +144,7 @@ export class ProcessPool<Q, R> {
       job.waitTimer = setTimeout(() => {
         if (this.dropWaiting(job)) {
           this.release(job.owner);
+          this.punish(job.owner, 0.5);
           job.resolve({ kind: "expired" });
         }
       }, this.options.maxWaitMs);
@@ -189,15 +192,22 @@ export class ProcessPool<Q, R> {
 
   /** Counts a failure against a caller (used for failures the pool itself cannot see). */
   penalize(owner: string) {
-    this.punish(owner);
+    this.punish(owner, 1);
   }
 
-  private punish(owner: string) {
+  /**
+   * Counts a failure against a caller. A job that never got to run counts too
+   * (a smaller amount): a caller that keeps jobs in the queue until they
+   * expire, or keeps being turned away, is using the pool as much as one whose
+   * jobs run and fail, and without this a crowd of accounts whose jobs never
+   * start would all look as innocent as a newcomer.
+   */
+  private punish(owner: string, weight = 1) {
     if (this.penalties.size > 10_000) this.penalties.clear();
     const now = Date.now();
     const old = this.penalties.get(owner);
     const score = old ? old.score * 0.5 ** ((now - old.at) / 60_000) : 0;
-    this.penalties.set(owner, { score: score + 1, at: now });
+    this.penalties.set(owner, { score: score + weight, at: now });
   }
 
   private charge(owner: string, seconds: number) {
@@ -262,6 +272,7 @@ export class ProcessPool<Q, R> {
     const evicted = jobs[jobs.length - 1]!;
     this.dropWaiting(evicted);
     this.release(evicted.owner);
+    this.punish(evicted.owner, 0.3);
     evicted.resolve({ kind: "expired" });
     return true;
   }

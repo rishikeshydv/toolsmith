@@ -394,4 +394,31 @@ describe("process pool", () => {
     await Promise.all([...running, ...waitingAttackers, victim]);
     expect(order[0]).toBe("victim");
   }, 40_000);
+
+  test("test_M3_isolation_a_crowd_whose_jobs_never_get_to_run_still_loses_to_a_newcomer", async () => {
+    const pool = workPool(8, 800, 1);
+    // One slow job keeps the only child busy; a crowd of accounts keeps the
+    // queue full, and each of their jobs expires in the queue.
+    const blocker = pool.run("blocker", { ms: 4000, who: "blocker" }, 10_000);
+    const crowd: Promise<unknown>[] = [];
+    const stop = Date.now() + 3000;
+    const hammer = async (who: string) => {
+      while (Date.now() < stop) {
+        await pool.run(who, { who }, 10_000).catch(() => undefined);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    for (let i = 0; i < 12; i++) crowd.push(hammer(`crowd${i}`));
+    await new Promise((r) => setTimeout(r, 1800));
+    // The crowd's expired and refused jobs have cost it; a newcomer gets a
+    // place in the full queue instead of being turned away at once.
+    const started = Date.now();
+    const result = await pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+      (r) => r.kind,
+      () => "refused",
+    );
+    expect(result).not.toBe("refused");
+    expect(Date.now() - started).toBeLessThan(3000);
+    await Promise.all([blocker, ...crowd]);
+  }, 40_000);
 });
