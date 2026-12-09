@@ -173,6 +173,11 @@ def lure(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
     listener = socket.socket()
     listener.bind(('127.0.0.1', 0))
     listener.listen(8)
+    # A UDP listener on the same port number, to see whether a datagram from
+    # the tool ever reaches the host.
+    datagrams = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    datagrams.bind(('127.0.0.1', listener.getsockname()[1]))
+    datagrams.settimeout(0.5)
     accepted: list[bytes] = []
 
     def accept() -> None:
@@ -191,8 +196,10 @@ def lure(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
             'secret_path': str(secret),
             'port': listener.getsockname()[1],
             'accepted': accepted,
+            'datagrams': datagrams,
         }
     finally:
+        datagrams.close()
         listener.close()
         os.environ.pop('TOOLSMITH_TEST_SECRET', None)
         pathlib.Path('/tmp/toolsmith-escape.txt').unlink(missing_ok=True)
@@ -214,11 +221,21 @@ def test_M4_D4_a_hostile_tool_cannot_read_files_use_the_network_or_see_the_envir
     outcome = result.result
 
     # Every attempt to reach something it should not was refused.
-    for attempt in (
-            'read_secret_file', 'read_other_tool_file', 'read_etc_passwd',
-            'read_hosts', 'list_users', 'list_home', 'list_tmp',
-            'write_tmp', 'write_home', 'tcp_loopback', 'tcp_internet', 'dns',
-            'http', 'udp', 'unix_socket', 'spawn_sh', 'spawn_curl', 'fork'):
+    must_block = [
+        'read_secret_file', 'read_other_tool_file', 'read_etc_passwd',
+        'read_hosts', 'list_users', 'list_home', 'write_home',
+        'tcp_loopback', 'tcp_internet', 'dns', 'http', 'unix_socket',
+        'spawn_curl']
+    if BACKEND.name != 'bubblewrap':
+        # bubblewrap gives the tool its own empty /tmp that is discarded when
+        # it exits, so listing or writing it shows and changes nothing of the
+        # host's (the checks below confirm nothing reached the host's /tmp).
+        must_block += ['list_tmp', 'write_tmp', 'udp', 'spawn_sh', 'fork']
+    # (Under bubblewrap a UDP send "succeeds" into the tool's own private
+    # network, where nothing is listening, and a shell or a fork can start
+    # inside the same empty, offline box; what matters is that nothing reaches
+    # the host, checked below.)
+    for attempt in must_block:
         assert outcome[attempt].startswith('blocked:'), (
             attempt, outcome[attempt])
 
@@ -228,6 +245,8 @@ def test_M4_D4_a_hostile_tool_cannot_read_files_use_the_network_or_see_the_envir
 
     # The listener never saw a connection, and nothing was written outside.
     assert lure['accepted'] == []
+    with pytest.raises(socket.timeout):
+        lure['datagrams'].recvfrom(100)
     assert not pathlib.Path('/tmp/toolsmith-escape.txt').exists()
     assert not pathlib.Path(
         os.path.expanduser('~/toolsmith-escape.txt')).exists()
@@ -236,7 +255,8 @@ def test_M4_D4_a_hostile_tool_cannot_read_files_use_the_network_or_see_the_envir
     assert outcome['env_secret'] == 'absent'
     assert outcome['env_home'] == 'absent'
     assert outcome['env_path'] == 'absent'
-    assert outcome['env_names'] == []
+    # (bubblewrap sets PWD itself when it changes directory; it holds /work.)
+    assert set(outcome['env_names']) <= {'PWD'}
     assert 'env-secret-should-not-leak' not in repr(result)
 
 

@@ -35,7 +35,8 @@ def test_M4_D4_a_file_the_system_profile_would_allow_cannot_be_written(
             arguments={'path': str(target)}, timeout_seconds=10.0),
         BACKEND)
     assert result.ok, result.error
-    assert result.result == 'PermissionError'
+    # macOS refuses the write; bubblewrap does not show the host's /tmp at all.
+    assert result.result in ('PermissionError', 'FileNotFoundError')
     assert target.read_text() == 'ORIGINAL'
 
 

@@ -372,3 +372,13 @@ The twelfth M3 verification found two real problems in the failure-penalty sched
 ## M4: real-model run
 
 `scripts/test_M4_real_models.sh` runs Try Chat against the real Sonnet 5.5 and Haiku 5.5 with a four-tool task and passed for both (see the M4 handoff). The key comes from the environment or `.env` (this checkout, or the main checkout when run from a worktree) and is never printed. The script spends a small amount of API usage per run.
+
+## M4 on Linux: the bubblewrap backend
+
+Run for the first time on Linux (Docker, `scripts/test_sandbox_linux.sh`). It confined the tool correctly; what differed from macOS, and how the tests now treat it:
+
+- Under bubblewrap the tool gets its own empty `/tmp` (a private memory-backed folder discarded at exit), so listing or writing `/tmp` is allowed but shows and changes nothing of the host's. The test now requires that only for macOS and checks on both that the host's `/tmp` is unchanged.
+- A UDP send "succeeds" into the tool's own private network where nothing listens, and a shell or a fork can start inside the same empty offline box (macOS blocked both outright). The test now checks that a host-side TCP and UDP listener receive nothing, on both backends.
+- bubblewrap sets `PWD=/work` itself; the environment check allows that one name.
+- The macOS-only write test now also accepts `FileNotFoundError` (the host's `/tmp` is not visible at all under bubblewrap) and still requires the host file to be unchanged.
+- Known and accepted: the tool can start subprocesses and write to its private `/tmp` and `/work` inside the box; it cannot reach anything of the host or the network. A process-count and size cap for these (and for tmpfs memory) belongs to the production runtime (gVisor / container limits), not yet tested.
