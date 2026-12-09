@@ -375,14 +375,14 @@ describe("M3 executor hardening", () => {
     ).toBe("invalid_arguments");
   });
 
-  test("test_M3_an_unusable_schema_that_slipped_in_is_a_400_not_a_500", () => {
+  test("test_M3_an_unusable_schema_that_slipped_in_is_a_400_not_a_500", async () => {
     // Built without the save-time check, as old data might be.
     const broken = {
       ...def({}),
       inputSchema: { type: "object", properties: { a: { $ref: "#/nowhere" } } },
     };
     try {
-      validateArguments(broken, {});
+      await validateArguments(broken, {});
       throw new Error("expected an error");
     } catch (e) {
       expect(e).toBeInstanceOf(AppError);
@@ -561,12 +561,12 @@ describe("M3 executor hardening", () => {
         inputSchema: {
           type: "object",
           properties: {
-            p: { type: "string", description: "x".repeat(600 * 1024) },
+            p: { type: "string", description: "x".repeat(1100 * 1024) },
           },
         },
       }),
     );
     expect(big.status).toBe(400);
-    expect(big.message).toContain("512 KB");
+    expect(big.message).toContain("1 MB");
   });
 });

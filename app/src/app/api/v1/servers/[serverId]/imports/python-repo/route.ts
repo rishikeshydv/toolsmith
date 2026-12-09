@@ -30,7 +30,7 @@ export async function POST(
         })),
       );
     }
-    const analysis = await analyzePython(parsed.data);
+    const analysis = await analyzePython(parsed.data, caller.userId);
     return importTools(db, caller, serverId, analysis);
   });
 }

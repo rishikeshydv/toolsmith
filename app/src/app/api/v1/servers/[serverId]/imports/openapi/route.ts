@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AppError } from "@/server/errors";
-import { parseOpenApi } from "@/server/importers/openapi";
+import { parseOpenApiIsolated } from "@/server/importers/openapi-isolated";
 import { handle } from "@/server/rest";
 import { getServer, importTools } from "@/server/services";
 
@@ -36,6 +36,11 @@ export async function POST(
     if (parsed.data.content.length > MAX_SPEC_CHARS) {
       throw new AppError(400, "too_large", "the spec is larger than 5 MB");
     }
-    return importTools(db, caller, serverId, parseOpenApi(parsed.data.content));
+    // The spec is read in an isolated worker with a time and memory limit.
+    const result = await parseOpenApiIsolated(
+      parsed.data.content,
+      caller.userId,
+    );
+    return importTools(db, caller, serverId, result);
   });
 }

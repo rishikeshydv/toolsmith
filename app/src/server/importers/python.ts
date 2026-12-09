@@ -39,9 +39,97 @@ const unavailable = (detail: string) =>
  * The service reads the code with `ast` and never runs it. Its answer is
  * checked against the app's own tool rules before anything is saved.
  */
+const MAX_TOOL_BYTES = 1024 * 1024;
+const MAX_SKIPPED = 5000;
+const MAX_WARNINGS = 1000;
+
+/** Keeps a report list to `max` entries, ending with a count of the rest. */
+function cap<T>(list: T[], max: number, more: (n: number) => T): T[] {
+  return list.length <= max
+    ? list
+    : [...list.slice(0, max), more(list.length - max)];
+}
+
+/** Python analysis runs in one shared service, so each user gets one at a time and only a few run together. */
+const MAX_PYTHON_PER_USER = 1;
+const MAX_PYTHON_TOTAL = 3;
+const MAX_PYTHON_WAITING = 20;
+const MAX_PYTHON_WAIT_MS = 30_000;
+/** Functions (any kind) one upload may hold; far more than any real project's files. */
+const MAX_PYTHON_DEFS = 25_000;
+const pythonRunning = new Map<string, number>();
+let pythonTotal = 0;
+const pythonWaiters: Array<() => void> = [];
+
+/** Takes one of the shared slots, waiting a little if all are in use; false if it is too busy. */
+function acquirePythonSlot(): Promise<boolean> {
+  if (pythonTotal < MAX_PYTHON_TOTAL) {
+    pythonTotal += 1;
+    return Promise.resolve(true);
+  }
+  if (pythonWaiters.length >= MAX_PYTHON_WAITING) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const wake = () => {
+      clearTimeout(timer);
+      pythonTotal += 1;
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      const at = pythonWaiters.indexOf(wake);
+      if (at >= 0) pythonWaiters.splice(at, 1);
+      resolve(false);
+    }, MAX_PYTHON_WAIT_MS);
+    pythonWaiters.push(wake);
+  });
+}
+
+function releasePythonSlot() {
+  pythonTotal -= 1;
+  pythonWaiters.shift()?.();
+}
+
 export async function analyzePython(
   source: PythonSource,
+  owner = "anonymous",
 ): Promise<ParsedImport> {
+  const busy = () =>
+    new AppError(
+      502,
+      "busy",
+      "too many Python imports are running; wait for yours to finish and try again",
+    );
+  if ((pythonRunning.get(owner) ?? 0) >= MAX_PYTHON_PER_USER) throw busy();
+  if ("files" in source) {
+    // Cheap check before the service spends minutes on a doomed upload.
+    let defs = 0;
+    for (const file of source.files) {
+      defs +=
+        file.content.match(/^[ \t]*(?:async[ \t]+)?def[ \t]/gm)?.length ?? 0;
+    }
+    if (defs > MAX_PYTHON_DEFS) {
+      throw new AppError(
+        400,
+        "too_many_functions",
+        `the files define more than ${MAX_PYTHON_DEFS} functions; import them in parts`,
+      );
+    }
+  }
+  // Counted from here on, while waiting too, so one user cannot queue twice.
+  pythonRunning.set(owner, (pythonRunning.get(owner) ?? 0) + 1);
+  let held = false;
+  try {
+    held = await acquirePythonSlot();
+    if (!held) throw busy();
+    return await analyzePythonNow(source);
+  } finally {
+    if (held) releasePythonSlot();
+    const left = (pythonRunning.get(owner) ?? 1) - 1;
+    if (left <= 0) pythonRunning.delete(owner);
+    else pythonRunning.set(owner, left);
+  }
+}
+
+async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
   const base = process.env["IMPORTER_URL"] ?? "http://localhost:8081";
   const token = process.env["IMPORTER_TOKEN"];
   const [endpoint, payload] =
@@ -89,5 +177,31 @@ export async function analyzePython(
       throw unavailable(`tool ${def.name} does not point at an imported file`);
     }
   }
-  return analysis.data;
+  // Output is bounded: a tool over 1 MB is skipped, and long lists end with a
+  // count of the rest.
+  const definitions = [];
+  const skipped = [...analysis.data.skipped];
+  for (const def of analysis.data.definitions) {
+    if (Buffer.byteLength(JSON.stringify(def)) > MAX_TOOL_BYTES) {
+      skipped.push({
+        item: def.name,
+        reason: "the generated tool is larger than 1 MB",
+      });
+    } else {
+      definitions.push(def);
+    }
+  }
+  return {
+    ...analysis.data,
+    definitions,
+    skipped: cap(skipped, MAX_SKIPPED, (n) => ({
+      item: "more",
+      reason: `and ${n} more skipped items`,
+    })),
+    warnings: cap(
+      analysis.data.warnings,
+      MAX_WARNINGS,
+      (n) => `and ${n} more warnings`,
+    ),
+  };
 }

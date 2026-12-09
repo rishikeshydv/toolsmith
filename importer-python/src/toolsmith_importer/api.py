@@ -19,6 +19,7 @@ import pydantic
 from fastapi import responses
 
 from toolsmith_importer import analyzer
+from toolsmith_importer import isolated
 from toolsmith_importer import repo
 
 MAX_FILES = repo.MAX_FILES
@@ -61,17 +62,29 @@ def _respond(
         notes: list[str] | None = None,
 ) -> responses.JSONResponse:
     try:
-        result = analyzer.analyze(files)
-    except analyzer.SourceError as e:
+        outcome = isolated.run(files)
+    except isolated.BusyError:
         return _error(
-            400, 'invalid_source', str(e),
-            [{'path': f'{i.file}:{i.line}:{i.column}', 'message': i.message}
-             for i in e.issues])
+            503, 'busy', 'too many analyses are running; try again shortly')
+    except isolated.TooHeavyError:
+        return _error(
+            400, 'too_complex',
+            'the files take too long or too much memory to analyse; '
+            'import them in smaller parts')
+    if outcome.kind == 'source_error':
+        return _error(
+            400, 'invalid_source', outcome.payload['message'],
+            [{'path': f'{file}:{line}:{column}', 'message': message}
+             for file, line, column, message in outcome.payload['issues']])
+    if outcome.kind != 'ok':
+        return _error(500, 'internal', 'the analysis failed')
+    result = outcome.payload
     return responses.JSONResponse(content={
-        'definitions': result.definitions,
+        'definitions': result['definitions'],
         'skipped': [
-            {'item': s.item, 'reason': s.reason} for s in result.skipped],
-        'warnings': [*result.warnings, *(notes or [])],
+            {'item': item, 'reason': reason}
+            for item, reason in result['skipped']],
+        'warnings': [*result['warnings'], *(notes or [])],
         'files': [{'path': f.path, 'content': f.content} for f in files],
     })
 

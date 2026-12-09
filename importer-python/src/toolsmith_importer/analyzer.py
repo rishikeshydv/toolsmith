@@ -45,6 +45,10 @@ class Skipped:
     reason: str
 
 
+# The most functions one analysis may describe (any kind, nested or not).
+MAX_FUNCTIONS = 25_000
+
+
 @dataclasses.dataclass(frozen=True)
 class SourceIssue:
     """A place where a file could not be read.
@@ -139,8 +143,10 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
             names = _string_list(node.value)
         elif isinstance(node, ast.AugAssign) and _is_all(node.target):
             added = _string_list(node.value)
-            names = (
-                None if names is None or added is None else names + added)
+            if names is None or added is None:
+                names = None
+            else:
+                names.extend(added)  # In place: copying is quadratic.
         elif (isinstance(node, ast.Expr)
               and isinstance(node.value, ast.Call)
               and isinstance(node.value.func, ast.Attribute)
@@ -150,11 +156,14 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
             args = node.value.args
             if method == 'extend' and len(args) == 1:
                 added = _string_list(args[0])
-                names = None if added is None else names + added
+                if added is None:
+                    names = None
+                else:
+                    names.extend(added)
             elif (method == 'append' and len(args) == 1
                   and isinstance(args[0], ast.Constant)
                   and isinstance(args[0].value, str)):
-                names = names + [args[0].value]
+                names.append(args[0].value)
             else:
                 names = None
     return None if names is None else set(names)
@@ -353,6 +362,26 @@ def _build_definition(
     }
 
 
+def _count_functions(tree: ast.Module) -> int:
+    """Counts the functions of every kind in a module, nested or not.
+
+    Only statement lists are walked (a function can appear nowhere else), which
+    is far cheaper than visiting every expression node.
+    """
+    total = 0
+    pending: list[list[ast.stmt]] = [tree.body]
+    while pending:
+        for node in pending.pop():
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                total += 1
+                pending.append(node.body)
+            elif isinstance(node, ast.ClassDef):
+                pending.append(node.body)
+            elif isinstance(node, _BLOCKS):
+                pending.extend(_child_blocks(node))
+    return total
+
+
 def analyze(files: Sequence[SourceFile]) -> Analysis:
     """Reads Python files and describes the functions that can be tools.
 
@@ -379,6 +408,15 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             trees.append((file, parsed))
     if issues:
         raise SourceError(issues)
+    # Counted by Python's own parser, so no spelling (form feeds, line
+    # continuations, byte-order marks) can get past it: the service must not
+    # spend minutes describing hundreds of thousands of functions.
+    function_count = sum(_count_functions(tree) for _, tree in trees)
+    if function_count > MAX_FUNCTIONS:
+        raise SourceError([SourceIssue(
+            files[0].path if files else '', 0, 0,
+            f'the files define more than {MAX_FUNCTIONS} functions; '
+            'import them in parts')])
 
     definitions: list[dict[str, Any]] = []
     skipped: list[Skipped] = []

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   toolDefinitionSchema,
@@ -371,6 +371,11 @@ export async function listRemovedTools(
  * must be byte-for-byte identical, otherwise the whole import is refused
  * (changing code underneath existing tools would be a silent edit).
  */
+/** The most tool definitions (all versions) one server may hold. */
+const MAX_SERVER_BYTES = 100 * 1024 * 1024;
+const MAX_TOOLS_PER_IMPORT = 5000;
+const MAX_SERVER_TOOLS = 20_000;
+
 export async function importTools(
   db: Db,
   caller: Caller,
@@ -379,8 +384,32 @@ export async function importTools(
 ): Promise<ImportReport> {
   await loadServer(db, caller, serverId);
 
+  if (parsed.definitions.length > MAX_TOOLS_PER_IMPORT) {
+    throw new AppError(
+      400,
+      "too_many_tools",
+      `an import may create at most ${MAX_TOOLS_PER_IMPORT} tools; import it in parts`,
+    );
+  }
+
   return db.transaction(async (tx) => {
-    for (const file of parsed.files ?? []) {
+    // Imports into one server take turns, so the size and count checks below
+    // always see the result of the previous import.
+    await tx
+      .select({ id: servers.id })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .for("update");
+    // Only files that a tool will point at are kept: an import that creates
+    // no tool must not be a way to store files.
+    const usedFiles = new Set(
+      parsed.definitions.flatMap((d) =>
+        d.source?.kind === "python" ? [d.source.file] : [],
+      ),
+    );
+    for (const file of (parsed.files ?? []).filter((f) =>
+      usedFiles.has(f.path),
+    )) {
       const [existing] = await tx
         .select()
         .from(serverFiles)
@@ -421,6 +450,41 @@ export async function importTools(
           .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
       ).map((t) => t.name),
     );
+    // A server may hold only so much in tool definitions, history included:
+    // reading its tool list builds one answer from all of them.
+    const [held] = await tx
+      .select({
+        bytes: sql<number>`coalesce(sum(octet_length(${toolVersions.definition}::text)), 0)`,
+      })
+      .from(toolVersions)
+      .innerJoin(tools, eq(tools.id, toolVersions.toolId))
+      .where(eq(tools.serverId, serverId));
+    const incoming = parsed.definitions.reduce(
+      (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
+      0,
+    );
+    const [rows] = await tx
+      .select({ count: sql<number>`count(*)` })
+      .from(tools)
+      .where(eq(tools.serverId, serverId));
+    if (
+      Number(rows?.count ?? 0) + parsed.definitions.length >
+      MAX_SERVER_TOOLS
+    ) {
+      throw new AppError(
+        400,
+        "server_too_large",
+        `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
+      );
+    }
+    if (Number(held?.bytes ?? 0) + incoming > MAX_SERVER_BYTES) {
+      throw new AppError(
+        400,
+        "server_too_large",
+        "this import would take the server over 100 MB of tool definitions; remove tools or import fewer",
+      );
+    }
+
     const report: ImportReport = {
       created: [],
       skipped: [...parsed.skipped],

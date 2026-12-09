@@ -26,7 +26,7 @@ type Method = (typeof METHODS)[number];
 /** Stops a spec whose $refs fan out exponentially from filling memory. */
 const MAX_EXPANDED_NODES = 20_000;
 /** Node visits allowed across a whole import, so many operations that each expand a big schema cannot add up to minutes. */
-const MAX_TOTAL_EXPANDED_NODES = 10_000_000;
+const MAX_TOTAL_EXPANDED_NODES = 5_000_000;
 
 const isObject = (v: unknown): v is Json =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -65,6 +65,19 @@ function scanDocument(root: unknown): Scan {
 
   const walk = (node: unknown, at: string) => {
     if (fatal) return;
+    checkDeadline();
+    if (
+      node instanceof Date ||
+      node instanceof Map ||
+      node instanceof Set ||
+      node instanceof Uint8Array
+    ) {
+      fail(
+        at,
+        "uses a YAML date, set, map or binary value, which cannot be imported; write it as a plain string",
+      );
+      return;
+    }
     if (typeof node === "object" && node !== null) {
       if (ancestors.has(node)) {
         fail(
@@ -120,6 +133,54 @@ function scanDocument(root: unknown): Scan {
   return { fatal, warnings };
 }
 
+/**
+ * Wall-clock limit for processing one spec. Parsing runs on the app's only
+ * thread, so anything slower than this would hold every other request. The
+ * check is cooperative: loops call `checkDeadline`.
+ */
+const IMPORT_DEADLINE_MS = 5000;
+let deadline = Number.POSITIVE_INFINITY;
+let deadlineTicks = 0;
+
+function checkDeadline() {
+  deadlineTicks += 1;
+  if (deadlineTicks % 16 !== 0) return;
+  if (Date.now() > deadline) {
+    throw invalid(
+      "the spec took too long to process; it is too large or too complex",
+      "document",
+    );
+  }
+}
+
+/** Gives `!!float 100`, `!!int 5` and `!!str 5` the plain value PyYAML gives them. */
+function applyStandardTags(root: Node | null) {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (isScalar(node)) {
+      const tag = node.tag;
+      if (
+        tag === "tag:yaml.org,2002:float" ||
+        tag === "tag:yaml.org,2002:int"
+      ) {
+        const number = Number(String(node.source ?? node.value));
+        if (Number.isFinite(number)) {
+          node.value = number;
+          node.tag = undefined;
+        }
+      } else if (tag === "tag:yaml.org,2002:str") {
+        node.value = String(node.source ?? node.value);
+        node.tag = undefined;
+      }
+    } else if (isMap(node)) {
+      for (const item of node.items) stack.push(item.key, item.value);
+    } else if (isSeq(node)) {
+      for (const item of node.items) stack.push(item);
+    }
+  }
+}
+
 /** Offset in the text of the first repeated key of any mapping, or null. Linear in the size of the document. */
 function duplicateKey(root: Node | null): number | null {
   const stack: unknown[] = [root];
@@ -131,7 +192,7 @@ function duplicateKey(root: Node | null): number | null {
         if (!isPair(item)) continue;
         const key = item.key;
         if (isScalar(key)) {
-          const id = `${typeof key.value}:${String(key.value)}`;
+          const id = key.value === null ? "" : String(key.value);
           if (seen.has(id)) return key.range?.[0] ?? 0;
           seen.add(id);
         }
@@ -164,7 +225,14 @@ function parseText(content: string): { value: unknown; warnings: string[] } {
     merge: true,
     uniqueKeys: false,
   });
-  const err = doc.errors[0];
+  applyStandardTags(doc.contents as Node | null);
+  // `!!float 100` and friends are plain JSON once read; every other warning
+  // (unsupported tags such as !!omap) refuses the spec.
+  const warning = doc.warnings.find(
+    (w) =>
+      !/Unresolved tag: tag:yaml\.org,2002:(float|int|str)\b/.test(w.message),
+  );
+  const err = doc.errors[0] ?? warning;
   if (!err) {
     const dup = duplicateKey(doc.contents as Node | null);
     if (dup !== null) {
@@ -214,7 +282,7 @@ function pointerGet(root: Json, ref: string): unknown {
     try {
       key = decodeURIComponent(raw);
     } catch {
-      throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+      throw new InvalidSpec(`$ref is not a valid JSON pointer: ${short(ref)}`);
     }
     key = key.replace(/~1/g, "/").replace(/~0/g, "~");
     node = ownGet(node, key);
@@ -228,18 +296,171 @@ const EXTERNAL_REF =
   /^(\.{0,2}\/|[a-z][a-z0-9+.-]*:|[^#\s]+\.(ya?ml|json)(#.*)?$)/i;
 
 const MAX_RESOLVE_DEPTH = 300;
+/** Characters of text one operation may expand to, and the whole import. */
+const MAX_OPERATION_CHARS = 2_000_000;
+const MAX_TOTAL_CHARS = 64_000_000;
+
+/** Keywords that describe a schema without constraining values. */
+const ANNOTATIONS = new Set([
+  "description",
+  "summary",
+  "title",
+  "example",
+  "examples",
+  "deprecated",
+  "readOnly",
+  "writeOnly",
+  "default",
+  "$comment",
+]);
+
+/** Notes about patterns that could not be made strict, collected into the report. */
+let patternNotes: string[] = [];
+
+/** `nullable` means something only in OpenAPI 3.0; later versions ignore it. */
+let nullableIsKeyword = true;
+
+const sizeCache = new WeakMap<object, number>();
+
+/**
+ * Rough size, in characters, of a JSON-like value. Walks with its own stack,
+ * and remembers the answer per object, so a big literal that many `$ref`s
+ * point at is measured once.
+ */
+function sizeOf(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (typeof value !== "object" || value === null) return 4;
+  const cached = sizeCache.get(value);
+  if (cached !== undefined) return cached;
+  let total = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node === "string") total += node.length;
+    else if (typeof node === "object" && node !== null) {
+      total += 2;
+      if (Array.isArray(node)) {
+        for (const item of node) stack.push(item);
+      } else {
+        for (const [k, v] of Object.entries(node)) {
+          total += k.length;
+          stack.push(v);
+        }
+      }
+    } else total += 4;
+  }
+  sizeCache.set(value, total);
+  return total;
+}
+
+/** The most one imported tool definition may hold, and tools per import. */
+const MAX_TOOL_CHARS = 1024 * 1024;
+const MAX_TOOLS_PER_IMPORT = 5000;
+
+/** Cuts a long piece of user text so a message built from it stays small. */
+function short(text: string, max = 120): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+const MAX_SKIPPED = 5000;
+/** Skipped entries thrown away while parsing to keep memory bounded. */
+let droppedSkipped = 0;
+const MAX_WARNINGS = 1000;
+
+/** Keeps a report list to `max` entries, ending with a count of the rest. */
+function capReport<T>(
+  list: T[],
+  max: number,
+  more: (n: number) => T,
+  alreadyDropped = 0,
+): T[] {
+  const extra = Math.max(0, list.length - max) + alreadyDropped;
+  return extra === 0 ? list : [...list.slice(0, max), more(extra)];
+}
+
+/** Keeps a path label short, so building it never costs more than a few bytes. */
+function joinAt(at: string, key: string): string {
+  const next = at ? `${at}.${key.slice(0, 60)}` : key.slice(0, 60);
+  return next.length > 300 ? next.slice(-300) : next;
+}
 
 /** Replaces internal $refs with what they point at, cutting recursion. */
 class RefResolver {
   private budget = MAX_EXPANDED_NODES;
   private totalBudget = MAX_TOTAL_EXPANDED_NODES;
   private depth = 0;
+  private operationChars = MAX_OPERATION_CHARS;
+  private totalChars = MAX_TOTAL_CHARS;
+  /** Each distinct $ref text is looked up once, and named by a small number. */
+  private readonly targets = new Map<string, unknown>();
+  private readonly ids = new Map<string, string>();
+  /** From 3.1 on, keywords next to a $ref apply together with the target. */
+  private readonly strict: boolean;
   readonly warnings: string[] = [];
 
-  constructor(private readonly root: Json) {}
+  constructor(private readonly root: Json) {
+    const version = root["openapi"];
+    this.strict = typeof version === "string" && !version.startsWith("3.0");
+  }
+
+  /**
+   * Resolves a parameter or request body, which may be a Reference Object
+   * with a `summary` or `description` next to its `$ref`. Those siblings just
+   * replace the target's; the schema inside is still resolved as a schema.
+   */
+  resolveReferenceObject(raw: unknown): unknown {
+    if (!isObject(raw) || typeof raw["$ref"] !== "string") {
+      return this.resolve(raw);
+    }
+    const { $ref, ...rest } = raw;
+    const target = this.resolve({ $ref });
+    return isObject(target)
+      ? { ...target, ...(this.resolve(rest) as Json) }
+      : target;
+  }
 
   startOperation() {
     this.budget = MAX_EXPANDED_NODES;
+    this.operationChars = MAX_OPERATION_CHARS;
+  }
+
+  private charge(length: number) {
+    this.operationChars -= length;
+    this.totalChars -= length;
+    if (this.totalChars < 0) {
+      throw new InvalidSpec(
+        "the spec is too large to expand: its $refs add up to too much text",
+      );
+    }
+    if (this.operationChars < 0) {
+      throw new SkipOperation(
+        "schema is too large once its $refs are expanded (text limit reached)",
+      );
+    }
+  }
+
+  private idOf(ref: string): string {
+    let id = this.ids.get(ref);
+    if (id === undefined) {
+      id = String(this.ids.size);
+      this.ids.set(ref, id);
+    }
+    return id;
+  }
+
+  private merge(resolved: Json, siblings: Json): Json {
+    if (!this.strict) return mergeSiblings(resolved, siblings);
+    const annotations: Json = {};
+    const rest: Json = {};
+    for (const [k, v] of Object.entries(siblings)) {
+      // `unevaluated*` only sees what was checked beside it, so it has to
+      // stay next to the `allOf` instead of moving into a branch of it.
+      const beside =
+        ANNOTATIONS.has(k) || (k.startsWith("unevaluated") && !(k in resolved));
+      (beside ? annotations : rest)[k] = v;
+    }
+    if (Object.keys(rest).length === 0) return { ...resolved, ...annotations };
+    return { ...annotations, allOf: [resolved, rest] };
   }
 
   resolve(
@@ -268,6 +489,8 @@ class RefResolver {
     at: string,
     asMap: boolean,
   ): unknown {
+    checkDeadline();
+    if (typeof node === "string") this.charge(node.length);
     if (--this.totalBudget < 0) {
       throw new InvalidSpec(
         "the spec is too large to expand: its $refs add up to too many schema nodes",
@@ -287,42 +510,62 @@ class RefResolver {
     if (typeof ref === "string") {
       if (!ref.startsWith("#")) {
         if (EXTERNAL_REF.test(ref)) {
-          throw new SkipOperation(`external $ref is not supported: ${ref}`);
+          throw new SkipOperation(
+            `external $ref is not supported: ${short(ref)}`,
+          );
         }
-        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(
+          `$ref is not a valid JSON pointer: ${short(ref)}`,
+        );
       }
       if (/^#[^/]/.test(ref)) {
         throw new SkipOperation(
-          `$ref to a named anchor is not supported: ${ref}`,
+          `$ref to a named anchor is not supported: ${short(ref)}`,
         );
       }
       if (!ref.startsWith("#/")) {
-        throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+        throw new InvalidSpec(
+          `$ref is not a valid JSON pointer: ${short(ref)}`,
+        );
       }
-      if (stack.includes(ref)) {
+      const refId = this.idOf(ref);
+      if (stack.includes(refId)) {
         this.warnings.push(
-          `recursive schema ${ref} was cut at ${at || "root"} (replaced by an open schema)`,
+          `recursive schema ${short(ref)} was cut at ${at || "root"} (replaced by an open schema)`,
         );
         return {};
       }
-      const target = pointerGet(this.root, ref);
+      let target = this.targets.get(ref);
       if (target === undefined) {
-        throw new InvalidSpec(`$ref points at nothing: ${ref}`);
+        target = pointerGet(this.root, ref);
+        if (target !== undefined) this.targets.set(ref, target);
+      }
+      if (target === undefined) {
+        throw new InvalidSpec(`$ref points at nothing: ${short(ref)}`);
       }
       const siblings = Object.fromEntries(
         Object.entries(node).filter(([key]) => key !== "$ref"),
       );
-      const resolved = this.resolve(target, [...stack, ref], at);
-      return isObject(resolved) && Object.keys(siblings).length > 0
-        ? mergeSiblings(resolved, this.resolve(siblings, stack, at) as Json)
+      const resolved = this.resolve(target, [...stack, refId], at);
+      if (Object.keys(siblings).length === 0) return resolved;
+      if (isObject(resolved)) {
+        return this.merge(resolved, this.resolve(siblings, stack, at) as Json);
+      }
+      // A boolean target: `true` accepts anything, so the siblings are the
+      // whole schema; `false` accepts nothing, whatever the siblings say.
+      return resolved === true
+        ? (this.resolve(siblings, stack, at) as Json)
         : resolved;
     }
 
     const out: Json = {};
     for (const [k, v] of Object.entries(node)) {
-      const here = at ? `${at}.${k}` : k;
-      if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
-      else if (!asMap && SCHEMA_MAPS.has(k)) {
+      const here = joinAt(at, k);
+      this.charge(k.length);
+      if (!asMap && (DATA_KEYWORDS.has(k) || k.startsWith("x-"))) {
+        this.charge(sizeOf(v));
+        out[k] = v;
+      } else if (!asMap && SCHEMA_MAPS.has(k)) {
         out[k] = this.resolve(v, stack, here, true);
       } else out[k] = this.resolve(v, stack, here);
     }
@@ -379,7 +622,16 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
   const out: Json = {};
   for (const [k, v] of Object.entries(node)) {
     if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
-    else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
+    else if (!asMap && k === "pattern" && typeof v === "string") {
+      out[k] = fixPattern(v);
+    } else if (!asMap && k === "patternProperties" && isObject(v)) {
+      out[k] = Object.fromEntries(
+        Object.entries(normalizeSchema(v, true) as Json).map(([key, value]) => [
+          fixPattern(key),
+          value,
+        ]),
+      );
+    } else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
     else out[k] = normalizeSchema(v);
   }
   if (asMap) return out;
@@ -399,7 +651,7 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
     }
   }
   // 3.0 `nullable: true` becomes a type that also allows null.
-  const nullable = out["nullable"] === true;
+  const nullable = out["nullable"] === true && nullableIsKeyword;
   delete out["nullable"];
   if (!nullable) return out;
   if (typeof out["type"] === "string") {
@@ -415,6 +667,29 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
   return { anyOf: [out, { type: "null" }] };
 }
 
+/** A pattern valid only without the `u` flag (for example `\:`) is rewritten so it is valid with it. */
+function fixPattern(pattern: string): string {
+  const valid = (p: string) => {
+    try {
+      new RegExp(p, "u");
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (valid(pattern)) return pattern;
+  const candidate = pattern
+    .replace(/\\([^\w\s^$\\.*+?()[\]{}|/-])/g, "$1")
+    .replace(/\\([_ ])/g, "$1");
+  if (valid(candidate)) return candidate;
+  if (patternNotes.length < 20) {
+    patternNotes.push(
+      `a pattern (${short(pattern, 60)}) is valid only in lenient regular-expression readers and may not work with strict JSON Schema tools`,
+    );
+  }
+  return pattern;
+}
+
 const MAX_NAME = 64;
 
 /**
@@ -422,6 +697,8 @@ const MAX_NAME = 64;
  * ends with a short hash of the whole name, so two long names that share a
  * prefix stay different, and the same spec always yields the same names.
  */
+const suffixCounters = new WeakMap<Set<string>, Map<string, number>>();
+
 function trimUnderscores(text: string): string {
   let start = 0;
   let end = text.length;
@@ -438,21 +715,55 @@ function safeName(raw: string): string {
   return `${name.slice(0, MAX_NAME - 9)}_${hash}`;
 }
 
-function fillServerVariables(server: Json): string {
+const MAX_SERVER_URL = 2048;
+const MAX_PATH_LENGTH = 4096;
+const serverUrls = new WeakMap<object, string | null>();
+
+/** The server URL with its variables filled in, worked out once per server object; null if it is unreasonably long. */
+function fillServerVariables(server: Json): string | null {
+  const cached = serverUrls.get(server);
+  if (cached !== undefined) return cached;
   const url = String(server["url"] ?? "");
   const vars = isObject(server["variables"]) ? server["variables"] : {};
-  return url.replace(/\{([^}]+)\}/g, (whole, key: string) => {
-    const v = vars[key];
-    return isObject(v) && v["default"] !== undefined
-      ? String(v["default"])
-      : whole;
-  });
+  let result: string | null = null;
+  if (url.length <= MAX_SERVER_URL) {
+    const filled = url.replace(/\{([^{}]+)\}/g, (whole, key: string) => {
+      const v = vars[key];
+      const value =
+        isObject(v) && v["default"] !== undefined ? String(v["default"]) : null;
+      return value !== null && value.length <= MAX_SERVER_URL ? value : whole;
+    });
+    result = filled.length <= MAX_SERVER_URL ? filled : null;
+  }
+  serverUrls.set(server, result);
+  return result;
 }
+
+/** Warnings raised while picking server URLs, collected into the report. */
+let serverWarnings: string[] = [];
+const warnedServers = new WeakSet<object>();
 
 function pickServerUrl(...levels: unknown[]): string | null {
   for (const servers of levels) {
     if (Array.isArray(servers) && isObject(servers[0])) {
-      return fillServerVariables(servers[0]);
+      const url = fillServerVariables(servers[0]);
+      if (
+        url !== null &&
+        /\{[^{}]+\}/.test(url) &&
+        !warnedServers.has(servers[0])
+      ) {
+        warnedServers.add(servers[0]);
+        serverWarnings.push(
+          "a server URL has variables without a usable default; they were left as written",
+        );
+      }
+      if (url === null && !warnedServers.has(servers[0])) {
+        warnedServers.add(servers[0]);
+        serverWarnings.push(
+          `a server URL longer than ${MAX_SERVER_URL} characters (after filling in its variables) was not kept; those tools have no base URL`,
+        );
+      }
+      return url;
     }
   }
   return null;
@@ -478,7 +789,23 @@ const PATH_ITEM_FIELDS = new Set([
 ]);
 
 export function parseOpenApi(content: string): ParsedImport {
+  deadline = Date.now() + IMPORT_DEADLINE_MS;
+  try {
+    return parseOpenApiWithin(content);
+  } finally {
+    deadline = Number.POSITIVE_INFINITY;
+  }
+}
+
+function parseOpenApiWithin(content: string): ParsedImport {
   const { value: root, warnings: scanWarnings } = parseText(content);
+  serverWarnings = [];
+  patternNotes = [];
+  droppedSkipped = 0;
+  nullableIsKeyword =
+    isObject(root) &&
+    typeof root["openapi"] === "string" &&
+    root["openapi"].startsWith("3.0");
   if (!isObject(root)) {
     throw invalid(
       "the document must be a mapping (an OpenAPI object)",
@@ -530,6 +857,7 @@ export function parseOpenApi(content: string): ParsedImport {
   }
 
   for (const [path, rawItem] of Object.entries(isObject(paths) ? paths : {})) {
+    checkDeadline();
     if (path.startsWith("x-")) continue;
     if (!path.startsWith("/")) {
       throw invalid(`path must start with "/"`, `paths.${path}`);
@@ -551,10 +879,11 @@ export function parseOpenApi(content: string): ParsedImport {
       throw invalid("parameters must be a list", `paths.${path}.parameters`);
     }
 
-    const reportedBefore = definitions.length + skipped.length;
+    const reportedBefore = definitions.length + skipped.length + droppedSkipped;
     for (const method of METHODS) {
       const operation = rawItem[method];
       if (operation === undefined) continue;
+      checkDeadline();
       const label = `${method.toUpperCase()} ${path}`;
       if (!isObject(operation)) {
         throw invalid(
@@ -583,6 +912,11 @@ export function parseOpenApi(content: string): ParsedImport {
         ) {
           securedOperations += 1;
         }
+        if (sizeOf(built) > MAX_TOOL_CHARS) {
+          throw new SkipOperation(
+            "the generated tool is larger than 1 MB once its $refs are expanded",
+          );
+        }
         const checked = toolDefinitionSchema.safeParse(built);
         if (!checked.success) {
           const why = checked.error.issues
@@ -592,6 +926,12 @@ export function parseOpenApi(content: string): ParsedImport {
         }
         usedNames.add(checked.data.name);
         definitions.push(checked.data);
+        if (definitions.length > MAX_TOOLS_PER_IMPORT) {
+          throw invalid(
+            `the spec has more than ${MAX_TOOLS_PER_IMPORT} operations; import it in parts`,
+            "paths",
+          );
+        }
       } catch (e) {
         if (e instanceof SkipOperation) {
           skipped.push({ item: label, reason: e.message });
@@ -606,11 +946,18 @@ export function parseOpenApi(content: string): ParsedImport {
 
       // Callbacks are requests the API sends to the caller, like webhooks.
       if (isObject(operation["callbacks"])) {
-        for (const callback of Object.keys(operation["callbacks"])) {
+        // One entry per operation: a callbacks block shared (by a YAML alias)
+        // across hundreds of operations must not multiply into a huge report.
+        const names: string[] = [];
+        let count = 0;
+        for (const callback in operation["callbacks"]) {
+          count += 1;
+          if (names.length < 5) names.push(callback);
+        }
+        if (count > 0) {
           skipped.push({
-            item: `callback ${callback} of ${label}`,
-            reason:
-              "callbacks are sent by the API to you; there is nothing for an agent to call",
+            item: `callbacks of ${label}`,
+            reason: `${count} callback(s) (${names.join(", ")}${count > names.length ? ", ..." : ""}) are sent by the API to you; there is nothing for an agent to call`,
           });
         }
       }
@@ -618,14 +965,32 @@ export function parseOpenApi(content: string): ParsedImport {
 
     // Anything else in a path item is reported, never silently dropped. The
     // usual mistake is an upper-case method such as GET, which OpenAPI does not recognise.
-    for (const key of Object.keys(rawItem)) {
-      if (PATH_ITEM_FIELDS.has(key) || key.startsWith("x-")) continue;
-      skipped.push({
-        item: `${key} ${path}`,
-        reason: (METHODS as readonly string[]).includes(key.toLowerCase())
-          ? `HTTP methods in OpenAPI are lower case; '${key}' was ignored`
-          : `'${key}' is not a recognised path item field, so it was ignored`,
-      });
+    {
+      const unknown: string[] = [];
+      let unknownCount = 0;
+      for (const key in rawItem) {
+        if (PATH_ITEM_FIELDS.has(key) || key.startsWith("x-")) continue;
+        unknownCount += 1;
+        if (unknown.length < 6) unknown.push(key);
+        if (unknownCount % 1000 === 0) checkDeadline();
+      }
+      if (unknownCount <= 5) {
+        for (const key of unknown) {
+          skipped.push({
+            item: `${key} ${path}`,
+            reason: (METHODS as readonly string[]).includes(key.toLowerCase())
+              ? `HTTP methods in OpenAPI are lower case; '${key}' was ignored`
+              : `'${key}' is not a recognised path item field, so it was ignored`,
+          });
+        }
+      } else {
+        // One entry for the path item: a block of fields shared by a YAML
+        // alias must not add one entry per field per path.
+        skipped.push({
+          item: `fields of ${path}`,
+          reason: `${unknownCount} fields are not recognised path item fields (${unknown.slice(0, 5).join(", ")}, ...), so they were ignored`,
+        });
+      }
     }
 
     // OpenAPI 3.2 adds a QUERY method and custom methods. Report them instead of dropping them.
@@ -642,15 +1007,37 @@ export function parseOpenApi(content: string): ParsedImport {
           `paths.${path}.additionalOperations`,
         );
       }
-      for (const name of Object.keys(rawItem["additionalOperations"])) {
+      const custom: string[] = [];
+      let customCount = 0;
+      for (const name in rawItem["additionalOperations"]) {
+        customCount += 1;
+        if (custom.length < 6) custom.push(name);
+        if (customCount % 1000 === 0) checkDeadline();
+      }
+      if (customCount <= 5) {
+        for (const name of custom) {
+          skipped.push({
+            item: `${name.toUpperCase()} ${path}`,
+            reason:
+              "custom HTTP methods (additionalOperations) are not supported yet",
+          });
+        }
+      } else {
         skipped.push({
-          item: `${name.toUpperCase()} ${path}`,
-          reason:
-            "custom HTTP methods (additionalOperations) are not supported yet",
+          item: `additionalOperations of ${path}`,
+          reason: `${customCount} custom HTTP methods (${custom.slice(0, 5).join(", ")}, ...) are not supported yet`,
         });
       }
     }
-    if (definitions.length + skipped.length === reportedBefore) {
+    if (skipped.length > MAX_SKIPPED * 2) {
+      droppedSkipped += skipped.length - MAX_SKIPPED;
+      skipped.length = MAX_SKIPPED;
+    }
+    checkDeadline();
+    if (
+      definitions.length + skipped.length + droppedSkipped ===
+      reportedBefore
+    ) {
       skipped.push({
         item: `path ${path}`,
         reason: "the path item has no operations, so nothing was imported",
@@ -659,12 +1046,32 @@ export function parseOpenApi(content: string): ParsedImport {
   }
 
   warnings.push(...refs.warnings);
+  // Warnings about the whole spec come first, so the cap never hides them.
+  const head: string[] = [];
   if (securedOperations > 0) {
-    warnings.push(
+    head.push(
       `${securedOperations} operation(s) declare security requirements; upstream authentication is configured separately and is not imported`,
     );
   }
-  return { definitions, skipped, warnings };
+  head.push(...serverWarnings, ...patternNotes);
+  warnings.unshift(...head);
+  return {
+    definitions,
+    skipped: capReport(
+      skipped.map((s) => ({
+        item: short(s.item, 300),
+        reason: short(s.reason, 300),
+      })),
+      MAX_SKIPPED,
+      (n) => ({ item: "more", reason: `and ${n} more skipped items` }),
+      droppedSkipped,
+    ),
+    warnings: capReport(
+      warnings.map((w) => short(w, 300)),
+      MAX_WARNINGS,
+      (n) => `and ${n} more warnings`,
+    ),
+  };
 }
 
 function buildTool(
@@ -677,6 +1084,11 @@ function buildTool(
   usedNames: Set<string>,
   warnings: string[],
 ): ToolDefinition {
+  if (path.length > MAX_PATH_LENGTH) {
+    throw new SkipOperation(
+      `the path is longer than ${MAX_PATH_LENGTH} characters`,
+    );
+  }
   // Name: operationId, else method + path; made unique within this import.
   let name = safeName(
     typeof operation["operationId"] === "string" && operation["operationId"]
@@ -687,8 +1099,19 @@ function buildTool(
     // Leave room for the suffix so the result stays within 64 characters.
     const withSuffix = (n: number) =>
       `${name.slice(0, MAX_NAME - `_${n}`.length)}_${n}`;
-    let n = 2;
-    while (usedNames.has(withSuffix(n))) n += 1;
+    // Remember where the last search for this name ended, so thousands of
+    // operations sharing one name do not each start counting from 2 again.
+    let counters = suffixCounters.get(usedNames);
+    if (!counters) {
+      counters = new Map();
+      suffixCounters.set(usedNames, counters);
+    }
+    let n = counters.get(name) ?? 2;
+    while (usedNames.has(withSuffix(n))) {
+      n += 1;
+      checkDeadline();
+    }
+    counters.set(name, n + 1);
     warnings.push(
       `${method.toUpperCase()} ${path}: name '${name}' was already used; renamed to '${withSuffix(n)}'`,
     );
@@ -723,8 +1146,9 @@ function buildTool(
   ];
   const params: Param[] = [];
   const seen = new Set<string>();
+  const unexposed: string[] = [];
   for (const raw of rawParams) {
-    const p = refs.resolve(raw);
+    const p = refs.resolveReferenceObject(raw);
     if (!isObject(p) || typeof p["name"] !== "string") {
       throw new SkipOperation("a parameter has no name");
     }
@@ -738,8 +1162,8 @@ function buildTool(
     if (seen.has(key)) continue; // the operation's own definition wins
     seen.add(key);
     if (where !== "path" && where !== "query") {
-      warnings.push(
-        `${name}: ${p["required"] === true ? "required " : ""}${String(where)} parameter '${p["name"]}' is not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need it`,
+      unexposed.push(
+        `${p["required"] === true ? "required " : ""}${String(where)} parameter '${p["name"]}'`,
       );
       continue;
     }
@@ -771,11 +1195,23 @@ function buildTool(
     });
   }
 
+  // One warning per operation, however many parameters it leaves out.
+  if (unexposed.length === 1) {
+    warnings.push(
+      `${name}: ${unexposed[0]} is not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need it`,
+    );
+  } else if (unexposed.length > 1) {
+    warnings.push(
+      `${name}: ${unexposed.length} parameters are not exposed as tool input (only path and query parameters are supported yet), so the API may refuse calls that need them: ${unexposed.slice(0, 3).join(", ")}${unexposed.length > 3 ? ", ..." : ""}`,
+    );
+  }
+
   const properties: Json = {};
   const required: string[] = [];
   const seenNames = new Set<string>();
   const keptParams: Param[] = [];
   for (const p of params) {
+    checkDeadline();
     if (seenNames.has(p.name)) {
       warnings.push(
         `${name}: ${p.in} parameter '${p.name}' has the same name as another input and was dropped`,
@@ -790,22 +1226,30 @@ function buildTool(
 
   // A {placeholder} in the path needs a value. If the spec forgot to declare
   // the parameter, add it as a required string so the tool can still be called.
-  for (const placeholder of [...path.matchAll(/\{([^}]+)\}/g)].map(
-    (m) => m[1]!,
-  )) {
+  const placeholders = [...path.matchAll(/\{([^{}]+)\}/g)].map((m) => m[1]!);
+  if (placeholders.length > 1000) {
+    throw new SkipOperation(
+      `the path has ${placeholders.length} {variables}; at most 1000 are supported`,
+    );
+  }
+  const pathNames = new Set(
+    keptParams.filter((p) => p.in === "path").map((p) => p.name),
+  );
+  for (const placeholder of placeholders) {
+    checkDeadline();
     if (placeholder === "__proto__") {
       throw new InvalidSpec(
         "the path has a variable named __proto__, which is reserved",
       );
     }
-    if (keptParams.some((p) => p.in === "path" && p.name === placeholder))
-      continue;
+    if (pathNames.has(placeholder)) continue;
     if (seenNames.has(placeholder)) {
       throw new SkipOperation(
         `the path variable {${placeholder}} clashes with another input of the same name`,
       );
     }
     seenNames.add(placeholder);
+    pathNames.add(placeholder);
     keptParams.push({
       name: placeholder,
       in: "path",
@@ -825,7 +1269,7 @@ function buildTool(
   const body =
     operation["requestBody"] === undefined
       ? undefined
-      : refs.resolve(operation["requestBody"]);
+      : refs.resolveReferenceObject(operation["requestBody"]);
   if (operation["requestBody"] !== undefined) {
     // OpenAPI requires a requestBody to say what it contains.
     if (

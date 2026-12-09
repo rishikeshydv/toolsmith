@@ -17,10 +17,45 @@ const AUTH_REF_PATTERN = /^secret:[a-z0-9][a-z0-9_-]{0,63}$/;
 // what makes `prefixItems`, used for fixed-length tuples, mean something).
 const ajv = new Ajv2020({ strict: false });
 
-/** Finds a `pattern` that is not a valid regular expression, anywhere in a schema. */
+/** A pattern is usable if it compiles in unicode mode, or without it (`\:` is only valid without). */
+function compiles(pattern: string): boolean {
+  for (const flags of ["u", ""]) {
+    try {
+      new RegExp(pattern, flags);
+      return true;
+    } catch {
+      /* try the next mode */
+    }
+  }
+  return false;
+}
+
+/** Keywords whose value is plain data, never a nested schema. */
+const PATTERN_DATA_KEYWORDS = new Set([
+  "enum",
+  "const",
+  "default",
+  "example",
+  "examples",
+]);
+/** Keywords whose value maps names to schemas, so its keys are names. */
+const PATTERN_SCHEMA_MAPS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+/**
+ * Finds a `pattern` that is not a valid regular expression, in the places
+ * where a schema keyword can be. Literal data (`default`, `example`, ...) and
+ * `x-` extensions may hold a key called `pattern` that is just data.
+ */
 function findBadPattern(
   node: unknown,
   at: string,
+  asMap = false,
 ): { path: string; pattern: string } | null {
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i += 1) {
@@ -30,26 +65,26 @@ function findBadPattern(
   } else if (typeof node === "object" && node !== null) {
     for (const [key, value] of Object.entries(node)) {
       const here = at ? `${at}.${key}` : key;
-      if (key === "pattern" && typeof value === "string") {
-        try {
-          new RegExp(value, "u");
-        } catch {
-          return { path: here, pattern: value };
-        }
+      if (!asMap && (PATTERN_DATA_KEYWORDS.has(key) || key.startsWith("x-"))) {
+        continue;
+      }
+      if (!asMap && key === "pattern" && typeof value === "string") {
+        if (!compiles(value)) return { path: here, pattern: value };
       } else if (
+        !asMap &&
         key === "patternProperties" &&
         typeof value === "object" &&
         value !== null
       ) {
         for (const p of Object.keys(value)) {
-          try {
-            new RegExp(p, "u");
-          } catch {
-            return { path: `${here}.${p}`, pattern: p };
-          }
+          if (!compiles(p)) return { path: `${here}.${p}`, pattern: p };
         }
       }
-      const hit = findBadPattern(value, here);
+      const hit = findBadPattern(
+        value,
+        here,
+        !asMap && PATTERN_SCHEMA_MAPS.has(key),
+      );
       if (hit) return hit;
     }
   }
@@ -186,6 +221,20 @@ const SCHEMA_MAPS = new Set([
   "dependentSchemas",
 ]);
 
+/**
+ * Keywords that give a schema an identity. Their names stay registered in the
+ * checker after a call, so one user's schema could break another's; they are
+ * not needed, because references inside one schema are plain `#/...` paths.
+ */
+const IDENTIFIER_KEYWORDS = new Set([
+  "$id",
+  "$anchor",
+  "$dynamicAnchor",
+  "$dynamicRef",
+  "$recursiveAnchor",
+  "$recursiveRef",
+]);
+
 function findBadReference(schema: Record<string, unknown>): string | null {
   const declared = schema["$schema"];
   if (
@@ -205,7 +254,12 @@ function findBadReference(schema: Record<string, unknown>): string | null {
     } else if (typeof node === "object" && node !== null) {
       for (const [key, value] of Object.entries(node)) {
         const here = at ? `${at}.${key}` : key;
-        if (!asMap && DATA_KEYWORDS.has(key)) continue;
+        if (!asMap && (DATA_KEYWORDS.has(key) || key.startsWith("x-"))) {
+          continue;
+        }
+        if (!asMap && IDENTIFIER_KEYWORDS.has(key)) {
+          return `uses ${key} (${here}), which is not supported; refer to a shared part with a plain $ref such as "#/$defs/name"`;
+        }
         if (!asMap && key === "$ref" && typeof value === "string") {
           if (!value.startsWith("#")) {
             return `has a $ref to something outside the schema (${here}); only references inside it are supported`;
@@ -240,7 +294,7 @@ function findBadReference(schema: Record<string, unknown>): string | null {
 }
 
 /** The biggest a stored tool definition may be, as JSON. */
-const MAX_DEFINITION_BYTES = 512 * 1024;
+const MAX_DEFINITION_BYTES = 1024 * 1024;
 const MAX_DEFINITION_DEPTH = 1500;
 
 /**
@@ -325,7 +379,7 @@ export const toolDefinitionSchema = z
     if (JSON.stringify(def).length > MAX_DEFINITION_BYTES) {
       ctx.addIssue({
         code: "custom",
-        message: "the tool definition is larger than 512 KB",
+        message: "the tool definition is larger than 1 MB",
       });
       return;
     }

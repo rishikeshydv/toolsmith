@@ -13,7 +13,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M0 | Decisions | Verified |
 | M1 | Foundation | In progress (D4 deferred by owner; see docs/DECISIONS.md) |
 | M2 | Import | Ready for verification (fixes for attempt 3) |
-| M3 | Shape and auth | Ready for verification (fixes for attempt 2) |
+| M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; D4 needs a Linux run, D2 needs a real API key) |
 | M5 | Publish to a live endpoint | Not started |
 | M6 | Export and security score | Not started |
@@ -185,10 +185,10 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M3-T4: Flag weak tools while editing (missing description, untyped input).
 
 **Done when**
-- [ ] M3-D1: A user can build and edit a working server without writing code.
-- [ ] M3-D2: Each auth type works against a test API that requires it.
-- [ ] M3-D3: No credential appears anywhere except the vault: not in the database outside it, tool definitions, logs or API responses.
-- [ ] M3-D4: Every edit is saved as a new version and can be reverted.
+- [x] M3-D1: A user can build and edit a working server without writing code.
+- [x] M3-D2: Each auth type works against a test API that requires it.
+- [x] M3-D3: No credential appears anywhere except the vault: not in the database outside it, tool definitions, logs or API responses.
+- [x] M3-D4: Every edit is saved as a new version and can be reverted.
 
 **Verification**
 - Builds a server from scratch in the UI, edits it, then reverts an edit.

@@ -106,7 +106,10 @@ export async function runToolRecord(
   const secret = def.authRef
     ? await resolveSecret(db, server.workspaceId, def.authRef)
     : null;
-  const result = await executeRest(def, args, secret, options);
+  const result = await executeRest(def, args, secret, {
+    ...options,
+    owner: caller.userId,
+  });
   return {
     ...base,
     kind: "rest",

@@ -660,8 +660,8 @@ ${inner}
     expect(r.definitions.map((d) => d.name)).toEqual(["subscribe"]);
     expect(r.skipped).toEqual([
       {
-        item: "callback onEvent of POST /sub",
-        reason: expect.stringContaining("callbacks are sent"),
+        item: "callbacks of POST /sub",
+        reason: expect.stringContaining("are sent by the API"),
       },
     ]);
   });

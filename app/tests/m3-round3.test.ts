@@ -86,7 +86,7 @@ describe("M3-D3 encodings that common libraries use by default", () => {
 });
 
 describe("M3 executor safety, round 3", () => {
-  test("test_M3_executor_a_very_long_array_with_unique_items_is_refused_quickly", () => {
+  test("test_M3_executor_a_very_long_array_with_unique_items_is_refused_quickly", async () => {
     const def = toolDefinitionSchema.parse({
       ...restTool(baseUrl, "/x"),
       inputSchema: {
@@ -98,7 +98,7 @@ describe("M3 executor safety, round 3", () => {
     const started = Date.now();
     let error: unknown;
     try {
-      validateArguments(def, { a: items });
+      await validateArguments(def, { a: items });
     } catch (e) {
       error = e;
     }
