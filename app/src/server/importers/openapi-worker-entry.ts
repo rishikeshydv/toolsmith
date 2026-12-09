@@ -10,6 +10,11 @@ import { parseOpenApi } from "./openapi";
 // A child whose parent has gone away (even by SIGKILL) ends too.
 process.on("disconnect", () => process.exit(0));
 
+function cpuSeconds(): number {
+  const usage = process.cpuUsage();
+  return (usage.user + usage.system) / 1e6;
+}
+
 let served = 0;
 /** After this many imports the child retires and a fresh one takes over. */
 const RETIRE_AFTER = 20;
@@ -54,7 +59,9 @@ process.on(
       // Retire after enough jobs, or when memory (heap or not) is large.
       retire:
         served >= RETIRE_AFTER ||
-        process.memoryUsage().rss > 1024 * 1024 * 1024,
+        process.memoryUsage().rss > 1024 * 1024 * 1024 ||
+        // Well before the kernel's 300 CPU-second limit ends this process.
+        cpuSeconds() > 120,
     });
   },
 );

@@ -1,5 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -184,20 +190,35 @@ export class ProcessPool<Q, R> {
    * a single command-line argument over 128 KB, and the import child is far
    * larger than that.
    */
+  /** The file exists and has all of its content (it can be emptied by a failed write). */
+  private fileIsIntact(file: string): boolean {
+    try {
+      return statSync(file).size === Buffer.byteLength(this.options.source);
+    } catch {
+      return false;
+    }
+  }
+
   private sourceFile(): string {
     // Checked every time: a temporary-folder cleaner may have removed it, or
     // an earlier write may have failed halfway.
-    if (this.file && existsSync(this.file)) return this.file;
+    if (this.file && this.fileIsIntact(this.file)) return this.file;
     this.file = null;
     const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-child-"));
+    // Registered before anything is written, so a failed write leaves no
+    // folder behind even when removing it fails now.
+    folders.push(dir);
     const file = path.join(dir, "child.cjs");
     try {
       writeFileSync(file, this.options.source, { mode: 0o600 });
     } catch (error) {
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* removed at exit */
+      }
       throw error;
     }
-    folders.push(dir);
     this.file = file;
     return file;
   }
@@ -231,6 +252,9 @@ export class ProcessPool<Q, R> {
         serialization: "advanced",
       },
     );
+    // A failed start reports itself as an `error` event on the next tick; with
+    // no listener that is an uncaught exception.
+    child.on("error", () => {});
     child.unref();
     // The channel keeps the child referenced; let the app exit regardless.
     (child as unknown as { channel?: { unref(): void } }).channel?.unref();

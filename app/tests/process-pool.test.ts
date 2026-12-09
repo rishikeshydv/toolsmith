@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
@@ -199,6 +199,37 @@ describe("process pool", () => {
       // A temporary-folder cleaner removes everything.
       for (const entry of readdirSync(mine)) {
         rmSync(path.join(mine, entry), { recursive: true, force: true });
+      }
+      expect((await pool.run("a", { n: 2 }, 10_000)).kind).toBe("ok");
+    } finally {
+      if (saved === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = saved;
+      rmSync(mine, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("test_M3_isolation_an_emptied_source_file_is_written_again", async () => {
+    const saved = process.env["TMPDIR"];
+    const mine = mkdtempSync(path.join(os.tmpdir(), "pool-test-"));
+    process.env["TMPDIR"] = mine;
+    try {
+      const pool = new ProcessPool<
+        { n: number; retire?: boolean },
+        { n: number }
+      >({
+        source: ECHO,
+        size: 1,
+        memoryMb: 128,
+        maxPerOwner: 4,
+        maxQueue: 8,
+        maxWaitMs: 30_000,
+      });
+      expect((await pool.run("a", { n: 1, retire: true }, 10_000)).kind).toBe(
+        "ok",
+      );
+      // Empty the file (a failed write could leave it so).
+      for (const folder of readdirSync(mine)) {
+        writeFileSync(path.join(mine, folder, "child.cjs"), "");
       }
       expect((await pool.run("a", { n: 2 }, 10_000)).kind).toBe("ok");
     } finally {
