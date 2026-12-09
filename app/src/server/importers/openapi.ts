@@ -153,6 +153,34 @@ function checkDeadline() {
   }
 }
 
+/** Gives `!!float 100`, `!!int 5` and `!!str 5` the plain value PyYAML gives them. */
+function applyStandardTags(root: Node | null) {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (isScalar(node)) {
+      const tag = node.tag;
+      if (
+        tag === "tag:yaml.org,2002:float" ||
+        tag === "tag:yaml.org,2002:int"
+      ) {
+        const number = Number(String(node.source ?? node.value));
+        if (Number.isFinite(number)) {
+          node.value = number;
+          node.tag = undefined;
+        }
+      } else if (tag === "tag:yaml.org,2002:str") {
+        node.value = String(node.source ?? node.value);
+        node.tag = undefined;
+      }
+    } else if (isMap(node)) {
+      for (const item of node.items) stack.push(item.key, item.value);
+    } else if (isSeq(node)) {
+      for (const item of node.items) stack.push(item);
+    }
+  }
+}
+
 /** Offset in the text of the first repeated key of any mapping, or null. Linear in the size of the document. */
 function duplicateKey(root: Node | null): number | null {
   const stack: unknown[] = [root];
@@ -164,7 +192,7 @@ function duplicateKey(root: Node | null): number | null {
         if (!isPair(item)) continue;
         const key = item.key;
         if (isScalar(key)) {
-          const id = String(key.value);
+          const id = key.value === null ? "" : String(key.value);
           if (seen.has(id)) return key.range?.[0] ?? 0;
           seen.add(id);
         }
@@ -197,8 +225,15 @@ function parseText(content: string): { value: unknown; warnings: string[] } {
     merge: true,
     uniqueKeys: false,
   });
-  const err = doc.errors[0] ?? doc.warnings[0];
-  if (!doc.errors[0] && !doc.warnings[0]) {
+  applyStandardTags(doc.contents as Node | null);
+  // `!!float 100` and friends are plain JSON once read; every other warning
+  // (unsupported tags such as !!omap) refuses the spec.
+  const warning = doc.warnings.find(
+    (w) =>
+      !/Unresolved tag: tag:yaml\.org,2002:(float|int|str)\b/.test(w.message),
+  );
+  const err = doc.errors[0] ?? warning;
+  if (!err) {
     const dup = duplicateKey(doc.contents as Node | null);
     if (dup !== null) {
       const { line, col } = positionAt(content, dup);
@@ -268,6 +303,7 @@ const MAX_TOTAL_CHARS = 64_000_000;
 /** Keywords that describe a schema without constraining values. */
 const ANNOTATIONS = new Set([
   "description",
+  "summary",
   "title",
   "example",
   "examples",
@@ -277,6 +313,42 @@ const ANNOTATIONS = new Set([
   "default",
   "$comment",
 ]);
+
+const sizeCache = new WeakMap<object, number>();
+
+/**
+ * Rough size, in characters, of a JSON-like value. Walks with its own stack,
+ * and remembers the answer per object, so a big literal that many `$ref`s
+ * point at is measured once.
+ */
+function sizeOf(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (typeof value !== "object" || value === null) return 8;
+  const cached = sizeCache.get(value);
+  if (cached !== undefined) return cached;
+  let total = 0;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (typeof node === "string") total += node.length;
+    else if (typeof node === "object" && node !== null) {
+      total += 2;
+      if (Array.isArray(node)) stack.push(...node);
+      else {
+        for (const [k, v] of Object.entries(node)) {
+          total += k.length;
+          stack.push(v);
+        }
+      }
+    } else total += 8;
+  }
+  sizeCache.set(value, total);
+  return total;
+}
+
+/** The most one imported tool definition may hold, and tools per import. */
+const MAX_TOOL_CHARS = 512 * 1024;
+const MAX_TOOLS_PER_IMPORT = 5000;
 
 /** Keeps a path label short, so building it never costs more than a few bytes. */
 function joinAt(at: string, key: string): string {
@@ -301,6 +373,22 @@ class RefResolver {
   constructor(private readonly root: Json) {
     const version = root["openapi"];
     this.strict = typeof version === "string" && !version.startsWith("3.0");
+  }
+
+  /**
+   * Resolves a parameter or request body, which may be a Reference Object
+   * with a `summary` or `description` next to its `$ref`. Those siblings just
+   * replace the target's; the schema inside is still resolved as a schema.
+   */
+  resolveReferenceObject(raw: unknown): unknown {
+    if (!isObject(raw) || typeof raw["$ref"] !== "string") {
+      return this.resolve(raw);
+    }
+    const { $ref, ...rest } = raw;
+    const target = this.resolve({ $ref });
+    return isObject(target)
+      ? { ...target, ...(this.resolve(rest) as Json) }
+      : target;
   }
 
   startOperation() {
@@ -337,7 +425,11 @@ class RefResolver {
     const annotations: Json = {};
     const rest: Json = {};
     for (const [k, v] of Object.entries(siblings)) {
-      (ANNOTATIONS.has(k) ? annotations : rest)[k] = v;
+      // `unevaluated*` only sees what was checked beside it, so it has to
+      // stay next to the `allOf` instead of moving into a branch of it.
+      (ANNOTATIONS.has(k) || k.startsWith("unevaluated") ? annotations : rest)[
+        k
+      ] = v;
     }
     if (Object.keys(rest).length === 0) return { ...resolved, ...annotations };
     return { ...annotations, allOf: [resolved, rest] };
@@ -421,8 +513,14 @@ class RefResolver {
         Object.entries(node).filter(([key]) => key !== "$ref"),
       );
       const resolved = this.resolve(target, [...stack, refId], at);
-      return isObject(resolved) && Object.keys(siblings).length > 0
-        ? this.merge(resolved, this.resolve(siblings, stack, at) as Json)
+      if (Object.keys(siblings).length === 0) return resolved;
+      if (isObject(resolved)) {
+        return this.merge(resolved, this.resolve(siblings, stack, at) as Json);
+      }
+      // A boolean target: `true` accepts anything, so the siblings are the
+      // whole schema; `false` accepts nothing, whatever the siblings say.
+      return resolved === true
+        ? (this.resolve(siblings, stack, at) as Json)
         : resolved;
     }
 
@@ -430,8 +528,10 @@ class RefResolver {
     for (const [k, v] of Object.entries(node)) {
       const here = joinAt(at, k);
       this.charge(k.length);
-      if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
-      else if (!asMap && SCHEMA_MAPS.has(k)) {
+      if (!asMap && DATA_KEYWORDS.has(k)) {
+        this.charge(sizeOf(v));
+        out[k] = v;
+      } else if (!asMap && SCHEMA_MAPS.has(k)) {
         out[k] = this.resolve(v, stack, here, true);
       } else out[k] = this.resolve(v, stack, here);
     }
@@ -704,6 +804,11 @@ function parseOpenApiWithin(content: string): ParsedImport {
         ) {
           securedOperations += 1;
         }
+        if (sizeOf(built) > MAX_TOOL_CHARS) {
+          throw new SkipOperation(
+            "the generated tool is larger than 512 KB once its $refs are expanded",
+          );
+        }
         const checked = toolDefinitionSchema.safeParse(built);
         if (!checked.success) {
           const why = checked.error.issues
@@ -713,6 +818,12 @@ function parseOpenApiWithin(content: string): ParsedImport {
         }
         usedNames.add(checked.data.name);
         definitions.push(checked.data);
+        if (definitions.length > MAX_TOOLS_PER_IMPORT) {
+          throw invalid(
+            `the spec has more than ${MAX_TOOLS_PER_IMPORT} operations; import it in parts`,
+            "paths",
+          );
+        }
       } catch (e) {
         if (e instanceof SkipOperation) {
           skipped.push({ item: label, reason: e.message });
@@ -856,7 +967,7 @@ function buildTool(
   const params: Param[] = [];
   const seen = new Set<string>();
   for (const raw of rawParams) {
-    const p = refs.resolve(raw);
+    const p = refs.resolveReferenceObject(raw);
     if (!isObject(p) || typeof p["name"] !== "string") {
       throw new SkipOperation("a parameter has no name");
     }
@@ -908,6 +1019,7 @@ function buildTool(
   const seenNames = new Set<string>();
   const keptParams: Param[] = [];
   for (const p of params) {
+    checkDeadline();
     if (seenNames.has(p.name)) {
       warnings.push(
         `${name}: ${p.in} parameter '${p.name}' has the same name as another input and was dropped`,
@@ -922,22 +1034,30 @@ function buildTool(
 
   // A {placeholder} in the path needs a value. If the spec forgot to declare
   // the parameter, add it as a required string so the tool can still be called.
-  for (const placeholder of [...path.matchAll(/\{([^}]+)\}/g)].map(
-    (m) => m[1]!,
-  )) {
+  const placeholders = [...path.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+  if (placeholders.length > 1000) {
+    throw new SkipOperation(
+      `the path has ${placeholders.length} {variables}; at most 1000 are supported`,
+    );
+  }
+  const pathNames = new Set(
+    keptParams.filter((p) => p.in === "path").map((p) => p.name),
+  );
+  for (const placeholder of placeholders) {
+    checkDeadline();
     if (placeholder === "__proto__") {
       throw new InvalidSpec(
         "the path has a variable named __proto__, which is reserved",
       );
     }
-    if (keptParams.some((p) => p.in === "path" && p.name === placeholder))
-      continue;
+    if (pathNames.has(placeholder)) continue;
     if (seenNames.has(placeholder)) {
       throw new SkipOperation(
         `the path variable {${placeholder}} clashes with another input of the same name`,
       );
     }
     seenNames.add(placeholder);
+    pathNames.add(placeholder);
     keptParams.push({
       name: placeholder,
       in: "path",
@@ -957,7 +1077,7 @@ function buildTool(
   const body =
     operation["requestBody"] === undefined
       ? undefined
-      : refs.resolve(operation["requestBody"]);
+      : refs.resolveReferenceObject(operation["requestBody"]);
   if (operation["requestBody"] !== undefined) {
     // OpenAPI requires a requestBody to say what it contains.
     if (

@@ -119,3 +119,13 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 - **YAML:** any parser warning (unresolved or unsupported tags such as `!!omap`, `!!set`, `!!binary`) refuses the spec, dates, sets, maps and binary values are refused, and duplicate keys are compared by their string form (so `1` and `'1'` clash).
 - **Request bodies** are read as a stream and refused over 10 MB (413) even without a Content-Length header.
 - Not done: parameter `style`/`explode` are not kept in `source` (matters when queries with arrays are sent in M4), and `__all__` built in unreadable ways still falls back without a warning.
+
+## M2 sixth verification: fixes (three of them repaired my own earlier fixes)
+
+- **Path placeholders** were checked with a scan per placeholder (quadratic) outside the deadline: now a set, a deadline check in the loop, and a path with more than 1,000 `{variables}` skips the operation.
+- **Data values are charged to the size budget.** `default`, `example`, `enum` and `const` were copied by reference without cost, so a fan-out still multiplied a 1 MB literal. They are now measured once per object and charged on every copy. Each finished tool is also limited to 512 KB, and an import to 5,000 operations (the largest real specs tried have about 1,300), which also bounds the database save.
+- **`!!float 100`, `!!int`, `!!str`** are standard tags the YAML library only warns about; they now read as the plain number or string (as PyYAML does) instead of refusing the spec (Vimeo's real spec uses one). Other tag warnings still refuse it.
+- **3.1 siblings:** a `summary` next to a `$ref` is an annotation; parameters and request bodies (which are not schemas) take their reference siblings as plain replacements instead of an `allOf` wrapping (which had hidden `name` and `content`); `unevaluatedProperties`/`unevaluatedItems` stay beside the `allOf`; a `true` target keeps its siblings and a `false` target stays `false`.
+- **`pattern` inside data:** only schema positions are checked as regular expressions (not `default`, `example`, `enum`, `const`, `x-` extensions), so `example: {pattern: "*.txt"}` no longer refuses an operation, and the Python importer's `{"pattern": ...}` default no longer makes the app call the importer faulty.
+- **YAML keys:** `null` and `''` count as the same key.
+- Open: the deadline is still cooperative (a worker is the stronger design); with the in-process development database a large save can still hold the app (production uses Postgres, where it does not).
