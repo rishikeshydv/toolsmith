@@ -368,3 +368,7 @@ The twelfth M3 verification found two real problems in the failure-penalty sched
 - **The wait limit is a timer per job**, started when the job is queued: a job that is never picked is refused (as busy) after `maxWaitMs`, and it frees its place for its caller.
 - Honest limit that remains: shared capacity is shared. If very many accounts each keep a stream of valid, moderately slow work going, ordinary calls wait behind part of it (they go first, but there are only three children, and each running job takes its full time) and, past the queue size, may be refused; the answer to that is limiting sign-ups (deployment, with M1-D4) and later per-workspace quotas, not more scheduling.
 - Tests: the order by cost, the fading of cost, and a waiting job being refused on time even if never picked.
+
+## M4: real-model run
+
+`scripts/test_M4_real_models.sh` runs Try Chat against the real Sonnet 5.5 and Haiku 5.5 with a four-tool task and passed for both (see the M4 handoff). The key comes from the environment or `.env` (this checkout, or the main checkout when run from a worktree) and is never printed. The script spends a small amount of API usage per run.
