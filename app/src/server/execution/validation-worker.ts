@@ -26,8 +26,13 @@ import RE2 from "re2";
  * answer, and it recycles its Ajv instance so nothing accumulates.
  */
 const CHILD_SOURCE = `
-const Ajv2020 = require("ajv/dist/2020.js");
-const RE2 = require("re2");
+// A child whose parent has gone away (even by SIGKILL) ends too.
+process.on("disconnect", () => process.exit(0));
+// The source runs from a file in a temporary folder, so packages are looked
+// up from the app's folder instead.
+const req = require("node:module").createRequire(process.cwd() + "/");
+const Ajv2020 = req("ajv/dist/2020.js");
+const RE2 = req("re2");
 const Ctor = Ajv2020.default || Ajv2020;
 const makeAjv = () =>
   new Ctor({
@@ -103,6 +108,7 @@ const pool = new ProcessPool<
   memoryMb: 256,
   maxPerOwner: 4,
   maxQueue: 64,
+  maxWaitMs: 10_000,
 });
 
 // --- The cheap path: small, plain schemas are checked on the spot ---
@@ -378,6 +384,13 @@ export async function validateInWorker(
       );
     }
     throw e;
+  }
+  if (outcome.kind === "expired") {
+    throw new AppError(
+      502,
+      "busy",
+      "too many argument checks are waiting; try again shortly",
+    );
   }
   if (outcome.kind === "timeout") {
     throw new AppError(

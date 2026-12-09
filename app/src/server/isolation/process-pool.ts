@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 /**
  * Runs untrusted-cost work in separate operating-system processes.
@@ -6,20 +9,26 @@ import { spawn, type ChildProcess } from "node:child_process";
  * A worker *thread* is not isolation enough: when it runs out of memory,
  * Node can abort the whole process, taking every user's requests with it. A
  * child process has its own memory limit and can die alone. Each child is a
- * plain `node -e <source>` that talks over a message channel: it receives
+ * plain `node <file>` that talks over a message channel: it receives
  * `{ id, request }` and answers `{ id, response }`.
  *
  * - A job that runs past its time limit gets its child killed.
  * - A child that dies (out of memory, crash) fails only the job it was running.
  * - A child that asks to retire (it replies `{ id, response, retire: true }`)
  *   is replaced, so slow memory growth inside a child never accumulates.
- * - Waiting jobs are served round-robin across callers, and one caller may
- *   have only a few jobs waiting or running, so one user's flood cannot starve
- *   the others.
+ * - A child that dies while idle is dropped, never handed the next job.
+ * - A child whose parent goes away ends itself (see `CHILD_PRELUDE`).
+ * - Waiting jobs are served round-robin across callers, one caller may have
+ *   only a few jobs waiting or running, and a job that waits too long is
+ *   refused instead of waiting for ever.
  */
 
 export type PoolResult<R> =
-  { kind: "ok"; value: R } | { kind: "timeout" } | { kind: "crashed" };
+  | { kind: "ok"; value: R }
+  | { kind: "timeout" }
+  | { kind: "crashed" }
+  /** The job waited in the queue longer than allowed and was never started. */
+  | { kind: "expired" };
 
 /** Thrown when a caller has too many jobs, or too many are waiting. */
 export class PoolBusyError extends Error {
@@ -32,18 +41,21 @@ export class PoolBusyError extends Error {
 }
 
 export interface PoolOptions {
-  /** JavaScript source each child runs (`node -e`). */
+  /** JavaScript source each child runs. */
   source: string;
   size: number;
   memoryMb: number;
   maxPerOwner: number;
   maxQueue: number;
+  /** How long a job may wait in the queue before it is refused. */
+  maxWaitMs: number;
 }
 
 interface Job<Q, R> {
   owner: string;
   request: Q;
   timeoutMs: number;
+  queuedAt: number;
   resolve: (result: PoolResult<R>) => void;
 }
 
@@ -59,6 +71,7 @@ export class ProcessPool<Q, R> {
   private readonly inFlight = new Map<string, number>();
   private queued = 0;
   private nextId = 1;
+  private file: string | null = null;
 
   constructor(private readonly options: PoolOptions) {
     this.slots = Array.from({ length: options.size }, () => ({
@@ -83,7 +96,13 @@ export class ProcessPool<Q, R> {
     return new Promise((resolve) => {
       this.inFlight.set(owner, mine + 1);
       this.queued += 1;
-      const job: Job<Q, R> = { owner, request, timeoutMs, resolve };
+      const job: Job<Q, R> = {
+        owner,
+        request,
+        timeoutMs,
+        queuedAt: Date.now(),
+        resolve,
+      };
       const jobs = this.waiting.get(owner);
       if (jobs) jobs.push(job);
       else {
@@ -92,6 +111,12 @@ export class ProcessPool<Q, R> {
       }
       this.pump();
     });
+  }
+
+  private release(owner: string) {
+    const left = (this.inFlight.get(owner) ?? 1) - 1;
+    if (left <= 0) this.inFlight.delete(owner);
+    else this.inFlight.set(owner, left);
   }
 
   private nextJob(): Job<Q, R> | undefined {
@@ -106,6 +131,11 @@ export class ProcessPool<Q, R> {
       if (jobs.length > 0) this.turn.push(owner);
       else this.waiting.delete(owner);
       this.queued -= 1;
+      if (Date.now() - job.queuedAt > this.options.maxWaitMs) {
+        this.release(job.owner);
+        job.resolve({ kind: "expired" });
+        continue;
+      }
       return job;
     }
     return undefined;
@@ -121,13 +151,29 @@ export class ProcessPool<Q, R> {
     }
   }
 
+  /**
+   * The child's source is written to a private file once: some systems refuse
+   * a single command-line argument over 128 KB, and the import child is far
+   * larger than that.
+   */
+  private sourceFile(): string {
+    if (!this.file) {
+      const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-child-"));
+      this.file = path.join(dir, "child.cjs");
+      writeFileSync(this.file, this.options.source, { mode: 0o600 });
+    }
+    return this.file;
+  }
+
   private spawnChild(): ChildProcess {
     const child = spawn(
       process.execPath,
       [
         `--max-old-space-size=${this.options.memoryMb}`,
-        "-e",
-        this.options.source,
+        // A little deeper than the default, so a deeply nested input is
+        // handled as it is in the main process.
+        "--stack-size=2000",
+        this.sourceFile(),
       ],
       {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -137,6 +183,12 @@ export class ProcessPool<Q, R> {
     child.unref();
     // The channel keeps the child referenced; let the app exit regardless.
     (child as unknown as { channel?: { unref(): void } }).channel?.unref();
+    // A child that dies while idle must not be handed the next job.
+    child.once("exit", () => {
+      for (const slot of this.slots) {
+        if (slot.child === child && !slot.busy) slot.child = null;
+      }
+    });
     return child;
   }
 
@@ -156,9 +208,7 @@ export class ProcessPool<Q, R> {
         child.kill("SIGKILL");
       }
       slot.busy = false;
-      const left = (this.inFlight.get(job.owner) ?? 1) - 1;
-      if (left <= 0) this.inFlight.delete(job.owner);
-      else this.inFlight.set(job.owner, left);
+      this.release(job.owner);
       job.resolve(result);
       this.pump();
     };
@@ -189,10 +239,12 @@ export class ProcessPool<Q, R> {
 }
 
 /**
- * The first lines of every child's source: a tiny helper so the rest of the
- * source can say `serve((request) => response)`.
+ * The first lines of a child's source that is not bundled: a helper so the
+ * rest of the source can say `serve((request) => response)`, and an exit when
+ * the parent goes away (even by SIGKILL).
  */
 export const CHILD_PRELUDE = `
+process.on("disconnect", () => process.exit(0));
 const serve = (handle, retireAfter) => {
   let served = 0;
   process.on("message", ({ id, request }) => {
