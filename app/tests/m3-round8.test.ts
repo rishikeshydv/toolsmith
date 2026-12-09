@@ -65,30 +65,6 @@ describe("M3 the on-the-spot check only takes small work", () => {
     expect(isCheap(schema, args)).toBe(false);
   });
 
-  test("test_M3_executor_slow_patterns_are_not_checked_on_the_spot", () => {
-    const slow = {
-      type: "object",
-      properties: {
-        s: {
-          allOf: Array.from({ length: 147 }, () => ({
-            pattern: "(?:.{0,30}a){30}z",
-          })),
-        },
-      },
-    };
-    expect(isCheap(slow, { s: "a".repeat(9900) })).toBe(false);
-    const few = {
-      type: "object",
-      properties: { s: { type: "string", pattern: "^[A-Z]{3}-[0-9]{4}$" } },
-    };
-    expect(isCheap(few, { s: "ABC-1234" })).toBe(true);
-    const counted = {
-      type: "object",
-      properties: { s: { type: "string", pattern: "^(?:a{0,30}b){30}$" } },
-    };
-    expect(isCheap(counted, { s: "ab" })).toBe(false);
-  });
-
   test("test_M3_executor_big_text_in_the_arguments_goes_to_a_process", () => {
     const schema = { type: "object", properties: { s: { type: "string" } } };
     expect(isCheap(schema, { s: "x".repeat(50_000) })).toBe(false);
@@ -116,22 +92,6 @@ describe("M3 the on-the-spot check only takes small work", () => {
     expect(inlineStats().compiles - before).toBeLessThanOrEqual(1);
   }, 60_000);
 
-  test("test_M3_executor_three_small_patterns_next_to_a_lot_of_cjk_text_are_not_checked_on_the_spot", () => {
-    const pattern =
-      "(?:(?:(?:.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?){10}){10}){10}z";
-    const schema = {
-      type: "object",
-      properties: {
-        s: {
-          type: "string",
-          allOf: [{ pattern }, { pattern }, { pattern }],
-        },
-      },
-    };
-    expect(isCheap(schema, { s: "中".repeat(1990) })).toBe(false);
-    expect(isCheap(schema, { s: "abc" })).toBe(false); // quantified groups
-  });
-
   test("test_M3_executor_deep_long_keys_cost_one_error_not_eighteen_thousand", async () => {
     let schema: Record<string, unknown> = {
       type: "array",
@@ -153,19 +113,20 @@ describe("M3 the on-the-spot check only takes small work", () => {
     if (outcome.kind === "done") expect(outcome.total).toBeLessThanOrEqual(20);
   }, 20_000);
 
-  test("test_M3_executor_patterns_with_quantified_groups_are_not_checked_on_the_spot", () => {
+  test("test_M3_executor_no_pattern_is_ever_checked_on_the_spot", () => {
     const withPattern = (pattern: string) => ({
       type: "object",
       properties: { s: { type: "string", pattern } },
     });
-    const a10 = "^(?:(?:(?:.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?.?){10}){10}){10}$";
-    expect(isCheap(withPattern(a10), { s: "x" })).toBe(false);
-    expect(isCheap(withPattern("^(a+)+$"), { s: "a" })).toBe(false);
-    expect(isCheap(withPattern("^(?:ab)*$"), { s: "ab" })).toBe(false);
-    expect(isCheap(withPattern("^(foo|bar)$"), { s: "foo" })).toBe(true);
-    expect(isCheap(withPattern("^[A-Z]{3}-[0-9]{4}$"), { s: "ABC-1234" })).toBe(
-      true,
-    );
-    expect(isCheap(withPattern("^\\)[)]{2}$"), { s: "))" })).toBe(true);
+    for (const pattern of [
+      "^[A-Z]{3}-[0-9]{4}$",
+      "^(foo|bar)$",
+      "^(a+)+$",
+      // Hides nested repetition from any check of the pattern's text: RE2
+      // reads \\Q[\\E as a literal "[", and "]" outside a class as itself.
+      "^\\\\Q[\\\\E(?:(?:(?:.?.?.?.?.?.?.?.?.?.?.?.?.?.?){10}){10}){10}]",
+    ]) {
+      expect(isCheap(withPattern(pattern), { s: "x" })).toBe(false);
+    }
   });
 });

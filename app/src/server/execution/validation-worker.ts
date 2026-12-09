@@ -127,8 +127,11 @@ const pool = new ProcessPool<
  * matters, cannot take long, so it skips the child processes (and their
  * queue): ordinary parallel calls by one user, or a crowd of users, never
  * wait behind someone else's slow schema. Left out on purpose: `$ref`,
- * `patternProperties`, `propertyNames`, `uniqueItems`, `contains`,
- * `unevaluated*`, `dependent*`, `if`/`then`/`else` and shared definitions.
+ * `pattern`, `patternProperties`, `propertyNames`, `uniqueItems`,
+ * `contains`, `unevaluated*`, `dependent*`, `if`/`then`/`else` and shared
+ * definitions. (Patterns are judged by their cost once compiled, which cannot
+ * be told from their text: `\\Q[\\E ... ]` hides nested repetition from any
+ * text check. So every pattern goes to a child process.)
  */
 const CHEAP_KEYWORDS = new Set([
   "type",
@@ -155,7 +158,6 @@ const CHEAP_KEYWORDS = new Set([
   "allOf",
   "not",
   "format",
-  "pattern",
   "nullable",
   "$schema",
   "description",
@@ -178,15 +180,6 @@ const MAX_VALUES = 300;
 const MAX_NAME_LENGTH = 100;
 const MAX_TEXT = 20_000;
 const MAX_LIST = 100;
-// Patterns run on RE2, but its fallback matcher can be slow on big patterns
-// and long text, so patterns are allowed only when they and the text are tiny.
-const MAX_PATTERNS = 3;
-const MAX_PATTERN_LENGTH = 60;
-const MAX_PATTERN_COUNT = 10;
-// RE2's cost grows with the program size times the text in UTF-8 BYTES, so
-// patterns are allowed only next to very little text.
-const MAX_BYTES_WITH_PATTERN = 300;
-
 interface Shape {
   values: number;
   text: number;
@@ -218,26 +211,6 @@ function measure(value: unknown, limit: number): Shape {
   return shape;
 }
 
-/**
- * Nested repetition (a quantified group inside another) is what makes a
- * short pattern's program huge, so a pattern whose groups are quantified at
- * all is not simple enough for the on-the-spot path. Escapes and character
- * classes are set aside first, so `\\)` and `[)]` do not count.
- */
-const hasQuantifiedGroup = (pattern: string): boolean =>
-  /\)[*+?{]/.test(
-    pattern.replace(/\\./g, "x").replace(/\[(?:\\.|[^\]\\])*\]/g, "x"),
-  );
-
-const smallPattern = (pattern: string): boolean =>
-  pattern.length <= MAX_PATTERN_LENGTH &&
-  !hasQuantifiedGroup(pattern) &&
-  [...pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g)].every(
-    (m) =>
-      Number(m[1]) <= MAX_PATTERN_COUNT &&
-      (m[2] === undefined || m[2] === "" || Number(m[2]) <= MAX_PATTERN_COUNT),
-  );
-
 /** Tells whether the schema uses only cheap keywords and both sides are small. */
 export function isCheap(
   schema: Record<string, unknown>,
@@ -259,7 +232,6 @@ export function isCheap(
   ) {
     return false;
   }
-  let patterns = 0;
   // Each entry: a schema node, and whether it maps names to schemas.
   const stack: Array<[unknown, boolean]> = [[schema, false]];
   while (stack.length > 0) {
@@ -275,17 +247,6 @@ export function isCheap(
         continue;
       }
       if (!CHEAP_KEYWORDS.has(key)) return false;
-      if (key === "pattern") {
-        patterns += 1;
-        if (
-          patterns > MAX_PATTERNS ||
-          typeof value !== "string" ||
-          !smallPattern(value)
-        ) {
-          return false;
-        }
-        continue;
-      }
       if (key === "enum" || key === "required") {
         if (!Array.isArray(value) || value.length > MAX_LIST) return false;
         continue;
@@ -294,7 +255,7 @@ export function isCheap(
       stack.push([value, key === "properties"]);
     }
   }
-  return patterns === 0 || a.bytes <= MAX_BYTES_WITH_PATTERN;
+  return true;
 }
 
 const re2Engine = {

@@ -199,7 +199,7 @@ describe("M3 the on-the-spot check only takes small work", () => {
     const schema = {
       type: "object",
       properties: {
-        id: { type: "string", description: "The id.", pattern: "^[a-z0-9-]+$" },
+        id: { type: "string", description: "The id." },
         limit: { type: "integer", minimum: 1, maximum: 100 },
         tags: { type: "array", items: { type: "string" } },
       },

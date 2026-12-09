@@ -305,3 +305,16 @@ The tenth verification passed everything user-facing and every attempt-9 repro (
 - An argument-checker start that cannot happen is reported as `checker_unavailable` (502) instead of "too large".
 - **Why there is still no per-user cap on the on-the-spot path:** it runs in one synchronous step on the main thread, so parallel calls queue behind each other rather than overlap; what matters is the cost of one call, which the limits above bound (every inline combination tried in the last three rounds stayed under about 75 ms).
 - Noted, not changed: the first error only on the on-the-spot path; children orphaned by a hard kill end after at most 300 CPU-seconds.
+
+## Process pool: scheduling by recent failures, and a start allowance
+
+- **Callers whose jobs keep failing are served last.** Each timeout or crash a caller's job causes adds a penalty that fades by half every minute. The pool serves the waiting caller with the lowest penalty first (ties keep their turn order), and when the queue is full a caller with a clean record takes the place of the newest waiting job of the most penalised caller (that job is refused as busy). This is what keeps ordinary tools working while accounts flood the pool with deliberately slow work: the flood punishes itself. Two tests cover the order and the eviction.
+- **A freshly started child gets 2 seconds more for its first job**, because the job's clock used to run while the process was still starting, which could fail a trivial job on a loaded machine.
+
+## M3 eleventh verification: fix
+
+The eleventh verification passed everything else (CPU retirement over 2,017 calls in 400 s, failed starts reported without a crash, orphans ended by the kernel, the process group safe at a low `ulimit -n`) and found the text-based pattern rule fooled: `^\Q[\E(?:(?:(?:.?x14){10}){10}){10}]` reads to the rule as one character class, `[` to `]`, with no quantified group, while RE2 reads `\Q[\E` as a literal `[`, the same three-level nested repetition as before, and a literal `]`. (Three such patterns on 296 bytes cost 138 ms per call; ten parallel calls froze the app 1.3 s.)
+
+- **Decision: no pattern is ever checked on the spot.** A pattern's cost cannot be judged from its text (quoting, flags and engine differences let any text check be fooled), so every schema with a `pattern` goes to a child process. The text rule and its limits were removed rather than patched again.
+- **The price, and why it is now small:** ordinary tools with a pattern (about 9% of short patterns in real specs have a group; most imported tools with any pattern) now use the shared child pool. During a flood those tools used to be refused as busy; the pool now serves callers by recent failures and lets a caller with a clean record take the place of a penalised caller's waiting job (see "Process pool: scheduling by recent failures"), so a flood of slow work punishes itself instead of the ordinary tools. A flood by accounts whose jobs do NOT time out or crash (always fast, always valid) is by definition not harmful to others beyond sharing capacity.
+- Noted, unchanged: the Path box in the tool form starts with `/` (the form collapses a leading `//` on save; the verifier typed over it by hand); the first error only on the on-the-spot path.
