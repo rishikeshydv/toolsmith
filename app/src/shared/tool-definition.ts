@@ -32,6 +32,34 @@ const inputSchema = z
     }
   });
 
+/**
+ * Where a tool came from and how to reach it, so an imported tool does not
+ * forget its upstream. Never holds credentials. Hand-built tools have none.
+ */
+const sourceSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("openapi"),
+    method: z.enum(["get", "put", "post", "delete", "options", "head", "patch", "trace"]),
+    /** Path template as written in the spec, for example `/pets/{petId}`. */
+    path: z.string().startsWith("/"),
+    /** Base URL from the spec (server variables filled with their defaults), if any. */
+    serverUrl: z.string().nullable(),
+    /** Which input properties go in the path or query string; the rest of the call is `body`. */
+    parameters: z.array(
+      z.object({ name: z.string(), in: z.enum(["path", "query"]) }),
+    ),
+    /** Input property that carries the request body, if the operation has one. */
+    bodyProperty: z.string().nullable(),
+    bodyContentType: z.string().nullable(),
+  }),
+  z.object({
+    kind: z.literal("python"),
+    /** Path of the uploaded file inside the server, for example `utils.py`. */
+    file: z.string().min(1),
+    function: z.string().min(1),
+  }),
+]);
+
 export const toolDefinitionSchema = z.object({
   name: z
     .string()
@@ -55,6 +83,7 @@ export const toolDefinitionSchema = z.object({
       "authRef must be a vault reference like 'secret:my-key', never a credential",
     )
     .nullable(),
+  source: sourceSchema.optional(),
 });
 
 export type ToolDefinition = z.infer<typeof toolDefinitionSchema>;

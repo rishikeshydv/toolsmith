@@ -11,8 +11,8 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | Milestone | Title | Status |
 | --- | --- | --- |
 | M0 | Decisions | Verified |
-| M1 | Foundation | In progress |
-| M2 | Import | Not started |
+| M1 | Foundation | In progress (D4 deferred by owner; see docs/DECISIONS.md) |
+| M2 | Import | In progress |
 | M3 | Shape and auth | Not started |
 | M4 | Playground (Try Chat) | Not started |
 | M5 | Publish to a live endpoint | Not started |
