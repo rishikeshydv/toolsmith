@@ -1,8 +1,8 @@
 import type { NextConfig } from "next";
 
 const config: NextConfig = {
-  // PGlite ships WASM and must not be bundled; Next loads it from node_modules.
-  serverExternalPackages: ["@electric-sql/pglite", "pg"],
+  // PGlite ships WASM and re2 is a native addon; neither can be bundled, so Next loads them from node_modules.
+  serverExternalPackages: ["@electric-sql/pglite", "pg", "re2"],
   // Small self-contained build for the staging container image.
   output: "standalone",
   // Next would otherwise write an AGENTS.md into app/ on every dev start.
