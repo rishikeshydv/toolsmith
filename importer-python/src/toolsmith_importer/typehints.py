@@ -85,10 +85,10 @@ def _subscript_args(node: ast.Subscript) -> list[ast.expr]:
     return list(inner.elts) if isinstance(inner, ast.Tuple) else [inner]
 
 
-def _union(members: list[ast.expr]) -> dict[str, Any]:
+def _union(members: list[ast.expr], _depth: int = 0) -> dict[str, Any]:
     options: list[dict[str, Any]] = []
     for member in members:
-        schema = to_json_schema(member)
+        schema = to_json_schema(member, _depth)
         # Flatten nested unions so `A | B | None` is one anyOf.
         options.extend(schema.get('anyOf', [schema]))
     return {'anyOf': options}
@@ -102,6 +102,9 @@ def _flatten_bitor(node: ast.BinOp) -> list[ast.expr]:
         else:
             members.append(side)
     return members
+
+
+_MAX_HINT_DEPTH = 60
 
 
 def _literal(node: ast.Subscript) -> dict[str, Any]:
@@ -119,7 +122,8 @@ def _literal(node: ast.Subscript) -> dict[str, Any]:
     return {'enum': values}
 
 
-def to_json_schema(node: ast.expr) -> dict[str, Any]:
+def to_json_schema(
+        node: ast.expr, _depth: int = 0) -> dict[str, Any]:
     """Converts one type-hint expression to a JSON Schema fragment.
 
     Args:
@@ -132,19 +136,21 @@ def to_json_schema(node: ast.expr) -> dict[str, Any]:
         UnsupportedTypeError: The hint has no JSON Schema equivalent, for
           example a user-defined class or `bytes`.
     """
+    if _depth > _MAX_HINT_DEPTH:
+        raise UnsupportedTypeError('a type hint nested too deeply')
     if isinstance(node, ast.Constant):
         if node.value is None:
             return dict(_NULL)
         if isinstance(node.value, str):  # A quoted forward reference.
             try:
                 return to_json_schema(
-                    ast.parse(node.value, mode='eval').body)
+                    ast.parse(node.value, mode='eval').body, _depth + 1)
             except SyntaxError as e:
                 raise UnsupportedTypeError(repr(node.value)) from e
         raise UnsupportedTypeError(ast.unparse(node))
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _union(_flatten_bitor(node))
+        return _union(_flatten_bitor(node), _depth + 1)
 
     name = _name_of(node)
     if isinstance(node, (ast.Name, ast.Attribute)) and name is not None:
@@ -161,24 +167,26 @@ def to_json_schema(node: ast.expr) -> dict[str, Any]:
     if isinstance(node, ast.Subscript) and name is not None:
         args = _subscript_args(node)
         if name == 'Optional' and len(args) == 1:
-            return _union([args[0], ast.Constant(value=None)])
+            return _union([args[0], ast.Constant(value=None)], _depth + 1)
         if name == 'Union':
-            return _union(args)
+            return _union(args, _depth + 1)
         if name == 'Literal':
             return _literal(node)
         if name == 'Annotated' and args:
-            return to_json_schema(args[0])
+            return to_json_schema(args[0], _depth + 1)
         if name in _SEQUENCES and len(args) == 1:
-            return {'type': 'array', 'items': to_json_schema(args[0])}
+            return {'type': 'array',
+                    'items': to_json_schema(args[0], _depth + 1)}
         if name in ('tuple', 'Tuple'):
             if not args:  # tuple[()] is the empty tuple.
                 return {'type': 'array', 'maxItems': 0}
             if len(args) == 2 and isinstance(args[1], ast.Constant) and (
                     args[1].value is Ellipsis):
-                return {'type': 'array', 'items': to_json_schema(args[0])}
+                return {'type': 'array',
+                        'items': to_json_schema(args[0], _depth + 1)}
             return {
                 'type': 'array',
-                'prefixItems': [to_json_schema(a) for a in args],
+                'prefixItems': [to_json_schema(a, _depth + 1) for a in args],
                 'minItems': len(args),
                 'maxItems': len(args),
             }
@@ -188,7 +196,7 @@ def to_json_schema(node: ast.expr) -> dict[str, Any]:
                 raise UnsupportedTypeError(ast.unparse(node))
             return {
                 'type': 'object',
-                'additionalProperties': to_json_schema(args[1]),
+                'additionalProperties': to_json_schema(args[1], _depth + 1),
             }
     raise UnsupportedTypeError(ast.unparse(node))
 

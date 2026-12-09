@@ -235,23 +235,33 @@ def _find_unstorable(value: object) -> bool:
     """Tells whether a JSON-like value holds a NUL or an unpaired surrogate.
 
     Both are legal in Python strings and JSON text, but a database cannot
-    store them, so they have to be refused with a place to fix.
+    store them, so they have to be refused with a place to fix. It walks
+    with its own stack, so deep nesting cannot exhaust Python's call stack.
     """
-    if isinstance(value, str):
-        return _UNSTORABLE.search(value) is not None
-    if isinstance(value, dict):
-        return any(
-            _find_unstorable(k) or _find_unstorable(v)
-            for k, v in value.items())
-    if isinstance(value, list):
-        return any(_find_unstorable(v) for v in value)
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if _UNSTORABLE.search(item) is not None:
+                return True
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
     return False
+
+
+# JavaScript's trim() removes U+FEFF and Python's strip() does not, so a
+# description made only of it would pass here and be rejected by the app.
+_TRIM_CHARS = ' \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f\x85\ufeff\u200b'
 
 
 def _describe(
         func: _FunctionNode, path: str, warnings: list[str]) -> str:
     parsed = docstrings.parse(ast.get_docstring(func, clean=True))
-    description = parsed.description
+    description = parsed.description.strip().strip(_TRIM_CHARS).strip()
     label = f'{path}::{func.name}'
     if not description:
         warnings.append(

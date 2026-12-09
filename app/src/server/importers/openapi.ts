@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseDocument } from "yaml";
+import { isMap, isPair, isScalar, isSeq, parseDocument, type Node } from "yaml";
 import {
   findUnstorable,
   UNSTORABLE_MESSAGE,
@@ -25,6 +25,8 @@ type Method = (typeof METHODS)[number];
 
 /** Stops a spec whose $refs fan out exponentially from filling memory. */
 const MAX_EXPANDED_NODES = 20_000;
+/** Node visits allowed across a whole import, so many operations that each expand a big schema cannot add up to minutes. */
+const MAX_TOTAL_EXPANDED_NODES = 10_000_000;
 
 const isObject = (v: unknown): v is Json =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -118,10 +120,58 @@ function scanDocument(root: unknown): Scan {
   return { fatal, warnings };
 }
 
+/** Offset in the text of the first repeated key of any mapping, or null. Linear in the size of the document. */
+function duplicateKey(root: Node | null): number | null {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (isMap(node)) {
+      const seen = new Set<string>();
+      for (const item of node.items) {
+        if (!isPair(item)) continue;
+        const key = item.key;
+        if (isScalar(key)) {
+          const id = `${typeof key.value}:${String(key.value)}`;
+          if (seen.has(id)) return key.range?.[0] ?? 0;
+          seen.add(id);
+        }
+        stack.push(item.key, item.value);
+      }
+    } else if (isSeq(node)) {
+      for (const item of node.items) stack.push(item);
+    }
+  }
+  return null;
+}
+
+function positionAt(text: string, offset: number) {
+  let line = 1;
+  let last = -1;
+  for (let i = text.indexOf("\n"); i !== -1 && i < offset;) {
+    line += 1;
+    last = i;
+    i = text.indexOf("\n", i + 1);
+  }
+  return { line, col: offset - last };
+}
+
 /** Reads JSON or YAML (JSON is valid YAML) and says where it breaks. */
 function parseText(content: string): { value: unknown; warnings: string[] } {
-  const doc = parseDocument(content, { prettyErrors: true, merge: true });
+  // The parser's own duplicate-key check is quadratic in the keys of one
+  // mapping (a 2 MB spec took minutes), so it is replaced by `duplicateKey`.
+  const doc = parseDocument(content, {
+    prettyErrors: true,
+    merge: true,
+    uniqueKeys: false,
+  });
   const err = doc.errors[0];
+  if (!err) {
+    const dup = duplicateKey(doc.contents as Node | null);
+    if (dup !== null) {
+      const { line, col } = positionAt(content, dup);
+      throw invalid("Map keys must be unique", `line ${line}, column ${col}`);
+    }
+  }
   if (err) {
     const pos = err.linePos?.[0];
     const where = pos ? `line ${pos.line}, column ${pos.col}` : "document";
@@ -182,6 +232,7 @@ const MAX_RESOLVE_DEPTH = 300;
 /** Replaces internal $refs with what they point at, cutting recursion. */
 class RefResolver {
   private budget = MAX_EXPANDED_NODES;
+  private totalBudget = MAX_TOTAL_EXPANDED_NODES;
   private depth = 0;
   readonly warnings: string[] = [];
 
@@ -191,7 +242,12 @@ class RefResolver {
     this.budget = MAX_EXPANDED_NODES;
   }
 
-  resolve(node: unknown, stack: string[] = [], at = ""): unknown {
+  resolve(
+    node: unknown,
+    stack: string[] = [],
+    at = "",
+    asMap = false,
+  ): unknown {
     // Deep nesting or a long chain of $refs would overflow the call stack.
     if (this.depth >= MAX_RESOLVE_DEPTH) {
       throw new SkipOperation(
@@ -200,13 +256,23 @@ class RefResolver {
     }
     this.depth += 1;
     try {
-      return this.resolveNode(node, stack, at);
+      return this.resolveNode(node, stack, at, asMap);
     } finally {
       this.depth -= 1;
     }
   }
 
-  private resolveNode(node: unknown, stack: string[], at: string): unknown {
+  private resolveNode(
+    node: unknown,
+    stack: string[],
+    at: string,
+    asMap: boolean,
+  ): unknown {
+    if (--this.totalBudget < 0) {
+      throw new InvalidSpec(
+        "the spec is too large to expand: its $refs add up to too many schema nodes",
+      );
+    }
     if (--this.budget < 0) {
       throw new SkipOperation(
         "schema is too large once its $refs are expanded (limit reached)",
@@ -217,13 +283,18 @@ class RefResolver {
     }
     if (!isObject(node)) return node;
 
-    const ref = node["$ref"];
+    const ref = asMap ? undefined : node["$ref"];
     if (typeof ref === "string") {
       if (!ref.startsWith("#")) {
         if (EXTERNAL_REF.test(ref)) {
           throw new SkipOperation(`external $ref is not supported: ${ref}`);
         }
         throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
+      }
+      if (/^#[^/]/.test(ref)) {
+        throw new SkipOperation(
+          `$ref to a named anchor is not supported: ${ref}`,
+        );
       }
       if (!ref.startsWith("#/")) {
         throw new InvalidSpec(`$ref is not a valid JSON pointer: ${ref}`);
@@ -243,16 +314,41 @@ class RefResolver {
       );
       const resolved = this.resolve(target, [...stack, ref], at);
       return isObject(resolved) && Object.keys(siblings).length > 0
-        ? { ...resolved, ...(this.resolve(siblings, stack, at) as Json) }
+        ? mergeSiblings(resolved, this.resolve(siblings, stack, at) as Json)
         : resolved;
     }
 
     const out: Json = {};
     for (const [k, v] of Object.entries(node)) {
-      out[k] = this.resolve(v, stack, at ? `${at}.${k}` : k);
+      const here = at ? `${at}.${k}` : k;
+      if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
+      else if (!asMap && SCHEMA_MAPS.has(k)) {
+        out[k] = this.resolve(v, stack, here, true);
+      } else out[k] = this.resolve(v, stack, here);
     }
     return out;
   }
+}
+
+/**
+ * Combines a resolved $ref target with the keywords written next to the
+ * $ref. Sibling keywords win, except that `required` lists are joined and
+ * `properties` are merged, so neither side silently loses its constraints.
+ */
+function mergeSiblings(target: Json, siblings: Json): Json {
+  const out: Json = { ...target, ...siblings };
+  if (
+    Array.isArray(target["required"]) &&
+    Array.isArray(siblings["required"])
+  ) {
+    out["required"] = [
+      ...new Set([...target["required"], ...siblings["required"]]),
+    ];
+  }
+  if (isObject(target["properties"]) && isObject(siblings["properties"])) {
+    out["properties"] = { ...target["properties"], ...siblings["properties"] };
+  }
+  return out;
 }
 
 /** Keywords whose value is plain data (a literal), never a nested schema. */
@@ -303,11 +399,20 @@ function normalizeSchema(node: unknown, asMap = false): unknown {
     }
   }
   // 3.0 `nullable: true` becomes a type that also allows null.
-  if (out["nullable"] === true && typeof out["type"] === "string") {
-    out["type"] = [out["type"], "null"];
-  }
+  const nullable = out["nullable"] === true;
   delete out["nullable"];
-  return out;
+  if (!nullable) return out;
+  if (typeof out["type"] === "string") {
+    out["type"] = [out["type"], "null"];
+    return out;
+  }
+  if (Array.isArray(out["type"])) {
+    if (!out["type"].includes("null")) out["type"] = [...out["type"], "null"];
+    return out;
+  }
+  // No single type to extend (allOf, oneOf, enum, ...): accept null as an
+  // alternative to the whole schema.
+  return { anyOf: [out, { type: "null" }] };
 }
 
 const MAX_NAME = 64;
