@@ -139,8 +139,10 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
             names = _string_list(node.value)
         elif isinstance(node, ast.AugAssign) and _is_all(node.target):
             added = _string_list(node.value)
-            names = (
-                None if names is None or added is None else names + added)
+            if names is None or added is None:
+                names = None
+            else:
+                names.extend(added)  # In place: copying is quadratic.
         elif (isinstance(node, ast.Expr)
               and isinstance(node.value, ast.Call)
               and isinstance(node.value.func, ast.Attribute)
@@ -150,11 +152,14 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
             args = node.value.args
             if method == 'extend' and len(args) == 1:
                 added = _string_list(args[0])
-                names = None if added is None else names + added
+                if added is None:
+                    names = None
+                else:
+                    names.extend(added)
             elif (method == 'append' and len(args) == 1
                   and isinstance(args[0], ast.Constant)
                   and isinstance(args[0].value, str)):
-                names = names + [args[0].value]
+                names.append(args[0].value)
             else:
                 names = None
     return None if names is None else set(names)
