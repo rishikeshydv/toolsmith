@@ -1,0 +1,332 @@
+import dns from "node:dns";
+import net from "node:net";
+import { Ajv } from "ajv";
+import { Agent, fetch as undiciFetch } from "undici";
+import type { ToolDefinition } from "../../shared/tool-definition";
+import { AppError } from "../errors";
+import { sensitiveStrings, type SecretPayload } from "../vault";
+
+const TIMEOUT_MS = 30_000;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const REDACTED = "[redacted]";
+
+export interface RestResult {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  /** True when the upstream sent more than 1 MB and the rest was dropped. */
+  truncated: boolean;
+  /** The URL that was called, with any credential removed. */
+  requestUrl: string;
+  method: string;
+  durationMs: number;
+}
+
+export interface RestOptions {
+  /** Allow private and loopback addresses. For tests and local test APIs only. */
+  allowPrivate?: boolean;
+}
+
+// --- Address checks ---
+
+const blocked = new net.BlockList();
+for (const [net4, bits] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16], // link-local, including cloud metadata services
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const) {
+  blocked.addSubnet(net4, bits, "ipv4");
+}
+for (const [net6, bits] of [
+  ["::", 128],
+  ["::1", 128],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["ff00::", 8],
+] as const) {
+  blocked.addSubnet(net6, bits, "ipv6");
+}
+
+function isBlockedAddress(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 0) return true; // not an address: refuse
+  if (family === 6) {
+    // An IPv4 address written in IPv6 form, such as ::ffff:127.0.0.1.
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+    if (mapped) return blocked.check(mapped[1]!, "ipv4");
+    return blocked.check(address, "ipv6");
+  }
+  return blocked.check(address, "ipv4");
+}
+
+const blockedError = () =>
+  new AppError(
+    400,
+    "blocked_address",
+    "calls to private, loopback and internal addresses are blocked",
+  );
+
+/**
+ * Checks every address when the connection is made, so an attacker cannot
+ * pass a name check and then switch the name to an internal address.
+ */
+function makeAgent(allowPrivate: boolean) {
+  // Set when the address check refuses a connection. A flag is more reliable
+  // than reading the error afterwards, because Node wraps connect errors
+  // differently when a name has several addresses.
+  const state = { sawBlocked: false };
+  const agent = new Agent({
+    connect: {
+      lookup(hostname, options, callback) {
+        dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+          if (err) return callback(err, "", 0);
+          const list = Array.isArray(addresses) ? addresses : [];
+          if (!allowPrivate && list.some((a) => isBlockedAddress(a.address))) {
+            state.sawBlocked = true;
+            return callback(new Error("blocked address"), "", 0);
+          }
+          const first = list[0];
+          if (!first) return callback(new Error("no address"), "", 0);
+          if (options.all) {
+            return (callback as unknown as (e: null, l: typeof list) => void)(null, list);
+          }
+          callback(null, first.address, first.family);
+        });
+      },
+    },
+    bodyTimeout: TIMEOUT_MS,
+    headersTimeout: TIMEOUT_MS,
+  });
+  return { agent, state };
+}
+
+// --- Building the request ---
+
+const ajv = new Ajv({ strict: false, allErrors: true });
+
+function validateArguments(def: ToolDefinition, args: Record<string, unknown>) {
+  const validate = ajv.compile(def.inputSchema);
+  if (validate(args)) return;
+  const issues = (validate.errors ?? []).map((e) => ({
+    path: e.instancePath.replace(/^\//, "").replace(/\//g, ".") || (e.params["missingProperty"] as string | undefined) || "",
+    message: e.message ?? "invalid",
+  }));
+  throw new AppError(
+    400,
+    "invalid_arguments",
+    issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; "),
+    issues,
+  );
+}
+
+function appendQuery(params: URLSearchParams, name: string, value: unknown) {
+  if (value === undefined || value === null) return;
+  if (Array.isArray(value)) {
+    for (const v of value) appendQuery(params, name, v);
+  } else if (typeof value === "object") {
+    params.append(name, JSON.stringify(value));
+  } else {
+    params.append(name, String(value));
+  }
+}
+
+interface Built {
+  url: URL;
+  displayUrl: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string | undefined;
+}
+
+function buildRequest(
+  def: ToolDefinition,
+  args: Record<string, unknown>,
+  secret: SecretPayload | null,
+): Built {
+  const source = def.source;
+  if (source?.kind !== "openapi" && source?.kind !== "rest") {
+    throw new AppError(400, "not_a_rest_tool", "this tool has no REST request settings");
+  }
+  if (!source.serverUrl || !/^https?:\/\//i.test(source.serverUrl)) {
+    throw new AppError(
+      400,
+      "no_server_url",
+      "this tool has no base URL (http or https); set one in the tool's request settings",
+    );
+  }
+
+  // Fill {placeholders} in the path from the path inputs.
+  const pathInputs = new Set(source.parameters.filter((p) => p.in === "path").map((p) => p.name));
+  const path = source.path.replace(/\{([^}]+)\}/g, (_whole, name: string) => {
+    if (!pathInputs.has(name) || args[name] === undefined || args[name] === null) {
+      throw new AppError(400, "invalid_arguments", `path: missing value for {${name}}`, [
+        { path: name, message: "required for the URL path" },
+      ]);
+    }
+    return encodeURIComponent(String(args[name]));
+  });
+
+  let url: URL;
+  try {
+    url = new URL(source.serverUrl.replace(/\/+$/, "") + path);
+  } catch {
+    throw new AppError(400, "invalid_url", "the base URL and path do not make a valid URL");
+  }
+  if (url.username || url.password) {
+    throw new AppError(400, "invalid_url", "put credentials in the vault, not in the URL");
+  }
+
+  const query = new URLSearchParams(url.search);
+  for (const p of source.parameters) {
+    if (p.in === "query") appendQuery(query, p.name, args[p.name]);
+  }
+
+  const headers: Record<string, string> = {
+    accept: "application/json, */*;q=0.5",
+    "user-agent": "toolsmith/0.1",
+  };
+
+  // Credentials from the vault.
+  const displayQuery = new URLSearchParams(query);
+  if (secret?.type === "apiKey") {
+    if (secret.in === "header") headers[secret.name.toLowerCase()] = secret.value;
+    else {
+      query.set(secret.name, secret.value);
+      displayQuery.set(secret.name, REDACTED);
+    }
+  } else if (secret?.type === "bearer") {
+    headers["authorization"] = `Bearer ${secret.token}`;
+  } else if (secret?.type === "basic") {
+    headers["authorization"] =
+      "Basic " + Buffer.from(`${secret.username}:${secret.password}`).toString("base64");
+  }
+
+  let body: string | undefined;
+  if (source.bodyProperty && args[source.bodyProperty] !== undefined) {
+    const value = args[source.bodyProperty];
+    const type = source.bodyContentType ?? "application/json";
+    if (/json/i.test(type)) {
+      body = JSON.stringify(value);
+      headers["content-type"] = "application/json";
+    } else if (/x-www-form-urlencoded/i.test(type)) {
+      const form = new URLSearchParams();
+      if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) appendQuery(form, k, v);
+      }
+      body = form.toString();
+      headers["content-type"] = "application/x-www-form-urlencoded";
+    } else if (/^text\//i.test(type)) {
+      body = String(value);
+      headers["content-type"] = type;
+    } else {
+      throw new AppError(400, "unsupported_body", `request bodies of type ${type} are not supported yet`);
+    }
+  }
+
+  const base = new URL(url);
+  url.search = query.toString();
+  base.search = displayQuery.toString();
+  return { url, displayUrl: base.toString(), method: source.method.toUpperCase(), headers, body };
+}
+
+// --- Output hygiene ---
+
+function scrub(text: string, needles: string[]): string {
+  let out = text;
+  for (const needle of needles) {
+    if (needle.length >= 8) out = out.split(needle).join(REDACTED);
+  }
+  return out;
+}
+
+async function readCapped(response: Awaited<ReturnType<typeof undiciFetch>>) {
+  if (!response.body) return { text: "", truncated: false };
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let truncated = false;
+  for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > MAX_RESPONSE_BYTES) {
+      chunks.push(Buffer.from(chunk).subarray(0, chunk.length - (size - MAX_RESPONSE_BYTES)));
+      truncated = true;
+      break;
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+}
+
+/**
+ * Calls a REST tool's upstream API.
+ *
+ * Arguments are checked against the tool's input schema first. The
+ * credential (if any) is applied here and exists only for the duration of the
+ * call; anything in the response or URL that contains it is replaced before
+ * the result is returned.
+ */
+export async function executeRest(
+  def: ToolDefinition,
+  args: Record<string, unknown>,
+  secret: SecretPayload | null,
+  options: RestOptions = {},
+): Promise<RestResult> {
+  validateArguments(def, args);
+  const request = buildRequest(def, args, secret);
+  const allowPrivate = options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
+  const needles = secret ? sensitiveStrings(secret) : [];
+
+  // A literal IP address skips name lookup, so check it directly.
+  if (net.isIP(request.url.hostname.replace(/^\[|\]$/g, "")) !== 0 && !allowPrivate) {
+    if (isBlockedAddress(request.url.hostname.replace(/^\[|\]$/g, ""))) throw blockedError();
+  }
+
+  const { agent, state } = makeAgent(allowPrivate);
+  const started = Date.now();
+  try {
+    const response = await undiciFetch(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: request.body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      dispatcher: agent,
+    });
+    const { text, truncated } = await readCapped(response);
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      if (key !== "set-cookie") headers[key] = scrub(value, needles);
+    });
+    return {
+      status: response.status,
+      headers,
+      body: scrub(text, needles),
+      truncated,
+      requestUrl: scrub(request.displayUrl, needles),
+      method: request.method,
+      durationMs: Date.now() - started,
+    };
+  } catch (e) {
+    if (e instanceof AppError) throw e;
+    const cause = (e as { cause?: { message?: string; code?: string } }).cause;
+    if (state.sawBlocked) throw blockedError();
+    if ((e as Error).name === "TimeoutError" || (e as Error).name === "AbortError") {
+      throw new AppError(502, "upstream_timeout", "the upstream did not answer within 30 seconds");
+    }
+    // Never include the URL or message text here: either could carry a credential.
+    throw new AppError(
+      502,
+      "upstream_unreachable",
+      `could not reach the upstream${cause?.code ? ` (${cause.code})` : ""}`,
+    );
+  } finally {
+    await agent.close();
+  }
+}

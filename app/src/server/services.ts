@@ -117,6 +117,8 @@ export interface ToolRecord {
   version: number;
   definition: ToolDefinition;
   createdAt: Date;
+  /** True while the tool is taken off its server (it can be restored). */
+  removed: boolean;
 }
 
 async function readVersion(
@@ -137,6 +139,7 @@ async function readVersion(
     version: row.version,
     definition: row.definition as ToolDefinition,
     createdAt: row.createdAt,
+    removed: tool.removedAt !== null,
   };
 }
 
@@ -225,6 +228,7 @@ async function insertNewTool(
     version: 1,
     definition,
     createdAt: row!.createdAt,
+    removed: false,
   };
 }
 
@@ -296,6 +300,7 @@ export async function updateTool(
       version,
       definition,
       createdAt: row!.createdAt,
+      removed: false,
     };
   });
 }
@@ -485,7 +490,8 @@ export async function restoreTool(
       await assertAuthRefExists(tx, server.workspaceId, current.definition.authRef);
       await tx.update(tools).set({ removedAt: null }).where(eq(tools.id, toolId));
     }
-    return current;
+    // `current` was read before the flag was cleared, so report the new state.
+    return { ...current, removed: false };
   });
 }
 
@@ -596,5 +602,6 @@ export async function listToolVersions(
     version: r.version,
     definition: r.definition as ToolDefinition,
     createdAt: r.createdAt,
+    removed: tool.removedAt !== null,
   }));
 }

@@ -33,6 +33,43 @@ export async function makeEnv() {
   return { db, auth, signUpWithWorkspace };
 }
 
+/** Starts the local test API on a free port; call `close()` when done. */
+export async function startUpstream() {
+  const { createUpstream } = await import("../../scripts/test-upstream.mjs");
+  const server = createUpstream();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+/** A hand-built REST tool pointing at a base URL, in the shape the builder form saves. */
+export function restTool(
+  baseUrl: string,
+  path: string,
+  over: Record<string, unknown> = {},
+) {
+  return {
+    name: "call_upstream",
+    description: "Calls the test upstream API and returns its JSON answer.",
+    inputSchema: { type: "object", properties: {} },
+    executionType: "rest",
+    authRef: null,
+    source: {
+      kind: "rest",
+      method: "get",
+      path,
+      serverUrl: baseUrl,
+      parameters: [],
+      bodyProperty: null,
+      bodyContentType: null,
+    },
+    ...over,
+  };
+}
+
 export const validTool = {
   name: "get_pet",
   description: "Fetch one pet by its id.",

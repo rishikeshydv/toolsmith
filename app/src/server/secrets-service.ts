@@ -1,0 +1,200 @@
+import { randomUUID } from "node:crypto";
+import { and, asc, eq } from "drizzle-orm";
+import { z } from "zod";
+import type { ToolDefinition } from "../shared/tool-definition";
+import type { Db } from "./db";
+import { schema } from "./db";
+import { AppError, notFound, type Issue } from "./errors";
+import { assertMember, type Caller } from "./services";
+import {
+  open,
+  publicMetaOf,
+  seal,
+  secretPayloadSchema,
+  type SecretPayload,
+} from "./vault";
+
+const { secrets, servers, toolVersions, tools } = schema;
+
+/** What may be shown about a secret. There is deliberately no field for the value. */
+export interface SecretInfo {
+  id: string;
+  name: string;
+  type: string;
+  publicMeta: Record<string, unknown>;
+  createdAt: Date;
+  updatedAt: Date;
+  /** Names of tools (active or removed) that currently point at this secret. */
+  usedBy: string[];
+}
+
+const nameSchema = z
+  .string()
+  .regex(
+    /^[a-z0-9][a-z0-9_-]{0,63}$/,
+    "name must be lower case letters, digits, '_' or '-', starting with a letter or digit (max 64)",
+  );
+
+const createSchema = z.object({ name: nameSchema, secret: secretPayloadSchema });
+
+function parseOrThrow<T extends z.ZodType>(zodSchema: T, input: unknown): z.infer<T> {
+  const result = zodSchema.safeParse(input);
+  if (result.success) return result.data;
+  const issues: Issue[] = result.error.issues.map((i) => ({
+    path: i.path.join("."),
+    message: i.message,
+  }));
+  // The message names the field, never the value that was sent.
+  throw new AppError(
+    400,
+    "invalid_input",
+    issues.map((i) => (i.path ? `${i.path}: ${i.message}` : i.message)).join("; "),
+    issues,
+  );
+}
+
+/** Which tools in a workspace point at which secret, by current version. */
+async function usageByName(db: Db, workspaceId: string) {
+  const rows = await db
+    .select({ tool: tools, definition: toolVersions.definition })
+    .from(tools)
+    .innerJoin(servers, eq(tools.serverId, servers.id))
+    .innerJoin(
+      toolVersions,
+      and(eq(toolVersions.toolId, tools.id), eq(toolVersions.version, tools.currentVersion)),
+    )
+    .where(eq(servers.workspaceId, workspaceId));
+  const used = new Map<string, string[]>();
+  for (const { tool, definition } of rows) {
+    const ref = (definition as ToolDefinition).authRef;
+    if (ref) used.set(ref, [...(used.get(ref) ?? []), tool.name]);
+  }
+  return used;
+}
+
+function info(row: typeof secrets.$inferSelect, usedBy: string[]): SecretInfo {
+  return {
+    id: row.id,
+    name: row.name,
+    type: row.type,
+    publicMeta: row.publicMeta as Record<string, unknown>,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    usedBy,
+  };
+}
+
+export async function createSecret(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+  input: unknown,
+): Promise<SecretInfo> {
+  await assertMember(db, caller, workspaceId);
+  const { name, secret } = parseOrThrow(createSchema, input);
+  const [existing] = await db
+    .select({ id: secrets.id })
+    .from(secrets)
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
+  if (existing) {
+    throw new AppError(409, "name_taken", `a secret named '${name}' already exists`, [
+      { path: "name", message: "must be unique within a workspace" },
+    ]);
+  }
+  const sealed = seal(workspaceId, name, secret);
+  const [row] = await db
+    .insert(secrets)
+    .values({
+      id: randomUUID(),
+      workspaceId,
+      name,
+      type: secret.type,
+      publicMeta: publicMetaOf(secret),
+      ...sealed,
+      createdBy: caller.userId,
+    })
+    .returning();
+  return info(row!, []);
+}
+
+export async function listSecrets(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+): Promise<SecretInfo[]> {
+  await assertMember(db, caller, workspaceId);
+  const rows = await db
+    .select()
+    .from(secrets)
+    .where(eq(secrets.workspaceId, workspaceId))
+    .orderBy(asc(secrets.name));
+  const used = await usageByName(db, workspaceId);
+  return rows.map((r) => info(r, used.get(`secret:${r.name}`) ?? []));
+}
+
+/** Replaces a secret's value. Tools keep pointing at it by name. */
+export async function rotateSecret(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+  name: string,
+  input: unknown,
+): Promise<SecretInfo> {
+  await assertMember(db, caller, workspaceId);
+  const { secret } = parseOrThrow(z.object({ secret: secretPayloadSchema }), input);
+  const [row] = await db
+    .update(secrets)
+    .set({
+      type: secret.type,
+      publicMeta: publicMetaOf(secret),
+      ...seal(workspaceId, name, secret),
+      updatedAt: new Date(),
+    })
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)))
+    .returning();
+  if (!row) throw notFound("secret");
+  const used = await usageByName(db, workspaceId);
+  return info(row, used.get(`secret:${name}`) ?? []);
+}
+
+/** Deletes a secret, unless a tool still points at it. */
+export async function deleteSecret(
+  db: Db,
+  caller: Caller,
+  workspaceId: string,
+  name: string,
+): Promise<{ deleted: true }> {
+  await assertMember(db, caller, workspaceId);
+  const used = (await usageByName(db, workspaceId)).get(`secret:${name}`) ?? [];
+  if (used.length > 0) {
+    throw new AppError(
+      409,
+      "secret_in_use",
+      `secret '${name}' is still used by: ${used.join(", ")}`,
+    );
+  }
+  const deleted = await db
+    .delete(secrets)
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)))
+    .returning({ id: secrets.id });
+  if (deleted.length === 0) throw notFound("secret");
+  return { deleted: true };
+}
+
+/**
+ * Decrypts a secret for use in an outgoing call. This is for server-side
+ * execution only and is never exposed through an API.
+ */
+export async function resolveSecret(
+  db: Db,
+  workspaceId: string,
+  authRef: string,
+): Promise<SecretPayload> {
+  const name = authRef.slice("secret:".length);
+  const [row] = await db
+    .select()
+    .from(secrets)
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
+  if (!row) throw notFound("secret");
+  return open(workspaceId, name, row);
+}
