@@ -220,3 +220,5 @@ The verifier (`docs/verification/M3-1.md`) found that a credential could come ba
 - **`nullable` applies only in OpenAPI 3.0** (later versions ignore it; the old code turned it into a null type in 3.1 too). A sibling `unevaluated*` next to a `$ref` no longer replaces the target's own.
 - **Patterns** that compile without the `u` flag (for example `\:`, valid only without it) are accepted, so DigitalOcean's tag operations are kept.
 - Not done (minor, recorded): `!!bool yes`, `!!int 017`, `1_000` and similar tagged-scalar readings differ from PyYAML; a `$id` that scopes an inner `$ref` is refused.
+
+- **Tool definition size limit raised to 1 MB** (was 512 KB) so it matches the importer's per-tool limit; a real Kubernetes Pod body is 559 KB expanded. Call arguments stay at 1 MB and request bodies at 10 MB.

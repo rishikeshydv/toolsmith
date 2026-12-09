@@ -561,12 +561,12 @@ describe("M3 executor hardening", () => {
         inputSchema: {
           type: "object",
           properties: {
-            p: { type: "string", description: "x".repeat(600 * 1024) },
+            p: { type: "string", description: "x".repeat(1100 * 1024) },
           },
         },
       }),
     );
     expect(big.status).toBe(400);
-    expect(big.message).toContain("512 KB");
+    expect(big.message).toContain("1 MB");
   });
 });

@@ -292,7 +292,7 @@ function findBadReference(schema: Record<string, unknown>): string | null {
 }
 
 /** The biggest a stored tool definition may be, as JSON. */
-const MAX_DEFINITION_BYTES = 512 * 1024;
+const MAX_DEFINITION_BYTES = 1024 * 1024;
 const MAX_DEFINITION_DEPTH = 1500;
 
 /**
@@ -377,7 +377,7 @@ export const toolDefinitionSchema = z
     if (JSON.stringify(def).length > MAX_DEFINITION_BYTES) {
       ctx.addIssue({
         code: "custom",
-        message: "the tool definition is larger than 512 KB",
+        message: "the tool definition is larger than 1 MB",
       });
       return;
     }
