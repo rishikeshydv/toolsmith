@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { parseDocument } from "yaml";
 import {
+  findNul,
   toolDefinitionSchema,
   type ToolDefinition,
 } from "../../shared/tool-definition";
@@ -45,18 +46,50 @@ function parseText(content: string): unknown {
     const where = pos ? `line ${pos.line}, column ${pos.col}` : "document";
     throw invalid(err.message.split("\n")[0] ?? "could not parse", where);
   }
-  return doc.toJS();
+  let value: unknown;
+  try {
+    value = doc.toJS();
+  } catch (e) {
+    // YAML "alias bombs" expand a few lines into gigabytes; the parser refuses.
+    throw invalid(
+      e instanceof Error && /alias/i.test(e.message)
+        ? "too many YAML aliases (anchors reused too many times)"
+        : "could not read the document",
+      "document",
+    );
+  }
+  const nul = findNul(value);
+  if (nul !== null) {
+    throw invalid(
+      "contains a NUL character (\\u0000), which cannot be stored",
+      nul || "document",
+    );
+  }
+  return value;
 }
+
+/** A $ref that points at nothing, or is not a valid pointer. The spec itself is wrong. */
+class InvalidRef extends Error {}
 
 function pointerGet(root: Json, ref: string): unknown {
   let node: unknown = root;
   for (const raw of ref.slice(2).split("/")) {
-    const key = decodeURIComponent(raw).replace(/~1/g, "/").replace(/~0/g, "~");
+    let key: string;
+    try {
+      key = decodeURIComponent(raw);
+    } catch {
+      throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
+    }
+    key = key.replace(/~1/g, "/").replace(/~0/g, "~");
     if (!isObject(node) && !Array.isArray(node)) return undefined;
     node = (node as Json)[key];
   }
   return node;
 }
+
+/** A $ref to another file or URL: valid, but not something this importer follows. */
+const EXTERNAL_REF =
+  /^(\.{0,2}\/|[a-z][a-z0-9+.-]*:|[^#\s]+\.(ya?ml|json)(#.*)?$)/i;
 
 /** Replaces internal $refs with what they point at, cutting recursion. */
 class RefResolver {
@@ -82,8 +115,14 @@ class RefResolver {
 
     const ref = node["$ref"];
     if (typeof ref === "string") {
+      if (!ref.startsWith("#")) {
+        if (EXTERNAL_REF.test(ref)) {
+          throw new SkipOperation(`external $ref is not supported: ${ref}`);
+        }
+        throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
+      }
       if (!ref.startsWith("#/")) {
-        throw new SkipOperation(`external $ref is not supported: ${ref}`);
+        throw new InvalidRef(`$ref is not a valid JSON pointer: ${ref}`);
       }
       if (stack.includes(ref)) {
         this.warnings.push(
@@ -93,7 +132,7 @@ class RefResolver {
       }
       const target = pointerGet(this.root, ref);
       if (target === undefined) {
-        throw new SkipOperation(`$ref points at nothing: ${ref}`);
+        throw new InvalidRef(`$ref points at nothing: ${ref}`);
       }
       const siblings = Object.fromEntries(
         Object.entries(node).filter(([key]) => key !== "$ref"),
@@ -112,12 +151,38 @@ class RefResolver {
   }
 }
 
-/** Turns OpenAPI 3.0 schema quirks into plain JSON Schema. */
-function normalizeSchema(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(normalizeSchema);
+/** Keywords whose value is plain data (a literal), never a nested schema. */
+const DATA_KEYWORDS = new Set([
+  "enum",
+  "const",
+  "default",
+  "example",
+  "examples",
+]);
+/** Keywords whose value is a map of names to schemas; the names are not keywords. */
+const SCHEMA_MAPS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+/**
+ * Turns OpenAPI 3.0 schema quirks into plain JSON Schema.
+ * `asMap` is set for a map of names to schemas, where a key such as
+ * `nullable` is a property called "nullable", not the OpenAPI keyword.
+ */
+function normalizeSchema(node: unknown, asMap = false): unknown {
+  if (Array.isArray(node)) return node.map((n) => normalizeSchema(n));
   if (!isObject(node)) return node;
   const out: Json = {};
-  for (const [k, v] of Object.entries(node)) out[k] = normalizeSchema(v);
+  for (const [k, v] of Object.entries(node)) {
+    if (!asMap && DATA_KEYWORDS.has(k)) out[k] = v;
+    else if (!asMap && SCHEMA_MAPS.has(k)) out[k] = normalizeSchema(v, true);
+    else out[k] = normalizeSchema(v);
+  }
+  if (asMap) return out;
 
   // 3.0 uses booleans for exclusiveMinimum/Maximum; JSON Schema wants numbers.
   for (const [flag, bound] of [
@@ -287,9 +352,30 @@ export function parseOpenApi(content: string): ParsedImport {
       } catch (e) {
         if (e instanceof SkipOperation) {
           skipped.push({ item: label, reason: e.message });
+        } else if (e instanceof InvalidRef) {
+          // The spec points at something that is not there: the document is
+          // wrong, so the whole import fails and nothing is saved.
+          throw invalid(e.message, `paths.${path}.${method}`);
         } else {
           throw e;
         }
+      }
+    }
+
+    // OpenAPI 3.2 adds a QUERY method and custom methods. Report them instead of dropping them.
+    if (rawItem["query"] !== undefined) {
+      skipped.push({
+        item: `QUERY ${path}`,
+        reason: "the OpenAPI 3.2 QUERY method is not supported yet",
+      });
+    }
+    if (isObject(rawItem["additionalOperations"])) {
+      for (const name of Object.keys(rawItem["additionalOperations"])) {
+        skipped.push({
+          item: `${name.toUpperCase()} ${path}`,
+          reason:
+            "custom HTTP methods (additionalOperations) are not supported yet",
+        });
       }
     }
   }

@@ -1,4 +1,4 @@
-import { Ajv } from "ajv";
+import Ajv2020 from "ajv/dist/2020.js";
 import { z } from "zod";
 
 /** Execution types a tool can have. More arrive in later milestones. */
@@ -12,7 +12,67 @@ export const EXECUTION_TYPES = ["rest", "python"] as const;
  */
 const AUTH_REF_PATTERN = /^secret:[a-z0-9][a-z0-9_-]{0,63}$/;
 
-const ajv = new Ajv({ strict: false });
+// JSON Schema 2020-12, the dialect models and MCP clients expect (it is also
+// what makes `prefixItems`, used for fixed-length tuples, mean something).
+const ajv = new Ajv2020({ strict: false });
+
+/** Finds a `pattern` that is not a valid regular expression, anywhere in a schema. */
+function findBadPattern(
+  node: unknown,
+  at: string,
+): { path: string; pattern: string } | null {
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      const hit = findBadPattern(node[i], `${at}[${i}]`);
+      if (hit) return hit;
+    }
+  } else if (typeof node === "object" && node !== null) {
+    for (const [key, value] of Object.entries(node)) {
+      const here = at ? `${at}.${key}` : key;
+      if (key === "pattern" && typeof value === "string") {
+        try {
+          new RegExp(value, "u");
+        } catch {
+          return { path: here, pattern: value };
+        }
+      } else if (
+        key === "patternProperties" &&
+        typeof value === "object" &&
+        value !== null
+      ) {
+        for (const p of Object.keys(value)) {
+          try {
+            new RegExp(p, "u");
+          } catch {
+            return { path: `${here}.${p}`, pattern: p };
+          }
+        }
+      }
+      const hit = findBadPattern(value, here);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/** Where the first NUL character (U+0000) is, as a dotted path, or null. Databases cannot store it. */
+export function findNul(node: unknown, at = ""): string | null {
+  if (typeof node === "string") return node.includes("\u0000") ? at : null;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      const hit = findNul(node[i], `${at}[${i}]`);
+      if (hit !== null) return hit;
+    }
+  } else if (typeof node === "object" && node !== null) {
+    for (const [key, value] of Object.entries(node)) {
+      const here = at ? `${at}.${key}` : key;
+      if (key.includes("\u0000")) return here;
+      const hit = findNul(value, here);
+      if (hit !== null) return hit;
+    }
+  }
+  return null;
+}
 
 const inputSchema = z
   .record(z.string(), z.unknown())
@@ -28,6 +88,14 @@ const inputSchema = z
       ctx.addIssue({
         code: "custom",
         message: `inputSchema is not valid JSON Schema: ${ajv.errorsText(ajv.errors)}`,
+      });
+      return;
+    }
+    const bad = findBadPattern(schema, "");
+    if (bad) {
+      ctx.addIssue({
+        code: "custom",
+        message: `inputSchema has a pattern that is not a valid regular expression at ${bad.path}`,
       });
     }
   });
@@ -70,30 +138,41 @@ const sourceSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-export const toolDefinitionSchema = z.object({
-  name: z
-    .string()
-    .regex(
-      /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/,
-      "name must start with a letter and use only letters, digits, '_' or '-' (max 64 characters)",
-    ),
-  description: z
-    .string()
-    .trim()
-    .min(1, "description is required")
-    .max(1024, "description must be at most 1024 characters"),
-  inputSchema,
-  executionType: z.enum(EXECUTION_TYPES, {
-    error: `executionType must be one of: ${EXECUTION_TYPES.join(", ")}`,
-  }),
-  authRef: z
-    .string()
-    .regex(
-      AUTH_REF_PATTERN,
-      "authRef must be a vault reference like 'secret:my-key', never a credential",
-    )
-    .nullable(),
-  source: sourceSchema.optional(),
-});
+export const toolDefinitionSchema = z
+  .object({
+    name: z
+      .string()
+      .regex(
+        /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/,
+        "name must start with a letter and use only letters, digits, '_' or '-' (max 64 characters)",
+      ),
+    description: z
+      .string()
+      .trim()
+      .min(1, "description is required")
+      .max(1024, "description must be at most 1024 characters"),
+    inputSchema,
+    executionType: z.enum(EXECUTION_TYPES, {
+      error: `executionType must be one of: ${EXECUTION_TYPES.join(", ")}`,
+    }),
+    authRef: z
+      .string()
+      .regex(
+        AUTH_REF_PATTERN,
+        "authRef must be a vault reference like 'secret:my-key', never a credential",
+      )
+      .nullable(),
+    source: sourceSchema.optional(),
+  })
+  .superRefine((def, ctx) => {
+    const hit = findNul(def);
+    if (hit !== null) {
+      ctx.addIssue({
+        code: "custom",
+        path: hit === "" ? [] : hit.split("."),
+        message: "contains a NUL character (U+0000), which cannot be stored",
+      });
+    }
+  });
 
 export type ToolDefinition = z.infer<typeof toolDefinitionSchema>;

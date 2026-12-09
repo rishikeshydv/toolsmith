@@ -124,24 +124,84 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
     return None
 
 
-def _nested_functions(
-        statements: Sequence[ast.stmt]) -> list[_FunctionNode]:
-    """Finds functions inside top-level if/try/with blocks."""
-    found: list[_FunctionNode] = []
+_BLOCKS = (
+    ast.If, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While,
+    ast.Try, ast.TryStar, ast.Match)
+
+_WHY_SKIPPED = {
+    'class': ('methods are not imported; only top-level functions become '
+              'tools'),
+    'function': ('defined inside another function; only top-level functions '
+                 'become tools'),
+    'block': ('defined inside an if, try, with, loop or match block; only '
+              'plain top-level functions are imported'),
+}
+
+
+def _child_blocks(node: ast.stmt) -> list[list[ast.stmt]]:
+    """Returns every list of statements nested directly inside a block."""
+    blocks: list[list[ast.stmt]] = []
+    for field in ('body', 'orelse', 'finalbody'):
+        value = getattr(node, field, None)
+        if isinstance(value, list):
+            blocks.append(value)
+    for handler in getattr(node, 'handlers', []):
+        blocks.append(handler.body)
+    for case in getattr(node, 'cases', []):
+        blocks.append(case.body)
+    return blocks
+
+
+def _unscanned_functions(
+        statements: Sequence[ast.stmt],
+        path: str,
+        prefix: str = '',
+        context: str = 'module',
+) -> list[Skipped]:
+    """Lists every function that is not a plain top-level function.
+
+    Each one is reported with the reason it was not considered, so nothing is
+    dropped silently: methods (including those of nested classes), functions
+    nested in other functions, and functions inside conditional blocks.
+
+    Args:
+        statements: The statements of the current scope.
+        path: File path, used in the item label.
+        prefix: Qualified name of the enclosing class or function.
+        context: One of 'module', 'class', 'function' or 'block'.
+
+    Returns:
+        The skipped items for this scope and everything inside it.
+    """
+    out: list[Skipped] = []
     for node in statements:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found.append(node)
-        elif isinstance(node, (ast.If, ast.With, ast.AsyncWith, ast.For,
-                               ast.While)):
-            found.extend(_nested_functions(node.body))
-            found.extend(_nested_functions(getattr(node, 'orelse', [])))
-        elif isinstance(node, ast.Try):
-            found.extend(_nested_functions(node.body))
-            for handler in node.handlers:
-                found.extend(_nested_functions(handler.body))
-            found.extend(_nested_functions(node.orelse))
-            found.extend(_nested_functions(node.finalbody))
-    return found
+            name = prefix + node.name
+            if context != 'module':
+                out.append(Skipped(f'{path}::{name}', _WHY_SKIPPED[context]))
+            out.extend(_unscanned_functions(
+                node.body, path, f'{name}.', 'function'))
+        elif isinstance(node, ast.ClassDef):
+            out.extend(_unscanned_functions(
+                node.body, path, f'{prefix}{node.name}.', 'class'))
+        elif isinstance(node, _BLOCKS):
+            # A block at module level makes its functions "conditional".
+            inner = 'block' if context in ('module', 'block') else context
+            for block in _child_blocks(node):
+                out.extend(_unscanned_functions(block, path, prefix, inner))
+    return out
+
+
+def _find_nul(value: object) -> bool:
+    """Returns True if any string inside a JSON-like value holds a NUL."""
+    if isinstance(value, str):
+        return '\x00' in value
+    if isinstance(value, dict):
+        return any(
+            _find_nul(k) or _find_nul(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_find_nul(v) for v in value)
+    return False
 
 
 def _describe(
@@ -262,6 +322,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     skipped: list[Skipped] = []
     warnings: list[str] = []
     used_names: dict[str, str] = {}
+    nul_issues: list[SourceIssue] = []
 
     for file, tree in trees:
         exported = _exported_names(tree)
@@ -270,24 +331,9 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             n.name: i for i, n in enumerate(tree.body)
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
+        skipped.extend(_unscanned_functions(tree.body, file.path))
+
         for index, node in enumerate(tree.body):
-            if isinstance(node, ast.ClassDef):
-                for member in node.body:
-                    if isinstance(member,
-                                  (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        skipped.append(Skipped(
-                            f'{file.path}::{node.name}.{member.name}',
-                            'methods are not imported; only top-level '
-                            'functions become tools'))
-                continue
-            if isinstance(node, (ast.If, ast.With, ast.AsyncWith, ast.For,
-                                 ast.While, ast.Try)):
-                for inner in _nested_functions([node]):
-                    skipped.append(Skipped(
-                        f'{file.path}::{inner.name}',
-                        'defined inside an if, try, with or loop block; '
-                        'only plain top-level functions are imported'))
-                continue
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
 
@@ -311,11 +357,21 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     f'{used_names[node.name]}'))
             else:
                 try:
-                    definitions.append(
-                        _build_definition(node, file.path, warnings))
+                    definition = _build_definition(node, file.path, warnings)
                 except ValueError as e:
                     skipped.append(Skipped(item, str(e)))
-                else:
-                    used_names[node.name] = item
+                    continue
+                if _find_nul(definition):
+                    # A NUL character cannot be stored, so the source is
+                    # rejected as a whole, with the place to fix.
+                    nul_issues.append(SourceIssue(
+                        file.path, node.lineno, node.col_offset + 1,
+                        f'{node.name}: the docstring or a default contains '
+                        'a NUL character (\\x00), which cannot be stored'))
+                    continue
+                definitions.append(definition)
+                used_names[node.name] = item
 
+    if nul_issues:
+        raise SourceError(nul_issues)
     return Analysis(definitions, skipped, warnings)

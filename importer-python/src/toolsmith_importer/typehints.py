@@ -14,6 +14,9 @@ _SCALARS: dict[str, dict[str, Any]] = {
     'int': {'type': 'integer'},
     'float': {'type': 'number'},
     'str': {'type': 'string'},
+    # Bytes travel as base64 text; the caller encodes, the tool decodes.
+    'bytes': {'type': 'string', 'contentEncoding': 'base64'},
+    'bytearray': {'type': 'string', 'contentEncoding': 'base64'},
     'bool': {'type': 'boolean'},
     'Any': {},
     'object': {},
@@ -161,7 +164,9 @@ def literal_default(node: ast.expr) -> tuple[bool, Any]:
     """
     try:
         value = ast.literal_eval(node)
-        json.dumps(value)
+        # allow_nan=False: a literal like 1e999 reads as infinity, which JSON
+        # cannot carry, so it is treated as "not a plain literal".
+        json.dumps(value, allow_nan=False)
     except (ValueError, TypeError, SyntaxError, RecursionError):
         return False, None
     return True, value

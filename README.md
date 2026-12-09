@@ -76,7 +76,7 @@ On a server's page, use **Import tools**, or call the API. Every import is all-o
 | `POST /api/v1/servers/{id}/imports/python` | `{"files": [{"path": "utils.py", "content": "..."}]}` | Public, typed top-level functions become tools. Code is read with `ast` and never run |
 | `POST /api/v1/servers/{id}/imports/python-repo` | `{"url": "https://github.com/owner/repo", "path": "src/"}` | Public GitHub repos only; `path` is an optional folder. Point it at your source folder, otherwise a `tests/` folder becomes tools too |
 
-A Python function becomes a tool when it is a public top-level function (no leading underscore, or listed in `__all__`) and **every parameter has a type hint** that maps to JSON Schema (`int`, `float`, `str`, `bool`, lists, dicts with string keys, `X | None`, `Literal`, dates, paths). Methods, `*args`/`**kwargs`, `bytes` and user-defined classes are skipped, each with its reason in the report. Parameter descriptions come from a Google-style `Args:` section.
+A Python function becomes a tool when it is a public top-level function (no leading underscore, or listed in `__all__`) and **every parameter has a type hint** that maps to JSON Schema (`int`, `float`, `str`, `bool`, lists, dicts with string keys, `X | None`, `Literal`, dates, paths). Methods, `*args`/`**kwargs`, `Callable` and user-defined classes are skipped (`bytes` is accepted as base64 text), each with its reason in the report. Parameter descriptions come from a Google-style `Args:` section.
 
 An OpenAPI tool's input is its path and query parameters plus the request body under `body`. Header and cookie parameters are not exposed, and upstream authentication is not imported (see M3).
 

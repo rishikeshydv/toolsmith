@@ -22,6 +22,8 @@ MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 MAX_UNPACKED_BYTES = 200 * 1024 * 1024
 MAX_FILES = 200
 MAX_FILE_BYTES = 1024 * 1024
+# All Python source in one import, whether uploaded or read from a repository.
+MAX_TOTAL_BYTES = 10 * 1024 * 1024
 TIMEOUT_SECONDS = 20
 _SKIPPED_DIRS = frozenset({
     '.git', '.github', '.venv', 'venv', 'env', 'node_modules',
@@ -113,6 +115,7 @@ def read_python_files(
         prefix += '/'  # So "src" does not also match "src2/".
     files: list[analyzer.SourceFile] = []
     declared = 0
+    total = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
             for member in tar:
@@ -142,6 +145,11 @@ def read_python_files(
                 except UnicodeDecodeError as e:
                     raise RepoError(
                         f"{'/'.join(parts)} is not valid UTF-8 text") from e
+                total += member.size
+                if total > MAX_TOTAL_BYTES:
+                    raise RepoError(
+                        'the Python files add up to more than 10 MB; point '
+                        'at a sub-folder with "path"')
                 files.append(analyzer.SourceFile('/'.join(parts), text))
     except (tarfile.TarError, EOFError, OSError) as e:
         raise RepoError(f'the archive could not be read: {e}') from e
