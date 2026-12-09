@@ -368,10 +368,14 @@ let droppedSkipped = 0;
 const MAX_WARNINGS = 1000;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */
-function capReport<T>(list: T[], max: number, more: (n: number) => T): T[] {
-  return list.length <= max
-    ? list
-    : [...list.slice(0, max), more(list.length - max)];
+function capReport<T>(
+  list: T[],
+  max: number,
+  more: (n: number) => T,
+  alreadyDropped = 0,
+): T[] {
+  const extra = Math.max(0, list.length - max) + alreadyDropped;
+  return extra === 0 ? list : [...list.slice(0, max), more(extra)];
 }
 
 /** Keeps a path label short, so building it never costs more than a few bytes. */
@@ -875,7 +879,7 @@ function parseOpenApiWithin(content: string): ParsedImport {
       throw invalid("parameters must be a list", `paths.${path}.parameters`);
     }
 
-    const reportedBefore = definitions.length + skipped.length;
+    const reportedBefore = definitions.length + skipped.length + droppedSkipped;
     for (const method of METHODS) {
       const operation = rawItem[method];
       if (operation === undefined) continue;
@@ -1059,10 +1063,8 @@ function parseOpenApiWithin(content: string): ParsedImport {
         reason: short(s.reason, 300),
       })),
       MAX_SKIPPED,
-      (n) => ({
-        item: "more",
-        reason: `and ${n + droppedSkipped} more skipped items`,
-      }),
+      (n) => ({ item: "more", reason: `and ${n} more skipped items` }),
+      droppedSkipped,
     ),
     warnings: capReport(
       warnings.map((w) => short(w, 300)),

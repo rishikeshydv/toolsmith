@@ -357,7 +357,7 @@ export async function importTools(
       .innerJoin(tools, eq(tools.id, toolVersions.toolId))
       .where(eq(tools.serverId, serverId));
     const incoming = parsed.definitions.reduce(
-      (total, d) => total + JSON.stringify(d).length,
+      (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
       0,
     );
     const [rows] = await tx

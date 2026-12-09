@@ -7,6 +7,9 @@ import { parseOpenApi } from "./openapi";
  * `scripts/build-import-worker.mjs` into `openapi-worker-source.ts`; do not
  * import this file from the app.
  */
+// A child whose parent has gone away (even by SIGKILL) ends too.
+process.on("disconnect", () => process.exit(0));
+
 let served = 0;
 /** After this many imports the child retires and a fresh one takes over. */
 const RETIRE_AFTER = 20;

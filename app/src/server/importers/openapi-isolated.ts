@@ -40,7 +40,8 @@ const pool = new ProcessPool<{ content: string }, Answer>({
   size: 2,
   memoryMb: MEMORY_LIMIT_MB,
   maxPerOwner: 2,
-  maxQueue: 16,
+  maxQueue: 32,
+  maxWaitMs: 30_000,
 });
 
 /**
@@ -66,6 +67,13 @@ export async function parseOpenApiIsolated(
       );
     }
     throw e;
+  }
+  if (outcome.kind === "expired") {
+    throw new AppError(
+      502,
+      "busy",
+      "too many imports are waiting; try again shortly",
+    );
   }
   if (outcome.kind === "timeout") {
     throw new AppError(

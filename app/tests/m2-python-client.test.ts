@@ -143,4 +143,23 @@ describe("M2 Python importer client", () => {
       path: "src",
     });
   });
+
+  test("test_M2_D3_one_user_gets_one_python_import_at_a_time", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await gate;
+        return new Response(JSON.stringify(goodReply));
+      }),
+    );
+    const first = analyzePython(files, "same-user");
+    await expect(analyzePython(files, "same-user")).rejects.toMatchObject({
+      code: "busy",
+    });
+    release();
+    await first;
+    await expect(analyzePython(files, "same-user")).resolves.toBeDefined();
+  });
 });

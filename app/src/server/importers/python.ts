@@ -39,9 +39,39 @@ const unavailable = (detail: string) =>
  * The service reads the code with `ast` and never runs it. Its answer is
  * checked against the app's own tool rules before anything is saved.
  */
+/** Python analysis runs in one shared service, so each user gets one at a time and only a few run together. */
+const MAX_PYTHON_PER_USER = 1;
+const MAX_PYTHON_TOTAL = 3;
+const pythonRunning = new Map<string, number>();
+let pythonTotal = 0;
+
 export async function analyzePython(
   source: PythonSource,
+  owner = "anonymous",
 ): Promise<ParsedImport> {
+  if (
+    (pythonRunning.get(owner) ?? 0) >= MAX_PYTHON_PER_USER ||
+    pythonTotal >= MAX_PYTHON_TOTAL
+  ) {
+    throw new AppError(
+      502,
+      "busy",
+      "too many Python imports are running; wait for yours to finish and try again",
+    );
+  }
+  pythonRunning.set(owner, (pythonRunning.get(owner) ?? 0) + 1);
+  pythonTotal += 1;
+  try {
+    return await analyzePythonNow(source);
+  } finally {
+    pythonTotal -= 1;
+    const left = (pythonRunning.get(owner) ?? 1) - 1;
+    if (left <= 0) pythonRunning.delete(owner);
+    else pythonRunning.set(owner, left);
+  }
+}
+
+async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
   const base = process.env["IMPORTER_URL"] ?? "http://localhost:8081";
   const token = process.env["IMPORTER_TOKEN"];
   const [endpoint, payload] =

@@ -21,6 +21,7 @@ describe("process pool", () => {
       memoryMb: 64,
       maxPerOwner: 4,
       maxQueue: 8,
+      maxWaitMs: 30_000,
     });
     const outcome = await pool.run("a", {}, 20_000);
     expect(outcome.kind).toBe("crashed");
@@ -36,6 +37,7 @@ describe("process pool", () => {
       memoryMb: 128,
       maxPerOwner: 4,
       maxQueue: 8,
+      maxWaitMs: 30_000,
     });
     const started = Date.now();
     const outcome = await pool.run("a", {}, 300);
@@ -53,6 +55,7 @@ describe("process pool", () => {
       memoryMb: 128,
       maxPerOwner: 4,
       maxQueue: 8,
+      maxWaitMs: 30_000,
     });
     expect(await pool.run("a", { n: 1, retire: true }, 10_000)).toEqual({
       kind: "ok",
@@ -71,6 +74,7 @@ describe("process pool", () => {
       memoryMb: 128,
       maxPerOwner: 2,
       maxQueue: 8,
+      maxWaitMs: 30_000,
     });
     const first = [pool.run("greedy", {}, 400), pool.run("greedy", {}, 400)];
     await expect(pool.run("greedy", {}, 400)).rejects.toBeInstanceOf(
@@ -79,5 +83,52 @@ describe("process pool", () => {
     // Another caller still gets in.
     const other = pool.run("polite", {}, 400);
     await Promise.all([...first, other]);
+  }, 20_000);
+
+  test("test_M3_isolation_a_child_source_over_128_kb_can_start", async () => {
+    // Some systems refuse one command-line argument over 128 KB.
+    const padding = `// ${"x".repeat(400_000)}\n`;
+    const pool = new ProcessPool<{ n: number }, { n: number }>({
+      source: padding + ECHO,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 8,
+      maxWaitMs: 30_000,
+    });
+    expect(await pool.run("a", { n: 7 }, 10_000)).toEqual({
+      kind: "ok",
+      value: { n: 7 },
+    });
+  });
+
+  test("test_M3_isolation_a_job_that_waits_too_long_is_refused_not_run", async () => {
+    const pool = new ProcessPool<unknown, unknown>({
+      source: HANG,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 8,
+      maxWaitMs: 100,
+    });
+    const first = pool.run("a", {}, 600);
+    const second = pool.run("b", {}, 600);
+    expect((await first).kind).toBe("timeout");
+    expect((await second).kind).toBe("expired");
+  }, 20_000);
+
+  test("test_M3_isolation_a_child_that_died_while_idle_is_not_given_the_next_job", async () => {
+    const DIE_AFTER_ANSWER = `process.on("message", ({ id, request }) => { process.send({ id, response: request }); setTimeout(() => process.exit(1), 50); });`;
+    const pool = new ProcessPool<{ n: number }, { n: number }>({
+      source: DIE_AFTER_ANSWER,
+      size: 1,
+      memoryMb: 128,
+      maxPerOwner: 4,
+      maxQueue: 8,
+      maxWaitMs: 30_000,
+    });
+    expect((await pool.run("a", { n: 1 }, 10_000)).kind).toBe("ok");
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await pool.run("a", { n: 2 }, 10_000)).kind).toBe("ok");
   }, 20_000);
 });

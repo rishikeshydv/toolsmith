@@ -31,7 +31,10 @@ export async function POST(
         })),
       );
     }
-    const analysis = await analyzePython({ files: parsed.data.files });
+    const analysis = await analyzePython(
+      { files: parsed.data.files },
+      caller.userId,
+    );
     return importTools(db, caller, serverId, analysis);
   });
 }
