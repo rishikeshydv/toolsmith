@@ -664,3 +664,17 @@ The verified M2 carries these limits, each decided and written down above (and e
 - A heavy honest user ranks behind strangers after a flood, by design.
 
 Non-blocking notes from this verification, not changed: errors in a script such as Chinese can reach about 56 KB (the caps count characters, not bytes; a fixed ceiling, not growing with the upload); a shortened path can split an emoji in half (valid JSON, but a Python client printing it raises a `UnicodeEncodeError`); the OpenAPI success report (a 200) is not cleaned (500-character cap does not apply), as is the Python one; the import panel shows the `and N more` line as `: and 170 more` (a stray colon, cosmetic).
+
+## M6 (verification M6-8): a limit on the number of files, instead of a fourth data structure
+
+The eighth independent verification of M6 confirmed the F24 fix (120,000 files at the end of their own 144-level chains: 441 ms and 335 MB in the pure function, 2 s over HTTP, no 500) and found no regression (53 of 53 result lines of the 44 import forms identical to attempt 7; all 25 plugin layouts identical; M6-D1 to D4 unchanged: 506 credential-echo cases with no leak, 5,554 files and the Docker image scanned, all eight checks both ways). It found three more ways that **the number of files** (not their bytes) can be pushed until the app is blocked or answers 500, each a different structure:
+
+- **F25** a file that calls `os.walk` at each of 140 levels of one folder chain, plus 120,000 files at the bottom: score 8.4 s, export 12.6 s (each walker re-scans its whole range of the sorted paths).
+- **F26** the export of many used files: `zipSync` runs on the app's single thread and grows faster than the file count (120,000 entries: 5.8 s; 240,000: 20.7 s).
+- **F27** file names with many dots (each dotted part is an entry of the name index): 420,000 files overflow a `Map` (500 on every request).
+
+All three need hundreds of thousands of files, and **the product never limited how many files a server may hold, only their bytes** (100 MB, 1 MB per file). Every earlier round of this milestone found another structure that grows with the file count. Rather than tune a fourth structure, the missing limit is added: **a server may hold at most 5,000 Python files** (`MAX_SERVER_FILES`, checked in the same transaction that stores the files; an import that would go over is refused with `server_too_large` and a message saying so, and nothing of it is kept). Real tool folders are far below that (the largest Python repositories tried in the M2 rounds have a few hundred files); a larger repository has to be imported by folder. A test stores exactly 5,000 files and shows the 5,001st import is refused with nothing kept. With at most 5,000 files, F25, F26 and F27 and every similar case are bounded (the 99 MB server of 2,600 files that the verifiers measured is within the new limit).
+
+Also from this verification: `docs/security-score.md` now says that only the nearest 24 folder levels above a used file are searched for `__init__.py` (it said "each folder", which was no longer true; DECISIONS had said the doc was updated, and the verifier correctly found it was not). Information, as documented: a plugin folder more than 24 levels down is not found by name; the `issues[].path` of a long path loses its end (the message keeps it).
+
+This limit changes the Python import of M2, which is Verified: the final gate re-verifies M2 on the final commit.

@@ -379,6 +379,13 @@ export async function listRemovedTools(
 const MAX_SERVER_BYTES = 100 * 1024 * 1024;
 const MAX_TOOLS_PER_IMPORT = 5000;
 const MAX_SERVER_TOOLS = 20_000;
+/**
+ * Python files one server may hold. Every size limit counts bytes; without a
+ * count, a server of a few hundred thousand tiny files fits in 100 MB and makes
+ * every pass over a server's files (scoring, export, replacing a file) slow
+ * and memory-hungry for everyone on the same app instance.
+ */
+export const MAX_SERVER_FILES = 5_000;
 
 export async function importTools(
   db: Db,
@@ -485,6 +492,17 @@ export async function importTools(
       })
       .from(serverFiles)
       .where(eq(serverFiles.serverId, serverId));
+    const [fileCount] = await tx
+      .select({ count: sql<number>`count(*)` })
+      .from(serverFiles)
+      .where(eq(serverFiles.serverId, serverId));
+    if (Number(fileCount?.count ?? 0) > MAX_SERVER_FILES) {
+      throw new AppError(
+        400,
+        "server_too_large",
+        `a server may hold at most ${MAX_SERVER_FILES} Python files; this import would take it over that. Import a smaller folder, or only the files your tools need`,
+      );
+    }
     // The new files are already stored in this transaction, so `heldFiles`
     // counts them; only the new definitions are still to add.
     const incoming = creatable.reduce(

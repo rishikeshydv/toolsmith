@@ -240,4 +240,31 @@ describe("M2 saving an import", () => {
     }
     expect(await files(c.server.id)).toHaveLength(2);
   }, 120_000);
+
+  test("test_M2_D3_a_server_may_hold_only_so_many_files", async () => {
+    const { MAX_SERVER_FILES } = await import("../src/server/services");
+    const c = await newServer("imp-file-count");
+    const filesOf = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => ({
+        path: `m${from + i}.py`,
+        content: "x = 1\n",
+      }));
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("only_tool", "m0.py")],
+      skipped: [],
+      warnings: [],
+      files: filesOf(0, MAX_SERVER_FILES),
+    });
+    expect(await files(c.server.id)).toHaveLength(MAX_SERVER_FILES);
+    // One more file is refused, nothing of that import is kept.
+    const err = await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("another_tool", "extra.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "extra.py", content: "x = 1\n" }],
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).code).toBe("server_too_large");
+    expect(await files(c.server.id)).toHaveLength(MAX_SERVER_FILES);
+  }, 120_000);
 });
