@@ -22,8 +22,11 @@ back to running code unconfined.
 import dataclasses
 import os
 import pathlib
+import platform
 import shutil
+import struct
 import sys
+import tempfile
 from typing import Protocol
 
 _SEATBELT = '/usr/bin/sandbox-exec'
@@ -56,10 +59,13 @@ class Command:
     Attributes:
         argv: The full command line.
         backend: Name of the backend that built it, for reporting.
+        pass_fds: File descriptors the command needs open (the seccomp
+          program); the caller closes them after starting the process.
     """
 
     argv: list[str]
     backend: str
+    pass_fds: tuple[int, ...] = ()
 
 
 class Backend(Protocol):
@@ -167,6 +173,103 @@ class SeatbeltBackend:
             backend=self.name)
 
 
+# --- A seccomp filter for the Linux box -------------------------------------
+#
+# bubblewrap separates mounts, processes, network and users, but not the
+# kernel's keyring (a per-user store that survives between processes: a tool
+# could leave data there for the next call, of anyone), and it leaves every
+# system call open. This filter makes the calls that a tool never needs, and
+# that reach shared kernel state or enlarge the kernel's attack surface, fail
+# with EPERM. It is a list of calls to refuse; everything else is allowed.
+
+_AUDIT_ARCH = {'x86_64': 0xC000003E, 'aarch64': 0xC00000B7}
+
+# System call numbers to refuse, per architecture.
+_DENIED_SYSCALLS = {
+    'x86_64': {
+        'add_key': 248, 'request_key': 249, 'keyctl': 250,
+        'unshare': 272, 'setns': 308, 'mount': 165, 'umount2': 166,
+        'pivot_root': 155, 'chroot': 161, 'swapon': 167, 'swapoff': 168,
+        'reboot': 169, 'init_module': 175, 'delete_module': 176,
+        'finit_module': 313, 'kexec_load': 246, 'kexec_file_load': 320,
+        'bpf': 321, 'perf_event_open': 298, 'userfaultfd': 323,
+        'open_by_handle_at': 304, 'process_vm_readv': 310,
+        'process_vm_writev': 311, 'ptrace': 101,
+        'io_uring_setup': 425, 'io_uring_enter': 426,
+        'io_uring_register': 427},
+    'aarch64': {
+        'add_key': 217, 'request_key': 218, 'keyctl': 219,
+        'unshare': 97, 'setns': 268, 'mount': 40, 'umount2': 39,
+        'pivot_root': 41, 'chroot': 51, 'swapon': 224, 'swapoff': 225,
+        'reboot': 142, 'init_module': 105, 'delete_module': 106,
+        'finit_module': 273, 'kexec_load': 104, 'kexec_file_load': 294,
+        'bpf': 280, 'perf_event_open': 241, 'userfaultfd': 282,
+        'open_by_handle_at': 265, 'process_vm_readv': 270,
+        'process_vm_writev': 271, 'ptrace': 117,
+        'io_uring_setup': 425, 'io_uring_enter': 426,
+        'io_uring_register': 427},
+}
+
+_BPF_LD_W_ABS = 0x20
+_BPF_JEQ_K = 0x15
+_BPF_RET_K = 0x06
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_ERRNO_EPERM = 0x00050001
+
+
+def seccomp_program(machine: str | None = None) -> bytes:
+    """Builds the filter as the classic BPF program bubblewrap expects.
+
+    Args:
+        machine: The CPU architecture name (`platform.machine()`).
+
+    Returns:
+        The program: an array of 8-byte `sock_filter` records.
+
+    Raises:
+        SandboxUnavailableError: The architecture is not one the filter
+          has numbers for, so no confinement can be promised.
+    """
+    machine = machine or platform.machine()
+    if machine == 'arm64':
+        machine = 'aarch64'
+    if machine not in _DENIED_SYSCALLS:
+        raise SandboxUnavailableError(
+            f'no system-call filter for the architecture {machine!r}; '
+            'refusing to run tool code without one')
+    numbers = sorted(set(_DENIED_SYSCALLS[machine].values()))
+
+    def ins(code: int, jt: int, jf: int, k: int) -> bytes:
+        return struct.pack('=HBBI', code, jt, jf, k)
+
+    program = [
+        # A call made through another architecture's numbers (32-bit on a
+        # 64-bit kernel) would dodge the list: refuse it.
+        ins(_BPF_LD_W_ABS, 0, 0, 4),
+        ins(_BPF_JEQ_K, 1, 0, _AUDIT_ARCH[machine]),
+        ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO_EPERM),
+        ins(_BPF_LD_W_ABS, 0, 0, 0),
+    ]
+    for index, number in enumerate(numbers):
+        remaining = len(numbers) - index - 1
+        # equal: jump over the remaining checks and the ALLOW, to the refusal
+        program.append(ins(_BPF_JEQ_K, remaining + 1, 0, number))
+    program.append(ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW))
+    program.append(ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO_EPERM))
+    return b''.join(program)
+
+
+def _seccomp_fd() -> int:
+    """Puts the filter in an anonymous file and returns its descriptor."""
+    with tempfile.TemporaryFile() as handle:
+        handle.write(seccomp_program())
+        handle.flush()
+        fd = os.dup(handle.fileno())
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.set_inheritable(fd, True)
+    return fd
+
+
 class BubblewrapBackend:
     """Linux isolation using `bwrap` with all namespaces unshared."""
 
@@ -215,12 +318,14 @@ class BubblewrapBackend:
         if deps is not None:
             argv += ['--ro-bind', deps, deps]
         argv += ['--bind', workdir, '/work', '--chdir', '/work']
+        seccomp = _seccomp_fd()
         argv += [
+            '--seccomp', str(seccomp),
             '--',
             interpreter, '-I', '-S', '-B', '-X', 'utf8',
             f'/work/{harness}',
         ]
-        return Command(argv=argv, backend=self.name)
+        return Command(argv=argv, backend=self.name, pass_fds=(seccomp,))
 
 
 def detect() -> Backend:

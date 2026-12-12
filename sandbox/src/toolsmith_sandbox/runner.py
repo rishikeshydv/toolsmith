@@ -239,14 +239,19 @@ def run(
 
         started = time.monotonic()
         # argv is built here from fixed pieces, never from caller input.
-        process = subprocess.Popen(
-            command.argv,
-            cwd=workdir,
-            env={},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True)
+        try:
+            process = subprocess.Popen(
+                command.argv,
+                cwd=workdir,
+                env={},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=command.pass_fds,
+                start_new_session=True)
+        finally:
+            for fd in command.pass_fds:
+                os.close(fd)
         out: list[bytes] = []
         err: list[bytes] = []
         cut = [False]

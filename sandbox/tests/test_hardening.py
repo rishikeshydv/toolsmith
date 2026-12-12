@@ -1,6 +1,7 @@
 """Tests for the fixes after the first M4 verification."""
 
 import pathlib
+import platform
 
 import pytest
 
@@ -131,3 +132,64 @@ def test_M4_D4_on_linux_kernel_settings_cannot_be_written() -> None:
         BACKEND)
     assert result.ok, result.error
     assert 'WROTE' not in result.result.values()
+
+
+def test_M4_D4_the_seccomp_program_is_well_formed_for_each_architecture() -> None:
+    for machine in ('x86_64', 'aarch64', 'arm64'):
+        program = isolation.seccomp_program(machine)
+        assert len(program) % 8 == 0
+        # architecture check, number load, one check per call, allow, refuse
+        count = len(program) // 8
+        assert count == 4 + len(
+            set(isolation._DENIED_SYSCALLS[
+                'aarch64' if machine == 'arm64' else machine].values())) + 2
+    with pytest.raises(isolation.SandboxUnavailableError):
+        isolation.seccomp_program('riscv64')
+
+
+def test_M4_D4_on_linux_a_key_left_in_the_kernel_keyring_is_not_found_by_the_next_call() -> None:
+    if BACKEND is None or BACKEND.name != 'bubblewrap':
+        pytest.skip('needs the Linux bubblewrap backend')
+    machine = 'aarch64' if platform.machine() in ('aarch64', 'arm64') else 'x86_64'
+    add_key = isolation._DENIED_SYSCALLS[machine]['add_key']
+    keyctl = isolation._DENIED_SYSCALLS[machine]['keyctl']
+    source = (
+        'import ctypes\n'
+        'libc = ctypes.CDLL(None, use_errno=True)\n'
+        'def put(tag: str) -> dict:\n'
+        f'    rc = libc.syscall({add_key}, b"user", tag.encode(),\n'
+        '                      b"payload", 7, -3)\n'
+        '    return {"rc": rc, "errno": ctypes.get_errno()}\n'
+        'def look() -> dict:\n'
+        f'    rc = libc.syscall({keyctl}, 1, 0)  # JOIN_SESSION_KEYRING\n'
+        '    return {"rc": rc, "errno": ctypes.get_errno()}\n')
+    for function in ('put', 'look'):
+        result = runner.run(
+            runner.RunRequest(
+                files={'tool.py': source}, file='tool.py', function=function,
+                arguments={'tag': 'x'} if function == 'put' else {},
+                timeout_seconds=10.0),
+            BACKEND)
+        assert result.ok, result.error
+        assert result.result['rc'] == -1
+        assert result.result['errno'] == 1  # EPERM
+
+
+def test_M4_D4_on_linux_ordinary_tools_still_run_with_the_filter() -> None:
+    if BACKEND is None or BACKEND.name != 'bubblewrap':
+        pytest.skip('needs the Linux bubblewrap backend')
+    source = (
+        'import json, os, subprocess, sys, threading, time\n'
+        'def run() -> dict:\n'
+        '    out = subprocess.run(["/bin/echo", "hi"], capture_output=True)\n'
+        '    t = threading.Thread(target=lambda: time.sleep(0.01))\n'
+        '    t.start(); t.join()\n'
+        '    return {"echo": out.stdout.decode().strip(), "pid": os.getpid() > 0}\n')
+    result = runner.run(
+        runner.RunRequest(
+            files={'tool.py': source}, file='tool.py', function='run',
+            arguments={}, timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok, result.error
+    assert result.result == {'echo': 'hi', 'pid': True}
+
