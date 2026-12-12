@@ -678,3 +678,12 @@ All three need hundreds of thousands of files, and **the product never limited h
 Also from this verification: `docs/security-score.md` now says that only the nearest 24 folder levels above a used file are searched for `__init__.py` (it said "each folder", which was no longer true; DECISIONS had said the doc was updated, and the verifier correctly found it was not). Information, as documented: a plugin folder more than 24 levels down is not found by name; the `issues[].path` of a long path loses its end (the message keeps it).
 
 This limit changes the Python import of M2, which is Verified: the final gate re-verifies M2 on the final commit.
+
+## M6 (verification M6-9): copying a tool also obeys the server limits
+
+The ninth independent verification passed everything inside the new 5,000-file limit (F25, F26, F27 shapes at 5,000 files: at most 0.7 s per score, export or changed-file request, worst case a 95 MB server: export 2.1 to 2.3 s, score 1.2 to 1.4 s, no 500; imports stop at exactly 5,000 also with nine concurrent imports and with replacements; M6-D1 to D4 and the walkthrough unchanged; `make test` green) and found:
+
+- **F28 (blocking)** `copyTool` stored the source file in its own transaction and checked neither the file count, the bytes nor the tool count, and did not take the server lock. 24 servers of 5,000 files, copied tool by tool onto one target, reached 120,141 files in 9.6 minutes (and about 180 MB on another), bringing F25's slowdown back (score 7 s, export 12 s). Fix: the three limits (files, tools, bytes) are now one helper, `assertServerWithinLimits`, that every way of adding files or tools calls inside its transaction after the server row is locked. `importTools` and `copyTool` use it (a search of `app/src` shows these are the only inserts into `serverFiles`); the copy is refused with `server_too_large` and nothing is kept. Test `test_M2_D3_copying_a_tool_cannot_pass_the_file_limit`. The messages say "change" instead of "import" for that reason.
+- **F29 (documentation)** the 24-level cap also applies to a folder named in a string, and `scandir` and any `**` also count as looking in folders; `docs/security-score.md` now says so.
+
+Not checked by the verifier: real Postgres (the lock was read in the code, tests use PGlite).

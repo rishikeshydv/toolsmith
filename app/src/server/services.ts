@@ -387,6 +387,65 @@ const MAX_SERVER_TOOLS = 20_000;
  */
 export const MAX_SERVER_FILES = 5_000;
 
+/**
+ * The size limits of one server: files, tools, and bytes of definitions plus
+ * files. Every way of adding files or tools to a server calls this inside the
+ * transaction that adds them, after taking the server's row lock, so the
+ * checks see the result of the previous change.
+ */
+async function assertServerWithinLimits(
+  tx: Db,
+  serverId: string,
+  incoming: { incomingBytes: number; incomingTools: number },
+): Promise<void> {
+  // Reading a server's tool list builds one answer from all its definitions,
+  // history included, so they count too.
+  const [held] = await tx
+    .select({
+      bytes: sql<number>`coalesce(sum(octet_length(${toolVersions.definition}::text)), 0)`,
+    })
+    .from(toolVersions)
+    .innerJoin(tools, eq(tools.id, toolVersions.toolId))
+    .where(eq(tools.serverId, serverId));
+  const [heldFiles] = await tx
+    .select({
+      bytes: sql<number>`coalesce(sum(octet_length(${serverFiles.content})), 0)`,
+      count: sql<number>`count(*)`,
+    })
+    .from(serverFiles)
+    .where(eq(serverFiles.serverId, serverId));
+  if (Number(heldFiles?.count ?? 0) > MAX_SERVER_FILES) {
+    throw new AppError(
+      400,
+      "server_too_large",
+      `a server may hold at most ${MAX_SERVER_FILES} Python files; this change would take it over that. Import a smaller folder, or only the files your tools need`,
+    );
+  }
+  const [rows] = await tx
+    .select({ count: sql<number>`count(*)` })
+    .from(tools)
+    .where(eq(tools.serverId, serverId));
+  if (Number(rows?.count ?? 0) + incoming.incomingTools > MAX_SERVER_TOOLS) {
+    throw new AppError(
+      400,
+      "server_too_large",
+      `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
+    );
+  }
+  if (
+    Number(held?.bytes ?? 0) +
+      Number(heldFiles?.bytes ?? 0) +
+      incoming.incomingBytes >
+    MAX_SERVER_BYTES
+  ) {
+    throw new AppError(
+      400,
+      "server_too_large",
+      "this change would take the server over 100 MB of tool definitions and files; remove tools or import fewer",
+    );
+  }
+}
+
 export async function importTools(
   db: Db,
   caller: Caller,
@@ -477,62 +536,16 @@ export async function importTools(
       }
     }
 
-    // A server may hold only so much in tool definitions, history included:
-    // reading its tool list builds one answer from all of them.
-    const [held] = await tx
-      .select({
-        bytes: sql<number>`coalesce(sum(octet_length(${toolVersions.definition}::text)), 0)`,
-      })
-      .from(toolVersions)
-      .innerJoin(tools, eq(tools.id, toolVersions.toolId))
-      .where(eq(tools.serverId, serverId));
-    const [heldFiles] = await tx
-      .select({
-        bytes: sql<number>`coalesce(sum(octet_length(${serverFiles.content})), 0)`,
-      })
-      .from(serverFiles)
-      .where(eq(serverFiles.serverId, serverId));
-    const [fileCount] = await tx
-      .select({ count: sql<number>`count(*)` })
-      .from(serverFiles)
-      .where(eq(serverFiles.serverId, serverId));
-    if (Number(fileCount?.count ?? 0) > MAX_SERVER_FILES) {
-      throw new AppError(
-        400,
-        "server_too_large",
-        `a server may hold at most ${MAX_SERVER_FILES} Python files; this import would take it over that. Import a smaller folder, or only the files your tools need`,
-      );
-    }
-    // The new files are already stored in this transaction, so `heldFiles`
-    // counts them; only the new definitions are still to add.
+    // The new files are already stored in this transaction; only the new
+    // definitions are still to add.
     const incoming = creatable.reduce(
       (total, d) => total + Buffer.byteLength(JSON.stringify(d)),
       0,
     );
-    const [rows] = await tx
-      .select({ count: sql<number>`count(*)` })
-      .from(tools)
-      .where(eq(tools.serverId, serverId));
-    if (
-      Number(rows?.count ?? 0) + parsed.definitions.length >
-      MAX_SERVER_TOOLS
-    ) {
-      throw new AppError(
-        400,
-        "server_too_large",
-        `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
-      );
-    }
-    if (
-      Number(held?.bytes ?? 0) + Number(heldFiles?.bytes ?? 0) + incoming >
-      MAX_SERVER_BYTES
-    ) {
-      throw new AppError(
-        400,
-        "server_too_large",
-        "this import would take the server over 100 MB of tool definitions and files; remove tools or import fewer",
-      );
-    }
+    await assertServerWithinLimits(tx, serverId, {
+      incomingBytes: incoming,
+      incomingTools: parsed.definitions.length,
+    });
 
     const report: ImportReport = {
       created: [],
@@ -691,6 +704,12 @@ export async function copyTool(
   });
 
   return db.transaction(async (tx) => {
+    // Changes to one server take turns (importTools does the same).
+    await tx
+      .select({ id: servers.id })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .for("update");
     if (definition.source?.kind === "python") {
       const file = definition.source.file;
       const [from] = await tx
@@ -726,7 +745,13 @@ export async function copyTool(
         }
       }
     }
-    return insertNewTool(tx, caller, target, definition);
+    const copied = await insertNewTool(tx, caller, target, definition);
+    // The copy and its file are already stored in this transaction.
+    await assertServerWithinLimits(tx, serverId, {
+      incomingBytes: 0,
+      incomingTools: 0,
+    });
+    return copied;
   });
 }
 

@@ -267,4 +267,37 @@ describe("M2 saving an import", () => {
     expect((err as AppError).code).toBe("server_too_large");
     expect(await files(c.server.id)).toHaveLength(MAX_SERVER_FILES);
   }, 120_000);
+
+  test("test_M2_D3_copying_a_tool_cannot_pass_the_file_limit", async () => {
+    const { MAX_SERVER_FILES, copyTool } =
+      await import("../src/server/services");
+    const c = await newServer("imp-copy-limit");
+    const other = await createServer(env.db, c.caller, c.workspaceId, {
+      name: "Source",
+    });
+    await importTools(env.db, c.caller, other.id, {
+      definitions: [pyTool("lib_tool", "lib.py")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "lib.py", content: "x = 1\n" }],
+    });
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("only_tool", "t0.py")],
+      skipped: [],
+      warnings: [],
+      files: Array.from({ length: MAX_SERVER_FILES }, (_, i) => ({
+        path: `t${i}.py`,
+        content: "x = 1\n",
+      })),
+    });
+    const [source] = await listTools(env.db, c.caller, other.id);
+    const err = await copyTool(env.db, c.caller, c.server.id, {
+      fromToolId: source!.id,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).code).toBe("server_too_large");
+    // Nothing of the copy is kept: no file, no tool.
+    expect(await files(c.server.id)).toHaveLength(MAX_SERVER_FILES);
+    expect(await listTools(env.db, c.caller, c.server.id)).toHaveLength(1);
+  }, 120_000);
 });
