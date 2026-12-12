@@ -85,6 +85,15 @@ const CHILD_CPU_SECONDS = 300;
  * queue as fast as it empties, and shut everyone out, newcomers too.
  */
 const FAILURE_HALF_LIFE_MS = 10 * 60_000;
+/**
+ * A caller whose recent cost is below this counts as costing nothing, both
+ * for who goes first and for who may lose a place. It keeps one small,
+ * possibly accidental charge (a refusal near a limit on a busy machine, a
+ * second of worker time) from ranking an honest account behind newcomers,
+ * while a caller that keeps costing (timeouts, crashes, repeated refusals,
+ * long jobs) is well above it.
+ */
+const MIN_COST = 1;
 /** Time allowed for a fresh child to start, not charged to the job. */
 const START_UP_SECONDS = 1.5;
 /** Extra time for the first job of a freshly started child. */
@@ -230,13 +239,20 @@ export class ProcessPool<Q, R> {
     const waiting = this.waiting.get(owner)?.length ?? 0;
     const cost = seconds + 5 * failures;
     return (
-      (cost < 0.05 ? 0 : cost) + 2 * (this.running.get(owner) ?? 0) + waiting
+      (cost < MIN_COST ? 0 : cost) +
+      2 * (this.running.get(owner) ?? 0) +
+      waiting
     );
   }
 
-  /** Counts a failure against a caller (used for failures the pool itself cannot see). */
-  penalize(owner: string) {
-    this.punish(owner, 1);
+  /**
+   * Counts a failure against a caller (used for failures the pool itself
+   * cannot see). `weight` 1 is a timeout or crash; a smaller weight is for a
+   * refusal that can be an accident of a busy machine, so one of them is
+   * ignored and only repeated ones count (see `MIN_COST`).
+   */
+  penalize(owner: string, weight = 1) {
+    this.punish(owner, weight);
   }
 
   /**

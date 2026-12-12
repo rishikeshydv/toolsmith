@@ -488,4 +488,22 @@ describe("process pool", () => {
       Date.now = real;
     }
   }, 40_000);
+
+  test("test_M3_isolation_one_light_penalty_changes_nothing_but_repeated_ones_do", async () => {
+    const pool = workPool(100, 60_000, 1);
+    const order: string[] = [];
+    pool.penalize("once", 0.15);
+    pool.penalize("often", 0.15);
+    pool.penalize("often", 0.15);
+    pool.penalize("often", 0.15);
+    const blocker = pool.run("blocker", { ms: 400, who: "blocker" }, 10_000);
+    // "often" asks first, then "once", then a stranger.
+    const jobs = ["often", "once", "stranger"].map((who) =>
+      pool.run(who, { who }, 10_000).then((r) => (order.push(who), r)),
+    );
+    await Promise.all([blocker, ...jobs]);
+    // One light penalty is ignored (it ties with the stranger, and asked
+    // before it); three add up to more than the ignore level and go last.
+    expect(order).toEqual(["once", "stranger", "often"]);
+  }, 30_000);
 });
