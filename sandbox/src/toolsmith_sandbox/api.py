@@ -19,6 +19,7 @@ import fastapi
 import pydantic
 from fastapi import responses
 
+from toolsmith_sandbox import deps as dependencies
 from toolsmith_sandbox import isolation
 from toolsmith_sandbox import runner
 
@@ -45,8 +46,20 @@ class RunRequestIn(pydantic.BaseModel):
     file: Annotated[str, pydantic.Field(max_length=300)]
     function: Annotated[str, pydantic.Field(max_length=200)]
     arguments: dict[str, Any] = {}
+    requirements: Annotated[
+        list[str],
+        pydantic.Field(max_length=dependencies.MAX_REQUIREMENTS)] = []
     timeout_seconds: Annotated[
         float, pydantic.Field(ge=0.5, le=runner.MAX_TIMEOUT_SECONDS)] = 10.0
+
+
+class BuildRequestIn(pydantic.BaseModel):
+    """Pinned packages to prepare."""
+
+    requirements: Annotated[
+        list[str],
+        pydantic.Field(
+            min_length=1, max_length=dependencies.MAX_REQUIREMENTS)]
 
 
 def _error(
@@ -102,6 +115,15 @@ def create_app(backend: isolation.Backend | None = None) -> fastapi.FastAPI:
                                           'reason': str(e)})
         return {'status': 'ok', 'backend': chosen.name}
 
+    @app.post('/v1/build', dependencies=[fastapi.Depends(require_token)])
+    def build(request: BuildRequestIn) -> Any:
+        """Prepares the pinned packages (idempotent) and names the folder."""
+        try:
+            dependencies.ensure(request.requirements)
+            return {'depsId': dependencies.deps_id(request.requirements)}
+        except dependencies.DependencyError as e:
+            return _error(400, 'invalid_requirements', str(e))
+
     @app.post('/v1/run', dependencies=[fastapi.Depends(require_token)])
     def run_tool(request: RunRequestIn) -> Any:
         total = sum(len(f.content.encode()) for f in request.files)
@@ -122,7 +144,8 @@ def create_app(backend: isolation.Backend | None = None) -> fastapi.FastAPI:
                     file=request.file,
                     function=request.function,
                     arguments=request.arguments,
-                    timeout_seconds=request.timeout_seconds),
+                    timeout_seconds=request.timeout_seconds,
+                    requirements=tuple(request.requirements)),
                 backend)
         except runner.InvalidRequestError as e:
             return _error(400, 'invalid_input', str(e))

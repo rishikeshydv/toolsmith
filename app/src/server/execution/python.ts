@@ -61,6 +61,8 @@ export async function executePython(
   def: ToolDefinition,
   args: Record<string, unknown>,
   files: PythonFile[],
+  requirements: string[] = [],
+  owner?: string,
 ): Promise<PythonResult> {
   const source = def.source;
   if (source?.kind !== "python") {
@@ -77,7 +79,7 @@ export async function executePython(
       `the file ${source.file} is not stored on this server; import it again`,
     );
   }
-  validateArguments(def, args);
+  await validateArguments(def, args, owner);
 
   const base = process.env["SANDBOX_URL"] ?? "http://localhost:8082";
   const token = process.env["SANDBOX_TOKEN"];
@@ -94,6 +96,7 @@ export async function executePython(
         file: source.file,
         function: source.function,
         arguments: args,
+        ...(requirements.length > 0 ? { requirements } : {}),
       }),
       signal: AbortSignal.timeout(45_000),
     });
@@ -125,4 +128,54 @@ export async function executePython(
   const reply = replySchema.safeParse(json);
   if (!reply.success) throw unavailable("unexpected response shape");
   return { ...reply.data, file: source.file, function: source.function };
+}
+
+const buildReplySchema = z.object({
+  depsId: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+/**
+ * Asks the sandbox worker to prepare a folder holding exactly these pinned
+ * packages (it installs them outside the sandbox from wheels only, so no
+ * package's setup code runs) and returns its id, to pass to `executePython`.
+ */
+export async function buildDependencies(
+  requirements: string[],
+): Promise<string> {
+  const base = process.env["SANDBOX_URL"] ?? "http://localhost:8082";
+  const token = process.env["SANDBOX_TOKEN"];
+  let response: Response;
+  try {
+    response = await fetch(`${base}/v1/build`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ requirements }),
+      signal: AbortSignal.timeout(300_000),
+    });
+  } catch (e) {
+    throw unavailable(e instanceof Error ? e.message : "network error");
+  }
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    throw unavailable(`status ${response.status}, not JSON`);
+  }
+  if (!response.ok) {
+    const parsed = errorSchema.safeParse(json);
+    if (parsed.success && response.status === 400) {
+      throw new AppError(
+        400,
+        parsed.data.error.code,
+        parsed.data.error.message,
+      );
+    }
+    throw unavailable(`status ${response.status}`);
+  }
+  const reply = buildReplySchema.safeParse(json);
+  if (!reply.success) throw unavailable("unexpected response shape");
+  return reply.data.depsId;
 }

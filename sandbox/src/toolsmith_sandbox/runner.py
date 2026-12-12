@@ -15,6 +15,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from toolsmith_sandbox import deps as dependencies
 from toolsmith_sandbox import isolation
 
 HARNESS_NAME = '__toolsmith_harness__.py'
@@ -40,6 +41,9 @@ class RunRequest:
         arguments: Keyword arguments, already validated by the caller.
         timeout_seconds: Wall-clock limit for the whole call.
         memory_bytes: Memory limit (enforced on Linux).
+        requirements: Exact pins (`name==1.2.3`) of packages the tool may
+          import; they are installed outside the sandbox and mounted
+          read-only.
     """
 
     files: Mapping[str, str]
@@ -48,6 +52,7 @@ class RunRequest:
     arguments: Mapping[str, Any]
     timeout_seconds: float = 10.0
     memory_bytes: int = 512 * 1024 * 1024
+    requirements: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -192,6 +197,10 @@ def run(
         raise InvalidRequestError(
             f'not a function name: {request.function!r}')
     timeout = min(max(request.timeout_seconds, 0.5), MAX_TIMEOUT_SECONDS)
+    try:
+        deps_folder = dependencies.ensure(request.requirements)
+    except dependencies.DependencyError as e:
+        raise InvalidRequestError(str(e)) from e
 
     workdir = pathlib.Path(tempfile.mkdtemp(prefix='toolsmith-run-')).resolve()
     try:
@@ -206,6 +215,7 @@ def run(
         (workdir / 'request.json').write_text(json.dumps({
             'file': file,
             'function': request.function,
+            'deps_path': str(deps_folder) if deps_folder else None,
             'arguments': dict(request.arguments),
             'limits': {
                 'cpu_seconds': int(timeout) + 1,
@@ -217,7 +227,7 @@ def run(
         interpreter = os.path.realpath(sys.executable)
         command = chosen.wrap(
             interpreter, os.path.realpath(sys.base_prefix), HARNESS_NAME,
-            str(workdir))
+            str(workdir), str(deps_folder) if deps_folder else None)
 
         started = time.monotonic()
         # argv is built here from fixed pieces, never from caller input.

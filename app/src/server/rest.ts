@@ -87,7 +87,10 @@ export async function handle(
  * bytes, so a huge or endless body (even without a Content-Length header)
  * cannot fill the server's memory.
  */
-async function readLimited(request: Request, limit: number): Promise<string> {
+export async function readLimited(
+  request: Request,
+  limit: number,
+): Promise<string> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > limit) throw tooLarge();
   if (!request.body) return "";

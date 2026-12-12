@@ -110,9 +110,64 @@ export const servers = pgTable(
       .notNull()
       .references(() => organization.id, { onDelete: "cascade" }),
     name: text("name").notNull(),
+    /** The published version that answers calls; null while unpublished. Rollback changes only this. */
+    liveVersion: integer("live_version"),
+    /** Pinned Python dependencies (`name==version`), copied into each published version. */
+    requirements: jsonb("requirements")
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [index("servers_workspace_idx").on(t.workspaceId)],
+);
+
+/**
+ * One row per publish: an immutable snapshot (tool definitions with secret
+ * references, the Python files, the pinned dependencies). Never updated.
+ */
+export const serverVersions = pgTable(
+  "server_versions",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    version: integer("version").notNull(),
+    bundle: jsonb("bundle").notNull(),
+    createdBy: text("created_by")
+      .notNull()
+      .references(() => user.id),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    unique("server_versions_server_version_unique").on(t.serverId, t.version),
+  ],
+);
+
+/** Keys that let an agent client call one published server. Only a hash is kept. */
+export const accessKeys = pgTable(
+  "access_keys",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** First characters of the key, so a person can tell keys apart. */
+    prefix: text("prefix").notNull(),
+    /** SHA-256 (hex) of the whole key. */
+    keyHash: text("key_hash").notNull(),
+    createdBy: text("created_by")
+      .notNull()
+      .references(() => user.id),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    revokedAt: timestamp("revoked_at"),
+    lastUsedAt: timestamp("last_used_at"),
+  },
+  (t) => [
+    unique("access_keys_hash_unique").on(t.keyHash),
+    index("access_keys_server_idx").on(t.serverId),
+  ],
 );
 
 export const tools = pgTable(

@@ -104,6 +104,9 @@ def main() -> int:
     _apply_limits(request['limits'])
 
     sys.path.insert(0, workdir)
+    if request.get('deps_path'):
+        # Pinned packages, mounted read-only; the tool's own files win.
+        sys.path.insert(1, request['deps_path'])
     try:
         name = request['file'][:-3].replace('/', '.')
         spec = importlib.util.spec_from_file_location(

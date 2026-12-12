@@ -73,6 +73,7 @@ class Backend(Protocol):
             python_prefix: str,
             harness: str,
             workdir: str,
+            deps: str | None = None,
     ) -> Command:
         """Returns the command that runs `harness` confined to `workdir`.
 
@@ -81,6 +82,8 @@ class Backend(Protocol):
             python_prefix: Real path of the folder holding Python's own files.
             harness: Name of the harness file inside `workdir`.
             workdir: Real path of the private scratch folder.
+            deps: Real path of a folder of packages the tool may read
+              (never write), or None.
         """
 
 
@@ -97,19 +100,26 @@ class SeatbeltBackend:
     name = 'seatbelt'
 
     def profile(
-            self, interpreter: str, python_prefix: str, workdir: str) -> str:
+            self, interpreter: str, python_prefix: str, workdir: str,
+            deps: str | None = None) -> str:
         """Builds the Seatbelt profile text.
 
         Args:
             interpreter: Real path of the Python interpreter.
             python_prefix: Folder holding Python's standard library.
             workdir: The private scratch folder.
+            deps: A folder of packages the tool may read, or None.
 
         Returns:
             The profile. Later rules override earlier ones, so the explicit
             denials come before the narrow allowances.
         """
         denied = ' '.join(f'(subpath "{p}")' for p in _DENIED_READS)
+        readable = [python_prefix, workdir]
+        if deps is not None:
+            readable.append(deps)
+        allowed = '\n'.join(
+            f'  (subpath "{_check_path(p)}")' for p in readable)
         return '\n'.join([
             '(version 1)',
             '(deny default)',
@@ -122,8 +132,7 @@ class SeatbeltBackend:
             # top-level folders), because Python will not start if that read
             # is denied. It can read nothing inside them.
             '(allow file-read*',
-            f'  (subpath "{_check_path(python_prefix)}")',
-            f'  (subpath "{_check_path(workdir)}"))',
+            allowed + ')',
             f'(allow file-write* (subpath "{workdir}"))',
             # Apple's base profile allows writing any file called
             # .CFUserTextEncoding, and a socket to the system log. A bare
@@ -143,6 +152,7 @@ class SeatbeltBackend:
             python_prefix: str,
             harness: str,
             workdir: str,
+            deps: str | None = None,
     ) -> Command:
         """Builds the `sandbox-exec` command with the profile inline."""
         # The profile is passed inline (`-p`), so it is never a file the
@@ -150,7 +160,7 @@ class SeatbeltBackend:
         return Command(
             argv=[
                 _SEATBELT, '-p',
-                self.profile(interpreter, python_prefix, workdir),
+                self.profile(interpreter, python_prefix, workdir, deps),
                 interpreter, '-I', '-S', '-B', '-X', 'utf8',
                 os.path.join(workdir, harness),
             ],
@@ -176,6 +186,7 @@ class BubblewrapBackend:
             python_prefix: str,
             harness: str,
             workdir: str,
+            deps: str | None = None,
     ) -> Command:
         """Builds the `bwrap` command with every namespace unshared."""
         argv = [
@@ -192,6 +203,8 @@ class BubblewrapBackend:
             if os.path.exists(system):
                 argv += ['--ro-bind', system, system]
         argv += ['--ro-bind', python_prefix, python_prefix]
+        if deps is not None:
+            argv += ['--ro-bind', deps, deps]
         argv += ['--bind', workdir, '/work', '--chdir', '/work']
         argv += [
             '--',

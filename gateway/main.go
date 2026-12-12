@@ -1,27 +1,42 @@
-// Command gateway is the shared multi-tenant MCP gateway (built out in M5).
+// Command gateway is the shared multi-tenant MCP gateway. It exposes each
+// published server at /{serverId}/mcp and relays tool calls to the app.
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
-// newMux returns the gateway's HTTP routes.
-func newMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
-	return mux
-}
-
 func main() {
-	addr := os.Getenv("GATEWAY_ADDR")
-	if addr == "" {
-		addr = ":8080"
+	cfg, err := LoadConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
-	log.Printf("gateway listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, newMux()))
+	gw := NewGateway(NewAppClient(cfg.AppURL, cfg.Token, nil))
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           gw.Handler(),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
+
+	log.Printf("gateway listening on %s (app %s)", cfg.Addr, cfg.AppURL)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }

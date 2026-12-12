@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { exceedsDepth } from "../../shared/depth";
+import type { ToolDefinition } from "../../shared/tool-definition";
 import type { Db } from "../db";
 import { AppError } from "../errors";
 import { resolveSecret } from "../secrets-service";
@@ -10,7 +11,7 @@ import {
   type Caller,
   type ToolRecord,
 } from "../services";
-import { executePython } from "./python";
+import { executePython, type PythonFile } from "./python";
 import { executeRest, type RestOptions } from "./rest";
 
 const MAX_ARGUMENT_DEPTH = 500;
@@ -53,31 +54,40 @@ export interface CallResult {
   };
 }
 
+/** Where a run gets what it needs; lazy, so a tool only reads what it uses. */
+export interface RunTarget {
+  /** Who is charged for the work in the shared pools (one account, one key). */
+  owner: string;
+  workspaceId: () => Promise<string>;
+  files: () => Promise<PythonFile[]>;
+  /** Exact pins the Python tools may import; the sandbox installs them once. */
+  requirements?: string[];
+}
+
 /**
- * Runs a stored tool with already-parsed arguments and reports what happened.
- * Used by the playground ("Try it") and by Try Chat, so both behave the same.
- * Credentials come from the vault and never appear in the result.
+ * Runs one tool definition and reports what happened. The one place that
+ * decides how a REST or Python tool runs, used by Try Chat, the playground and
+ * the published gateway alike, so a fix here fixes all of them. Credentials
+ * come from the vault and never appear in the result.
  */
-export async function runToolRecord(
+export async function runDefinition(
   db: Db,
-  caller: Caller,
-  tool: ToolRecord,
+  target: RunTarget,
+  def: ToolDefinition,
+  version: number,
   args: Record<string, unknown>,
   options?: RestOptions,
 ): Promise<CallResult> {
-  if (tool.removed) {
-    throw new AppError(
-      409,
-      "tool_removed",
-      "this tool is removed; restore it before calling it",
-    );
-  }
-  const def = tool.definition;
-  const base = { tool: def.name, version: tool.version };
+  const base = { tool: def.name, version };
 
   if (def.executionType === "python") {
-    const files = await getServerFiles(db, caller, tool.serverId);
-    const run = await executePython(def, args, files);
+    const run = await executePython(
+      def,
+      args,
+      await target.files(),
+      target.requirements ?? [],
+      target.owner,
+    );
     return {
       ...base,
       kind: "python",
@@ -102,13 +112,12 @@ export async function runToolRecord(
     };
   }
 
-  const server = await getServer(db, caller, tool.serverId);
   const secret = def.authRef
-    ? await resolveSecret(db, server.workspaceId, def.authRef)
+    ? await resolveSecret(db, await target.workspaceId(), def.authRef)
     : null;
   const result = await executeRest(def, args, secret, {
     ...options,
-    owner: caller.userId,
+    owner: target.owner,
   });
   return {
     ...base,
@@ -123,6 +132,39 @@ export async function runToolRecord(
     truncated: result.truncated,
     request: { headers: result.requestHeaders, body: result.requestBody },
   };
+}
+
+/**
+ * Runs a stored tool with already-parsed arguments and reports what happened.
+ * Used by the playground ("Try it") and by Try Chat.
+ */
+export async function runToolRecord(
+  db: Db,
+  caller: Caller,
+  tool: ToolRecord,
+  args: Record<string, unknown>,
+  options?: RestOptions,
+): Promise<CallResult> {
+  if (tool.removed) {
+    throw new AppError(
+      409,
+      "tool_removed",
+      "this tool is removed; restore it before calling it",
+    );
+  }
+  return runDefinition(
+    db,
+    {
+      owner: caller.userId,
+      workspaceId: async () =>
+        (await getServer(db, caller, tool.serverId)).workspaceId,
+      files: () => getServerFiles(db, caller, tool.serverId),
+    },
+    tool.definition,
+    tool.version,
+    args,
+    options,
+  );
 }
 
 /** Runs one tool by id with hand-entered arguments (the playground's direct mode). */
