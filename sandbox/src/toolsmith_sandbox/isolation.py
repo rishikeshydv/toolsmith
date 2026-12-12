@@ -192,6 +192,13 @@ class BubblewrapBackend:
         argv = [
             self._bwrap,
             '--unshare-all',      # network, pid, ipc, uts, user, cgroup
+            # Whoever starts the worker (root, in a container), the tool runs
+            # as nobody with no capabilities: otherwise a root worker keeps
+            # CAP_SYS_ADMIN inside the box and the tool can remount the
+            # read-only Python install as writable and plant code that every
+            # later call runs.
+            '--unshare-user', '--uid', '65534', '--gid', '65534',
+            '--cap-drop', 'ALL',
             '--die-with-parent',
             '--new-session',
             '--clearenv',

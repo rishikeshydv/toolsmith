@@ -14,6 +14,7 @@ interface Turn {
   user: string;
   reply?: string;
   stopReason?: string;
+  toolsOmitted?: number;
   trace: TraceEntry[];
   error?: string;
 }
@@ -139,6 +140,7 @@ export default function ChatPage() {
                 ...last,
                 reply: (json as ChatReply).reply,
                 stopReason: (json as ChatReply).stopReason,
+                toolsOmitted: (json as ChatReply).toolsOmitted,
                 trace: (json as ChatReply).trace,
               },
             ]
@@ -227,6 +229,13 @@ export default function ChatPage() {
               )}
             </div>
           )}
+          {turn.toolsOmitted ? (
+            <p className="muted">
+              {turn.toolsOmitted} tool
+              {turn.toolsOmitted === 1 ? " was" : "s were"} not offered to the
+              model (the limit is 128 per chat).
+            </p>
+          ) : null}
           {turn.error && <p className="error">{turn.error}</p>}
           {turn.reply === undefined && !turn.error && (
             <p className="muted">Working…</p>

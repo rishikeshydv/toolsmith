@@ -9,7 +9,7 @@ Checklist read on 2026-12-11 (the "MCP Server (MCP Plugin) Security" part: 57 it
 - Each check is worth its checklist priority: **High = 3, Medium = 2** (Low items are not scored).
 - Each check looks at *units*: for example every input of every tool, every Python file, every access key. The share of units that pass is the check's result.
 - The score is the weighted share of passing units over the checks that **apply to this server** (a check with nothing to look at, such as the Python checks for a REST-only server, is left out rather than counted as a pass). It is rounded to one decimal.
-- Grade: **A** 90 and up, **B** 80, **C** 70, **D** 60, **F** below 60. A server with no tools has no score yet.
+- Grade: **A** 90 and up, **B** 80, **C** 70, **D** 60, **F** below 60. A server with no tools has no score yet (whatever else it has, such as access keys).
 - Every failing unit is one finding, with the points it costs (so the findings add up to the points lost, within rounding). Findings are listed largest first.
 - The score is a pure function of the server's current tools, files, pinned packages and access keys (`app/src/shared/security-score.ts`), so it is the same on every request and moves when anything it looks at changes.
 
@@ -17,29 +17,35 @@ Checklist read on 2026-12-11 (the "MCP Server (MCP Plugin) Security" part: 57 it
 
 | Check id | Checklist item (section, priority) | Weight | Unit | Fails when | Fix shown |
 | --- | --- | --- | --- | --- | --- |
-| `input-validation` | Input Validation (Tools Security, High) | 3 | each input of each tool | the input accepts any value of its type: text without `maxLength`, `pattern`, `format` or `enum`; a number without both bounds; a list without `maxItems`; an object without listed properties and `additionalProperties: false` | what to add to the input schema |
+| `input-validation` | Input Validation (Tools Security, High) | 3 | each input of each tool | the input accepts any value of its type: text without `maxLength`, `pattern`, `enum` or `const` (`format` alone does not count, because neither Toolsmith's playground nor an export checks formats); a number without both bounds; a list without `maxItems`; an object without listed properties and `additionalProperties: false` | what to add to the input schema |
 | `credential-management` | Credential Management (Server Authentication & Authorization, High) | 3 | each tool definition and each file | it contains something shaped like a credential (cloud, GitHub, Slack, OpenAI/Anthropic-style keys, private keys, JWTs, `Bearer …`, `password = "…"`) | remove it; use the vault |
 | `sensitive-data-identification` | Sensitive Data Identification (Data Security & Privacy, High) | 3 | each input of each tool | the input is named like a secret (`password`, `token`, `api_key`, `authorization`, `private_key`, `credential`, …), so the credential would pass through the model | use the vault credential instead |
 | `external-service-authentication` | External Service Authentication (Server Authentication & Authorization, High) | 3 | each REST tool | its base URL is plain `http` to a host that is not loopback (it says if a credential is sent that way) | switch to https |
-| `secure-coding-practices` | Secure Coding Practices (Tools Security, High) | 3 | each Python file | it calls `eval`, `exec`, `os.system`/`popen`, `subprocess`, `pickle.load`, `marshal.load`, `__import__` or `ctypes` (comment lines are ignored) | use a plain call or a library |
+| `secure-coding-practices` | Secure Coding Practices (Tools Security, High) | 3 | each Python file | it calls `eval`, `exec`, `os.system`/`popen`, `subprocess`, `pickle.load`, `marshal.load`, `__import__` or `ctypes` (a line that starts with `#` is ignored; a trailing comment, a docstring or a string that mentions the call is not) | use a plain call or a library |
 | `tool-behavior-constraints` | Tool Behavior Constraints (Tools Security, High) | 3 | each input named `path`, `file`, `filename`, `dir`, `url`, `uri`, `host`, `endpoint`, `command`, `cmd`, `shell`, `script`, `code`, `expression` or `sql` | it has no `enum`, `const` or `pattern`, so the model may point the tool anywhere | restrict it |
 | `dependency-management` | Dependency Management (Supply Chain Security, High) | 3 | each third-party module a Python file imports | no exact pin for it (`name==1.2.3`) is listed under the server's Python packages (standard-library and uploaded modules are excluded; a small table maps import names such as `yaml` to `pyyaml`) | add the pin |
 | `api-key-rotation` | API Key Rotation (Server Authentication & Authorization, Medium) | 2 | each active access key | it is more than 90 days old | create a new key, revoke the old one |
 
-Known limits of these checks: they are pattern and structure checks, not a full analysis (a credential split over two strings, a call hidden behind an alias, or an import name that differs from its package name and is not in the small table will be missed or flagged wrongly); `credential-management` can only see definitions and Python files; the stdlib list is Python 3.13's.
+The Python checks look only at files that the server's tools use (the file of each Python tool and every uploaded file it imports, followed all the way down): a file left over from a removed tool is not scored, not exported, and can be replaced by importing a corrected version.
+
+Known limits of these checks: they are pattern and structure checks, not a full analysis (nested input properties are not looked into; `127.evil.example` is treated as a loopback host; `asyncio.create_subprocess_*` is not recognised; a `password = "…"` inside a tool's description is not looked for; some `$ref`/`allOf` inputs may be flagged although they are limited; a credential split over two strings, a call hidden behind an alias, or an import name that differs from its package name and is not in the small table will be missed or flagged wrongly); `credential-management` can only see definitions and Python files; the stdlib list is Python 3.13's.
 
 ## Items the platform provides (not scored)
 
-These are properties of Toolsmith itself, the same for every server, so scoring them would add the same number to every score. They are listed so nobody mistakes "not scored" for "missing".
+These are properties of Toolsmith itself, the same for every server, so scoring them would add the same number to every score. They are listed so nobody mistakes "not scored" for "missing". Each says exactly what is provided, and where it is tested; where only part of an item is provided, that is said.
 
-| Checklist item | How Toolsmith provides it | Where it is tested |
+| Checklist item | What Toolsmith provides (and what it does not) | Where it is tested |
 | --- | --- | --- |
-| Tool Isolation; Isolation Environment (High) | Python tools run in a separate process confined by the operating system (macOS Seatbelt for development, Linux bubblewrap), with no network, no host files and an empty environment | M4-D4 |
-| Credential Management — storage (High) | AES-256-GCM vault; credentials are never in definitions, logs, API answers, traces or exports | M1, M3, M6-D2 |
-| Data Encryption (High); Data Isolation (High); Data Access Control (High) | vault encryption; workspace membership scopes every read | M1 |
-| Access Control; Resource Access Control; Isolation Between MCP Instances (High) | per-server access keys that open only their own server; one gateway answer never reaches another server's tools or secrets | M5-D3, M5-D5 |
-| Resource Limits (Medium) | time, output-size and memory limits on every call; per-account limits on imports and validation | M2, M3, M4 |
+| Tool Isolation; Isolation Environment (High) | Python tools run in a separate process confined by the operating system (macOS Seatbelt for development, Linux bubblewrap with no capabilities, no network, no host files, an empty environment). Not provided: gVisor or a container around the worker (production plan); an exported project's Python tools are **not** confined | M4-D4, M5 |
+| Credential Management, storage part (High) | AES-256-GCM vault; credentials are never in definitions, logs, API answers, traces or exports; the scored check covers what a *user* writes into a definition or file | M1, M3, M6-D2 |
+| Data Encryption (High) | **Partly:** credentials are encrypted at rest (vault). Other stored data (tool definitions, chats, files) is not encrypted by Toolsmith, and encryption in transit is a deployment matter (TLS in front of the app and the gateway) | M1 |
+| Data Isolation; Data Access Control (High) | workspace membership scopes every read; another workspace's server gets the same answer as one that does not exist | M1 |
+| Access Control (High) | **Partly:** per-server access keys that open only their own server; workspace membership. Not provided: role-based access control (every member of a workspace can do everything in it) | M1, M5-D3, M5-D5 |
+| Resource Access Control; Isolation Between MCP Instances (High) | one gateway answer never reaches another server's tools or secrets; each server's keys are its own | M5-D5 |
+| Resource Limits, as in "limit usage so a malfunctioning model cannot loop" (Medium; the item appears under Deployment & Runtime Security) | time, output-size and memory limits on every tool call; per-account limits on imports and validation | M2, M3, M4 |
 | Error Handling (Medium) | credentials are scrubbed from upstream answers and errors | M3 |
+
+The three checklist names that appear twice in the checklist (Input Validation under API Security and under Tools Security; Resource Access Control and Resource Limits under Resources Security and elsewhere) are each treated as one item here; the **Resources Security** items (resource access control, limits, templates, labels) are about MCP *resources*, which a Toolsmith server does not serve (tools only), so they are not applicable and not counted as provided.
 
 ## Items not covered in v1, and why
 

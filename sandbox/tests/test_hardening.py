@@ -51,3 +51,44 @@ def test_M4_D4_the_macos_backend_is_refused_without_the_development_flag(
         isolation.detect()
     monkeypatch.setenv(isolation.DEV_MACOS_VARIABLE, '1')
     assert isolation.detect().name == 'seatbelt'
+
+
+def test_M4_D4_a_result_that_is_a_folder_is_an_error_result_not_a_worker_error() -> None:
+    if BACKEND is None:
+        pytest.skip('no sandbox on this machine')
+    source = (
+        'import os\n'
+        'def run() -> int:\n'
+        '    os.mkdir("result.json")\n'
+        '    os._exit(0)\n')
+    result = runner.run(
+        runner.RunRequest(
+            files={'tool.py': source}, file='tool.py', function='run',
+            arguments={}, timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok is False
+
+
+def test_M4_D4_on_linux_the_tool_has_no_capabilities_and_cannot_remount() -> None:
+    if BACKEND is None or BACKEND.name != 'bubblewrap':
+        pytest.skip('needs the Linux bubblewrap backend')
+    source = (
+        'import ctypes, os\n'
+        'def run() -> dict:\n'
+        '    caps = [l for l in open("/proc/self/status")\n'
+        '            if l.startswith("CapEff")][0].split()[1]\n'
+        '    libc = ctypes.CDLL(None, use_errno=True)\n'
+        '    # MS_REMOUNT | MS_BIND on the read-only Python install\n'
+        '    prefix = os.path.dirname(os.__file__)\n'
+        '    rc = libc.mount(None, prefix.encode(), None, 32 | 4096, None)\n'
+        '    return {"caps": caps, "uid": os.getuid(),\n'
+        '            "remount": rc, "errno": ctypes.get_errno()}\n')
+    result = runner.run(
+        runner.RunRequest(
+            files={'tool.py': source}, file='tool.py', function='run',
+            arguments={}, timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok, result.error
+    assert int(result.result['caps'], 16) == 0
+    assert result.result['uid'] != 0
+    assert result.result['remount'] != 0  # refused

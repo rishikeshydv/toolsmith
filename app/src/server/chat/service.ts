@@ -25,6 +25,8 @@ const MODEL_IDS = CHAT_MODELS.map((m) => m.id) as [string, ...string[]];
 
 const MAX_STEPS = 8;
 const MAX_TOOLS = 128;
+/** Tool calls run for one model answer; more are refused (the model may ask again). */
+const MAX_CALLS_PER_STEP = 16;
 const MAX_TOOL_RESULT_CHARS = 20_000;
 const MAX_TOKENS = 8000;
 
@@ -84,7 +86,7 @@ export interface ChatReply {
   runId: string;
   model: string;
   reply: string;
-  /** `end_turn`, `refusal`, `max_tokens`, or `step_limit`. */
+  /** `end_turn`, `refusal`, `max_tokens`, `step_limit`, or `model_error` (the model API failed after tools ran; the trace shows them). */
   stopReason: string;
   /** How many times the model was called for this message. */
   steps: number;
@@ -200,8 +202,26 @@ export async function sendChatMessage(
     typeof input === "object" && input !== null && "runId" in input
       ? (input as { runId: unknown }).runId
       : undefined;
-  const key = typeof requested === "string" ? requested : null;
+  const key =
+    typeof requested === "string" && z.uuid().safeParse(requested).success
+      ? requested
+      : null;
   if (key !== null) {
+    // Someone else's chat (or one that does not exist) is "not found", and
+    // never "busy": being busy must not tell a stranger the chat exists.
+    const [mine] = await db
+      .select({ id: chatRuns.id })
+      .from(chatRuns)
+      .where(
+        and(
+          eq(chatRuns.id, key),
+          eq(chatRuns.serverId, serverId),
+          eq(chatRuns.userId, caller.userId),
+        ),
+      );
+    if (!mine) {
+      return sendChatMessageUnlocked(db, caller, serverId, input, options);
+    }
     if (busyRuns.has(key)) {
       throw new AppError(
         409,
@@ -377,7 +397,7 @@ async function sendChatMessageUnlocked(
         (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
       );
       const results: Anthropic.ToolResultBlockParam[] = [];
-      for (const call of calls) {
+      for (const [index, call] of calls.entries()) {
         seq += 1;
         const base = { seq, turn, tool: call.name, input: call.input };
         const record = byName.get(call.name);
@@ -388,7 +408,20 @@ async function sendChatMessageUnlocked(
         let entry: TraceEntry;
         let text: string;
         let isError = false;
-        if (!record) {
+        if (index >= MAX_CALLS_PER_STEP) {
+          const message = `Only ${MAX_CALLS_PER_STEP} tool calls are run for one answer; this one was not run. Ask for it again in your next step if you still need it.`;
+          entry = {
+            ...base,
+            toolId: record?.id ?? null,
+            version: record?.version ?? null,
+            ok: false,
+            durationMs: 0,
+            kind: null,
+            error: { code: "too_many_calls", message },
+          };
+          text = message;
+          isError = true;
+        } else if (!record) {
           const message = `There is no tool named '${call.name}'. Available: ${[...byName.keys()].join(", ") || "none"}.`;
           entry = {
             ...base,
@@ -482,7 +515,27 @@ async function sendChatMessageUnlocked(
       });
     }
   });
-  if (failure) throw failure;
+  if (failure) {
+    const modelFailed =
+      failure instanceof AppError &&
+      (failure.code === "model_error" || failure.code === "model_unreachable");
+    // Tools already ran and changed things upstream: show them, with the
+    // chat's id, instead of an error that hides what happened.
+    if (modelFailed && trace.length > 0) {
+      return {
+        runId,
+        model,
+        reply:
+          `${reply}\n[The model API failed after the tool calls above ran: ${(failure as AppError).message}]`.trim(),
+        stopReason: "model_error",
+        steps: Math.min(steps, maxSteps),
+        trace,
+        toolsOffered: records.length,
+        toolsOmitted,
+      };
+    }
+    throw failure;
+  }
 
   return {
     runId,

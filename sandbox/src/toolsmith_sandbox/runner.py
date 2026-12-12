@@ -114,10 +114,18 @@ def _read_result(path: pathlib.Path) -> str | None:
         fd = os.open(path, flags)
     except OSError:
         return None
-    with os.fdopen(fd, 'rb') as handle:
-        info = os.fstat(handle.fileno())
+    try:
+        # Look at what it is before wrapping it: a folder (or a pipe) left in
+        # place of the file must be a refusal, never an error in this worker.
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULT_BYTES:
+            os.close(fd)
             return None
+        handle = os.fdopen(fd, 'rb')
+    except OSError:
+        os.close(fd)
+        return None
+    with handle:
         return handle.read(MAX_RESULT_BYTES).decode('utf-8', errors='replace')
 
 

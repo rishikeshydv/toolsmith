@@ -51,6 +51,7 @@ pids+=($!)
 mkdir -p "$tmp/data"
 PGLITE_DIR="$tmp/data/db" \
 VAULT_MASTER_KEY="$(openssl rand -base64 32)" \
+BETTER_AUTH_SECRET="$(openssl rand -base64 32)" \
 ALLOW_PRIVATE_UPSTREAMS=1 \
 BETTER_AUTH_URL="$base" \
 IMPORTER_URL="http://127.0.0.1:$imp_port" \

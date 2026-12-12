@@ -601,3 +601,163 @@ describe("M4 chat after the first verification", () => {
     }
   });
 });
+
+describe("M4 fixes after the second verification", () => {
+  const toolUse = (n: number) => ({
+    content: Array.from({ length: n }, (_, i) => ({
+      type: "tool_use",
+      id: `toolu_${i}`,
+      name: "check_bearer",
+      input: {},
+    })),
+    stop_reason: "tool_use",
+  });
+  const scripted = (steps: (() => unknown)[]) =>
+    ({
+      messages: {
+        create: async () => {
+          const next = steps.shift();
+          if (!next) throw new Error("the script ran out");
+          return next();
+        },
+      },
+    }) as unknown as Anthropic;
+
+  test("test_M4_D3_a_model_failure_after_a_tool_ran_still_shows_the_call_and_the_chat", async () => {
+    const a = await setupServer("modelfail");
+    const seen = upstream.log.length;
+    const failing = scripted([
+      () => toolUse(1),
+      () => {
+        throw new Anthropic.APIError(
+          529,
+          { error: { message: "overloaded" } },
+          "overloaded",
+          new Headers(),
+        );
+      },
+    ]);
+    const reply = await sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "check the bearer route" },
+      { ...options, client: failing },
+    );
+    expect(reply.stopReason).toBe("model_error");
+    expect(reply.runId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(reply.trace.map((t) => [t.tool, t.ok])).toEqual([
+      ["check_bearer", true],
+    ]);
+    expect(reply.reply).toContain("model API failed");
+    expect(upstream.log.length).toBe(seen + 1);
+    // The conversation is stored and can go on.
+    const stored = await getChat(env.db, a.caller, a.server.id, reply.runId);
+    expect(stored.trace).toHaveLength(1);
+  });
+
+  test("test_M4_a_model_failure_before_any_tool_ran_is_still_an_error", async () => {
+    const a = await setupServer("modelfail2");
+    const failing = scripted([
+      () => {
+        throw new Anthropic.APIError(
+          529,
+          { error: { message: "overloaded" } },
+          "overloaded",
+          new Headers(),
+        );
+      },
+    ]);
+    await expect(
+      sendChatMessage(
+        env.db,
+        a.caller,
+        a.server.id,
+        { model: "claude-sonnet-5-5", message: "hello" },
+        { ...options, client: failing },
+      ),
+    ).rejects.toMatchObject({ status: 502, code: "model_error" });
+  });
+
+  test("test_M4_only_sixteen_tool_calls_run_for_one_model_answer", async () => {
+    const a = await setupServer("manycalls");
+    const seen = upstream.log.length;
+    const model = scripted([
+      () => toolUse(40),
+      () => ({
+        content: [{ type: "text", text: "done" }],
+        stop_reason: "end_turn",
+      }),
+    ]);
+    const reply = await sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "call it forty times" },
+      { ...options, client: model },
+    );
+    expect(reply.trace).toHaveLength(40);
+    expect(reply.trace.filter((t) => t.ok)).toHaveLength(16);
+    expect(
+      reply.trace.filter((t) => t.error?.code === "too_many_calls"),
+    ).toHaveLength(24);
+    expect(upstream.log.length).toBe(seen + 16);
+  });
+
+  test("test_M4_someone_elses_chat_is_not_found_even_while_it_is_busy", async () => {
+    const a = await setupServer("busyowner");
+    const b = await setupServer("busyother");
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    const first = scripted([
+      () => ({
+        content: [{ type: "text", text: "one" }],
+        stop_reason: "end_turn",
+      }),
+    ]);
+    const started = await sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "hi" },
+      { ...options, client: first },
+    );
+    const slow = {
+      messages: {
+        create: async () => {
+          await held;
+          return {
+            content: [{ type: "text", text: "two" }],
+            stop_reason: "end_turn",
+          };
+        },
+      },
+    } as unknown as Anthropic;
+    const pending = sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "again", runId: started.runId },
+      { ...options, client: slow },
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    const owner = await sendChatMessage(
+      env.db,
+      a.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "x", runId: started.runId },
+      { ...options, client: first },
+    ).catch((e: AppError) => e);
+    expect((owner as AppError).status).toBe(409);
+    const stranger = await sendChatMessage(
+      env.db,
+      b.caller,
+      a.server.id,
+      { model: "claude-sonnet-5-5", message: "x", runId: started.runId },
+      { ...options, client: first },
+    ).catch((e: AppError) => e);
+    expect((stranger as AppError).status).toBe(404);
+    release();
+    await pending;
+  });
+});
