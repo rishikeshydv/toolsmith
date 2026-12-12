@@ -12,7 +12,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | --- | --- | --- |
 | M0 | Decisions | Verified |
 | M1 | Foundation | Verified for D1-D3 (attempt 3, commit f1e6b4e; see docs/verification/M1-3.md); D4 deferred by owner |
-| M2 | Import | Ready for verification (fixes for attempt 3) |
+| M2 | Import | Verified (attempt 27, commit f6f80a0; see docs/verification/M2-27.md) with the capacity limits recorded in docs/DECISIONS.md: the cold start of a flood, a fresh account per upload, and a busy host refusing a valid large spec near the parser's limit |
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
@@ -164,10 +164,10 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M2-T4: A fixture set of real-world OpenAPI specs and Python files under `fixtures/`.
 
 **Done when**
-- [ ] M2-D1: Every path in each fixture spec becomes a tool with a valid input schema.
-- [ ] M2-D2: Every typed public function in each fixture Python file becomes a tool with a valid input schema.
-- [ ] M2-D3: An invalid spec or file shows where it fails, and nothing is half-imported.
-- [ ] M2-D4: The import report lists every skipped item with a reason.
+- [x] M2-D1: Every path in each fixture spec becomes a tool with a valid input schema.
+- [x] M2-D2: Every typed public function in each fixture Python file becomes a tool with a valid input schema.
+- [x] M2-D3: An invalid spec or file shows where it fails, and nothing is half-imported.
+- [x] M2-D4: The import report lists every skipped item with a reason.
 
 **Verification**
 - Runs import on the fixture set **and** on at least one spec and one Python file not in the fixtures.
