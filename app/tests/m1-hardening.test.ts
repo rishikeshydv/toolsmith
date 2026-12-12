@@ -478,4 +478,41 @@ describe("M2 and M1: a NUL character is refused and located", () => {
       locateNul({ files: [{ path: "a.py", content: "fine" }] }),
     ).toBeNull();
   });
+
+  test("test_M2_D3_a_long_or_odd_file_path_is_not_repeated_back_in_full", async () => {
+    const { locateNul } = await import("../src/server/rest");
+    const long = "d/".repeat(2_000_000) + "x.py";
+    const label = locateNul({ files: [{ path: long, content: "a\u0000" }] })!;
+    expect(label.length).toBeLessThanOrEqual(80);
+    const odd = locateNul({
+      files: [{ path: "a\u0000b.py", content: "x\u0000" }],
+    })!;
+    expect(odd).not.toContain("\u0000");
+  });
+
+  test("test_M2_D3_a_nul_in_a_spec_is_located_by_the_openapi_importer_itself", async () => {
+    const { parseOpenApi } = await import("../src/server/importers/openapi");
+    const spec = JSON.stringify({
+      openapi: "3.0.0",
+      info: { title: "t", version: "1" },
+      servers: [{ url: "https://api.example.com" }],
+      paths: {
+        "/x": {
+          get: {
+            operationId: "get_x",
+            description: "has a NUL: \u0000 here",
+            responses: { "200": { description: "ok" } },
+          },
+        },
+      },
+    });
+    let message = "";
+    try {
+      parseOpenApi(spec);
+    } catch (e) {
+      message = String((e as Error).message);
+    }
+    expect(message).toMatch(/NUL|surrogate|cannot be stored/);
+    expect(message).toContain("paths");
+  });
 });

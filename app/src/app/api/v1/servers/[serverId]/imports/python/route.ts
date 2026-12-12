@@ -16,25 +16,30 @@ export async function POST(
   { params }: { params: Promise<{ serverId: string }> },
 ) {
   const { serverId } = await params;
-  return handle(request, async ({ db, caller, body }) => {
-    // Membership is checked first, so strangers cannot trigger an analysis.
-    await getServer(db, caller, serverId);
-    const parsed = bodySchema.safeParse(body);
-    if (!parsed.success) {
-      throw new AppError(
-        400,
-        "invalid_input",
-        'send {"files": [{"path": "utils.py", "content": "..."}]}',
-        parsed.error.issues.map((i) => ({
-          path: i.path.join("."),
-          message: i.message,
-        })),
+  return handle(
+    request,
+    async ({ db, caller, body }) => {
+      // Membership is checked first, so strangers cannot trigger an analysis.
+      await getServer(db, caller, serverId);
+      const parsed = bodySchema.safeParse(body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          "invalid_input",
+          'send {"files": [{"path": "utils.py", "content": "..."}]}',
+          parsed.error.issues.map((i) => ({
+            path: i.path.join("."),
+            message: i.message,
+          })),
+        );
+      }
+      const analysis = await analyzePython(
+        { files: parsed.data.files },
+        caller.userId,
       );
-    }
-    const analysis = await analyzePython(
-      { files: parsed.data.files },
-      caller.userId,
-    );
-    return importTools(db, caller, serverId, analysis);
-  });
+      return importTools(db, caller, serverId, analysis);
+    },
+    200,
+    { importer: true },
+  );
 }

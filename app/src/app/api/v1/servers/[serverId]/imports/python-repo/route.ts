@@ -16,21 +16,26 @@ export async function POST(
   { params }: { params: Promise<{ serverId: string }> },
 ) {
   const { serverId } = await params;
-  return handle(request, async ({ db, caller, body }) => {
-    await getServer(db, caller, serverId);
-    const parsed = bodySchema.safeParse(body);
-    if (!parsed.success) {
-      throw new AppError(
-        400,
-        "invalid_input",
-        'send {"url": "https://github.com/owner/repo"}',
-        parsed.error.issues.map((i) => ({
-          path: i.path.join("."),
-          message: i.message,
-        })),
-      );
-    }
-    const analysis = await analyzePython(parsed.data, caller.userId);
-    return importTools(db, caller, serverId, analysis);
-  });
+  return handle(
+    request,
+    async ({ db, caller, body }) => {
+      await getServer(db, caller, serverId);
+      const parsed = bodySchema.safeParse(body);
+      if (!parsed.success) {
+        throw new AppError(
+          400,
+          "invalid_input",
+          'send {"url": "https://github.com/owner/repo"}',
+          parsed.error.issues.map((i) => ({
+            path: i.path.join("."),
+            message: i.message,
+          })),
+        );
+      }
+      const analysis = await analyzePython(parsed.data, caller.userId);
+      return importTools(db, caller, serverId, analysis);
+    },
+    200,
+    { importer: true },
+  );
 }

@@ -37,6 +37,7 @@ export async function handle(
   request: Request,
   run: (ctx: RestContext) => Promise<unknown>,
   successStatus = 200,
+  options: { importer?: boolean } = {},
 ): Promise<Response> {
   try {
     assertSameOrigin(request);
@@ -66,7 +67,10 @@ export async function handle(
         }
       }
     }
-    const nulAt = locateNul(body);
+    // The import routes carry whole files and specs in one body; their importers
+    // refuse a NUL character themselves and say exactly where (the line and column
+    // of a Python file, the place in a spec), which this check cannot.
+    const nulAt = options.importer ? null : locateNul(body);
     if (nulAt !== null) {
       throw new AppError(
         400,
@@ -97,6 +101,16 @@ export async function handle(
  * path of the text (`content`, `name`, `files.3.content`).
  */
 export function locateNul(value: unknown): string | null {
+  const found = findNul(value);
+  if (found === null) return null;
+  // Only a short, printable label: a long path or one with control characters
+  // is not repeated back.
+  // eslint-disable-next-line no-control-regex
+  const plain = found.replace(/[\u0000-\u001f\u007f]/g, "?");
+  return plain.length > 80 ? `${plain.slice(0, 77)}...` : plain;
+}
+
+function findNul(value: unknown): string | null {
   const stack: { node: unknown; path: string; file: string | null }[] = [
     { node: value, path: "", file: null },
   ];
