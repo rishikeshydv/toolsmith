@@ -915,4 +915,96 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
     );
     expect(Date.now() - started).toBeLessThan(2000);
   });
+
+  test("test_M6_F20_a_server_of_distinct_words_costs_time_not_memory", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    // 12 files of about 1 MB, every word different, each importing the next.
+    let counter = 0;
+    const words = () => {
+      const out: string[] = [];
+      for (let i = 0; i < 120_000; i += 1) out.push(`w${(counter += 1)}`);
+      return out.join(" ");
+    };
+    const files = Array.from({ length: 12 }, (_, i) => ({
+      path: `big${i}.py`,
+      content: `import big${i + 1}\nx = "${words()}"\n`,
+    }));
+    const before = process.memoryUsage().heapUsed;
+    const started = Date.now();
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "big0.py", function: "f" } }],
+      files,
+    );
+    expect(used.size).toBe(12);
+    expect(Date.now() - started).toBeLessThan(5000);
+    // Words that name no file are not kept: far less than one copy of the text.
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(150_000_000);
+  });
+
+  test.each([
+    [
+      "glob over a named folder",
+      'import glob, os\nhere = os.path.dirname(__file__)\nfiles = glob.glob(os.path.join(here, "plugins", "*.py"))\n',
+      [
+        { path: "plugins/a.py", content: "" },
+        { path: "plugins/b.py", content: "" },
+      ],
+    ],
+    [
+      "pkgutil.iter_modules over the package",
+      "import pkgutil\nimport plugins\nfound = list(pkgutil.iter_modules(plugins.__path__))\n",
+      [
+        { path: "plugins/__init__.py", content: "" },
+        { path: "plugins/a.py", content: "" },
+        { path: "plugins/b.py", content: "" },
+      ],
+    ],
+    [
+      "a package that lists its own folder",
+      "import plugins\n",
+      [
+        {
+          path: "plugins/__init__.py",
+          content:
+            "import os\nNAMES = [n for n in os.listdir(os.path.dirname(__file__)) if n.endswith('.py')]\n",
+        },
+        { path: "plugins/a.py", content: "" },
+        { path: "plugins/b.py", content: "" },
+      ],
+    ],
+  ])(
+    "test_M6_F21_plugin_folders_are_exported_%s",
+    async (_name, tool, others) => {
+      const { referencedPythonFiles } =
+        await import("../src/shared/python-files");
+      const files = [{ path: "tool.py", content: tool }, ...others];
+      files.push({ path: "elsewhere/leftover.py", content: "" });
+      const used = referencedPythonFiles(
+        [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+        files,
+      );
+      expect(used.has("plugins/a.py")).toBe(true);
+      expect(used.has("plugins/b.py")).toBe(true);
+      expect(used.has("elsewhere/leftover.py")).toBe(false);
+    },
+  );
+
+  test("test_M6_a_dotted_file_name_is_found_by_any_part_of_it", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        {
+          path: "tool.py",
+          content: 'import runpy\nrunpy.run_path("my.helper.py")\n',
+        },
+        { path: "my.helper.py", content: "" },
+        { path: "other.py", content: "" },
+      ],
+    );
+    expect(used.has("my.helper.py")).toBe(true);
+    expect(used.has("other.py")).toBe(false);
+  });
 });

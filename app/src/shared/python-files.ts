@@ -64,26 +64,33 @@ function stringsIn(line: string): string[] {
 }
 
 /**
- * The words in a file's text that can name something it loads: every word on
- * an import statement (`import`, `from ... import`, `importlib`,
- * `__import__`; a statement continued in parentheses or with a backslash
- * counts to its end), and every word inside a quoted string (`"helper"`,
- * `"pkg.helper"`, `"my-helper.py"`). Words elsewhere (a variable called
- * `client`) do not make a file "used". One pass over the text.
+ * Walks a file's text once and reports the words that can name something it
+ * loads: every word on an import statement (`import`, `from ... import`,
+ * `importlib`, `__import__`; a statement continued in parentheses or with a
+ * backslash counts to its end) to `importWord`, and every word inside a quoted
+ * string (`"helper"`, `"pkg.helper"`, `"my-helper.py"`, `"plugins"`) to
+ * `stringWord`. Words elsewhere (a variable called `client`) are not reported.
+ * Nothing is collected here: the caller decides what to keep, so a file of a
+ * million different words costs time, not memory.
  */
-function loadableWords(text: string): Set<string> {
-  const words = new Set<string>();
-  const add = (chunk: string) => {
+function scanText(
+  text: string,
+  importWord: (word: string) => void,
+  stringWord: (word: string) => void,
+): void {
+  const each = (chunk: string, report: (word: string) => void) => {
     for (const m of chunk.matchAll(WORD)) {
-      words.add(m[0]);
-      for (const part of m[0].split("-")) if (part) words.add(part);
+      report(m[0]);
+      if (m[0].includes("-")) {
+        for (const part of m[0].split("-")) if (part) report(part);
+      }
     }
   };
   let open = 0; // unclosed parentheses of an import statement
   let continued = false; // the previous line ended with a backslash
   for (const line of text.split("\n")) {
     if (open > 0 || continued || line.includes("import")) {
-      add(line);
+      each(line, importWord);
       open = Math.max(
         0,
         open + (line.split("(").length - 1) - (line.split(")").length - 1),
@@ -91,11 +98,17 @@ function loadableWords(text: string): Set<string> {
       continued = line.trimEnd().endsWith("\\");
     }
     if (line.includes('"') || line.includes("'")) {
-      for (const text of stringsIn(line)) add(text);
+      for (const inside of stringsIn(line)) each(inside, stringWord);
     }
   }
-  return words;
 }
+
+/** Calls that find files by looking in a folder instead of naming them. */
+const FOLDER_SCAN =
+  /\b(?:iter_modules|walk_packages|listdir|scandir|iterdir|rglob|glob|__path__)\b/;
+
+/** Calls that look in all the folders below as well. */
+const RECURSIVE_SCAN = /\b(?:rglob|walk|walk_packages)\b/;
 
 /**
  * The files a server's tools actually use: the file of each Python tool, then
@@ -103,29 +116,66 @@ function loadableWords(text: string): Set<string> {
  * the `__init__.py` of every folder a used file is in.
  *
  * Deciding what a file loads exactly would need a Python parser, and a miss
- * would ship an export that cannot run, so this is deliberately generous: a
- * file counts as used when its module name is a word on an import statement or
- * inside a string of a used file. A file nobody names (left over from a removed
- * tool) is not part of what the server does, so it is neither scored, exported
- * nor protected from being replaced. The cost is linear in the size of the used
- * files. Known gaps: a name built from pieces (`"hel" + "per"`), and a tool
- * that discovers files by scanning its own folder, which then sees fewer files
- * in an export than on the server.
+ * would ship an export that cannot run, so this is deliberately generous.
+ * - A file is used when its module name is a word on an import statement or
+ *   inside a quoted string of a used file (for a package's `__init__.py`, the
+ *   folder's name). An import names modules, not folders: `import pkg` runs
+ *   `pkg/__init__.py`, which names what it needs, so a leftover file in the
+ *   same folder is not pulled in.
+ * - A folder's whole content is used when a used file names the folder in a
+ *   quoted string (`glob("plugins/*.py")`), or when it calls something that
+ *   looks in folders (`glob`, `listdir`, `iter_modules`, `__path__`, ...) and
+ *   names the folder anywhere, or has no name for it at all (then its own
+ *   folder counts).
+ * A file nobody names (left over from a removed tool) is not part of what the
+ * server does, so it is neither scored, exported nor protected from being
+ * replaced. The work is linear in the size of the used files and keeps only
+ * words that name something. Known gap: a name built from pieces
+ * (`"hel" + "per"`).
  */
 export function referencedPythonFiles(
   defs: Pick<ToolDefinition, "source">[],
   files: { path: string; content: string }[],
 ): Set<string> {
   const byPath = new Map(files.map((f) => [f.path, f]));
-  // Which files a word can name.
+  // Which files a word can name as a module.
   const byName = new Map<string, string[]>();
+  // The folders: their files, their sub-folders, and which folders a name can mean.
+  const filesIn = new Map<string, string[]>();
+  const subdirs = new Map<string, string[]>();
+  const dirsByName = new Map<string, string[]>();
+  const seenDirs = new Set<string>([""]);
   for (const f of files) {
     const name = importName(f.path);
-    if (name === null) continue;
-    const list = byName.get(name);
-    if (list) list.push(f.path);
-    else byName.set(name, [f.path]);
+    if (name !== null) {
+      // A name with dots (`my.helper.py`) can be loaded by any of its parts.
+      for (const alias of new Set([name, ...name.split(".")])) {
+        if (!alias) continue;
+        const list = byName.get(alias);
+        if (list) list.push(f.path);
+        else byName.set(alias, [f.path]);
+      }
+    }
+    const slash = f.path.lastIndexOf("/");
+    const dir = slash < 0 ? "" : f.path.slice(0, slash);
+    const here = filesIn.get(dir);
+    if (here) here.push(f.path);
+    else filesIn.set(dir, [f.path]);
+    for (let child = dir; !seenDirs.has(child);) {
+      seenDirs.add(child);
+      const cut = child.lastIndexOf("/");
+      const parent = cut < 0 ? "" : child.slice(0, cut);
+      const siblings = subdirs.get(parent);
+      if (siblings) siblings.push(child);
+      else subdirs.set(parent, [child]);
+      const last = cut < 0 ? child : child.slice(cut + 1);
+      const same = dirsByName.get(last);
+      if (same) same.push(child);
+      else dirsByName.set(last, [child]);
+      child = parent;
+    }
   }
+
   const used = new Set<string>();
   const queue: string[] = [];
   const add = (path: string) => {
@@ -133,25 +183,62 @@ export function referencedPythonFiles(
     used.add(path); // marked when queued, never queued twice
     queue.push(path);
   };
+  const expanded = new Set<string>();
+  const addFolder = (start: string) => {
+    const stack = [start];
+    while (stack.length > 0) {
+      const dir = stack.pop()!;
+      if (expanded.has(dir)) continue;
+      expanded.add(dir);
+      for (const path of filesIn.get(dir) ?? []) add(path);
+      for (const sub of subdirs.get(dir) ?? []) stack.push(sub);
+    }
+  };
+
   for (const def of defs) {
     if (def.source?.kind === "python" && byPath.has(def.source.file)) {
       add(def.source.file);
     }
   }
-  // Each distinct word is looked up once, however many files say it.
-  const lookedUp = new Set<string>();
+  // A word is looked up once, however many files say it, and only words that
+  // name something are remembered.
+  const seenAsImport = new Set<string>();
+  const seenAsString = new Set<string>();
+  const seenAsCode = new Set<string>();
   while (queue.length > 0) {
     const path = queue.pop()!;
+    const text = byPath.get(path)!.content;
     // The package files of the folders it is in.
-    const folders = path.split("/").slice(0, -1);
+    const slash = path.lastIndexOf("/");
+    const dir = slash < 0 ? "" : path.slice(0, slash);
+    const folders = dir === "" ? [] : dir.split("/");
     for (let i = 1; i <= folders.length; i += 1) {
       const init = `${folders.slice(0, i).join("/")}/__init__.py`;
       if (byPath.has(init)) add(init);
     }
-    for (const word of loadableWords(byPath.get(path)!.content)) {
-      if (lookedUp.has(word)) continue;
-      lookedUp.add(word);
-      for (const candidate of byName.get(word) ?? []) add(candidate);
+    const importWord = (word: string) => {
+      if (seenAsImport.has(word) || !byName.has(word)) return;
+      seenAsImport.add(word);
+      for (const candidate of byName.get(word)!) add(candidate);
+    };
+    const stringWord = (word: string) => {
+      importWord(word);
+      if (seenAsString.has(word) || !dirsByName.has(word)) return;
+      seenAsString.add(word);
+      for (const folder of dirsByName.get(word)!) addFolder(folder);
+    };
+    scanText(text, importWord, stringWord);
+    if (FOLDER_SCAN.test(text)) {
+      // It looks in folders: the files next to it are in play (all below it
+      // too, if it walks), and so is any folder it names.
+      if (RECURSIVE_SCAN.test(text)) addFolder(dir);
+      else for (const sibling of filesIn.get(dir) ?? []) add(sibling);
+      for (const m of text.matchAll(WORD)) {
+        const word = m[0];
+        if (seenAsCode.has(word) || !dirsByName.has(word)) continue;
+        seenAsCode.add(word);
+        for (const folder of dirsByName.get(word)!) addFolder(folder);
+      }
     }
   }
   return used;
