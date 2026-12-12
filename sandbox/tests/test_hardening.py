@@ -134,15 +134,102 @@ def test_M4_D4_on_linux_kernel_settings_cannot_be_written() -> None:
     assert 'WROTE' not in result.result.values()
 
 
-def test_M4_D4_the_seccomp_program_is_well_formed_for_each_architecture() -> None:
-    for machine in ('x86_64', 'aarch64', 'arm64'):
-        program = isolation.seccomp_program(machine)
-        assert len(program) % 8 == 0
-        # architecture check, number load, one check per call, allow, refuse
-        count = len(program) // 8
-        assert count == 4 + len(
-            set(isolation._DENIED_SYSCALLS[
-                'aarch64' if machine == 'arm64' else machine].values())) + 2
+def _filter(machine: str, number: int, arg0: int = 0,
+            arch: int | None = None) -> int:
+    """Runs the generated filter on one call and returns its verdict."""
+    import struct
+
+    program = isolation.seccomp_program(machine)
+    audit = isolation._AUDIT_ARCH[
+        'aarch64' if machine == 'arm64' else machine]
+    data = {0: number, 4: audit if arch is None else arch, 16: arg0}
+    accumulator = 0
+    pc = 0
+    count = len(program) // 8
+    while pc < count:
+        code, jt, jf, k = struct.unpack_from('=HBBI', program, pc * 8)
+        pc += 1
+        if code == 0x20:
+            accumulator = data[k]
+        elif code == 0x15:
+            pc += jt if accumulator == k else jf
+        elif code == 0x35:
+            pc += jt if accumulator >= k else jf
+        elif code == 0x45:
+            pc += jt if accumulator & k else jf
+        elif code == 0x06:
+            return k
+        else:
+            raise AssertionError(f'unknown instruction {code:#x}')
+    raise AssertionError('the filter ran off its end')
+
+
+ALLOW = 0x7FFF0000
+EPERM = 0x00050001
+ENOSYS = 0x00050026
+CALLS = {
+    'x86_64': {'read': 0, 'write': 1, 'socket': 41, 'socketpair': 53,
+               'clone': 56, 'add_key': 248, 'keyctl': 250, 'mount': 165},
+    'aarch64': {'read': 63, 'write': 64, 'socket': 198, 'socketpair': 199,
+                'clone': 220, 'add_key': 217, 'keyctl': 219, 'mount': 40},
+}
+
+
+@pytest.mark.parametrize('machine', ['x86_64', 'aarch64', 'arm64'])
+def test_M4_D4_the_seccomp_filter_refuses_what_it_lists_and_allows_the_rest(
+        machine: str) -> None:
+    table = CALLS['aarch64' if machine == 'arm64' else machine]
+    denied = isolation._SYSCALLS[
+        'aarch64' if machine == 'arm64' else machine]['denied']
+    for name, number in denied.items():
+        assert _filter(machine, number) == EPERM, name
+    # Every other number from 0 to 1023 that the filter does not single out
+    # (clone, clone3, socket, socketpair) is allowed.
+    special = {table['clone'], table['socket'], table['socketpair'], 435}
+    for number in range(1024):
+        if number in set(denied.values()) | special:
+            continue
+        if machine == 'x86_64' and number >= 0x40000000:
+            continue
+        assert _filter(machine, number) == ALLOW, number
+    assert _filter(machine, table['read']) == ALLOW
+    assert _filter(machine, table['write']) == ALLOW
+    # Another architecture's numbers are refused.
+    assert _filter(machine, table['read'], arch=0x40000003) == EPERM
+    assert _filter(machine, table['read'], arch=0xC000003E ^ 0xC00000B7
+                   ) == EPERM
+
+
+@pytest.mark.parametrize('machine', ['x86_64', 'aarch64'])
+def test_M4_D4_the_seccomp_filter_looks_at_sockets_and_clone(
+        machine: str) -> None:
+    table = CALLS[machine]
+    for family, verdict in ((1, ALLOW), (2, ALLOW), (10, ALLOW),
+                            (16, EPERM),   # AF_NETLINK
+                            (17, EPERM),   # AF_PACKET
+                            (38, EPERM),   # AF_ALG
+                            (40, EPERM),   # AF_VSOCK
+                            (0, EPERM), (255, EPERM)):
+        assert _filter(machine, table['socket'], family) == verdict, family
+        assert _filter(machine, table['socketpair'], family) == verdict, family
+    plain = 0x00000100 | 0x00010000 | 0x00000800 | 0x00200000  # a thread
+    assert _filter(machine, table['clone'], plain) == ALLOW
+    for flag in (0x10000000, 0x40000000, 0x00020000, 0x20000000, 0x08000000,
+                 0x04000000, 0x02000000, 0x00000080):
+        assert _filter(machine, table['clone'], plain | flag) == EPERM, flag
+    # clone3 hides its flags in memory: "not implemented", so libc uses clone.
+    assert _filter(machine, 435) == ENOSYS
+
+
+def test_M4_D4_the_seccomp_filter_refuses_the_x32_number_range() -> None:
+    add_key = CALLS['x86_64']['add_key']
+    keyctl = CALLS['x86_64']['keyctl']
+    for number in (add_key, keyctl):
+        assert _filter('x86_64', number | 0x40000000) == EPERM
+    assert _filter('x86_64', 0x40000000) == EPERM
+
+
+def test_M4_D4_the_seccomp_filter_names_an_unknown_architecture() -> None:
     with pytest.raises(isolation.SandboxUnavailableError):
         isolation.seccomp_program('riscv64')
 
@@ -151,8 +238,8 @@ def test_M4_D4_on_linux_a_key_left_in_the_kernel_keyring_is_not_found_by_the_nex
     if BACKEND is None or BACKEND.name != 'bubblewrap':
         pytest.skip('needs the Linux bubblewrap backend')
     machine = 'aarch64' if platform.machine() in ('aarch64', 'arm64') else 'x86_64'
-    add_key = isolation._DENIED_SYSCALLS[machine]['add_key']
-    keyctl = isolation._DENIED_SYSCALLS[machine]['keyctl']
+    add_key = isolation._SYSCALLS[machine]['denied']['add_key']
+    keyctl = isolation._SYSCALLS[machine]['denied']['keyctl']
     source = (
         'import ctypes\n'
         'libc = ctypes.CDLL(None, use_errno=True)\n'
@@ -192,4 +279,49 @@ def test_M4_D4_on_linux_ordinary_tools_still_run_with_the_filter() -> None:
         BACKEND)
     assert result.ok, result.error
     assert result.result == {'echo': 'hi', 'pid': True}
+
+
+def test_M4_D4_on_linux_vsock_and_new_namespaces_are_refused_for_real() -> None:
+    if BACKEND is None or BACKEND.name != 'bubblewrap':
+        pytest.skip('needs the Linux bubblewrap backend')
+    source = (
+        'import ctypes, os, socket\n'
+        'libc = ctypes.CDLL(None, use_errno=True)\n'
+        'def probe() -> dict:\n'
+        '    out = {}\n'
+        '    try:\n'
+        '        socket.socket(40, socket.SOCK_STREAM)  # AF_VSOCK\n'
+        '        out["vsock"] = "OPENED"\n'
+        '    except OSError as e:\n'
+        '        out["vsock"] = e.errno\n'
+        '    try:\n'
+        '        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).close()\n'
+        '        socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()\n'
+        '        out["ip_and_unix"] = "ok"\n'
+        '    except OSError as e:\n'
+        '        out["ip_and_unix"] = e.errno\n'
+        '    for name, flag in (("user", 0x10000000), ("net", 0x40000000),\n'
+        '                       ("mount", 0x00020000)):\n'
+        '        rc = libc.unshare(flag)\n'
+        '        out[name] = [rc, ctypes.get_errno()]\n'
+        '    out["fsopen"] = [libc.syscall(430, b"tmpfs", 0),\n'
+        '                     ctypes.get_errno()]\n'
+        '    pid = os.fork()  # a plain fork still works\n'
+        '    if pid == 0:\n'
+        '        os._exit(0)\n'
+        '    os.waitpid(pid, 0)\n'
+        '    out["fork"] = "ok"\n'
+        '    return out\n')
+    result = runner.run(
+        runner.RunRequest(
+            files={'tool.py': source}, file='tool.py', function='probe',
+            arguments={}, timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok, result.error
+    assert result.result['vsock'] == 1  # EPERM
+    assert result.result['ip_and_unix'] == 'ok'
+    for name in ('user', 'net', 'mount'):
+        assert result.result[name] == [-1, 1], name
+    assert result.result['fsopen'] == [-1, 1]
+    assert result.result['fork'] == 'ok'
 

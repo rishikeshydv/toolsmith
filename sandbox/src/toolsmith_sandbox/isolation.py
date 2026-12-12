@@ -27,6 +27,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from typing import Any
 from typing import Protocol
 
 _SEATBELT = '/usr/bin/sandbox-exec'
@@ -176,45 +177,104 @@ class SeatbeltBackend:
 # --- A seccomp filter for the Linux box -------------------------------------
 #
 # bubblewrap separates mounts, processes, network and users, but not the
-# kernel's keyring (a per-user store that survives between processes: a tool
-# could leave data there for the next call, of anyone), and it leaves every
-# system call open. This filter makes the calls that a tool never needs, and
-# that reach shared kernel state or enlarge the kernel's attack surface, fail
-# with EPERM. It is a list of calls to refuse; everything else is allowed.
+# kernel's keyring (a per-user store that survives between processes), not the
+# socket families that ignore the network namespace (vsock), and it leaves
+# every system call open. This filter makes the calls that a tool never needs,
+# and that reach shared kernel state or enlarge the kernel's attack surface,
+# fail with EPERM. It is a list of calls to refuse (a number that is wrong
+# leaves that call open: the numbers below are checked against the kernel's
+# tables by the tests), plus three rules that look at arguments:
+#
+# * `socket` and `socketpair` may open only local (AF_UNIX) and IP (AF_INET,
+#   AF_INET6) sockets: vsock, netlink, packet, key, algorithm and the rest are
+#   refused;
+# * `clone` may not ask for a new namespace of any kind;
+# * `clone3` (whose flags sit in memory the filter cannot read) answers
+#   "not implemented", which makes the C library use `clone`.
 
 _AUDIT_ARCH = {'x86_64': 0xC000003E, 'aarch64': 0xC00000B7}
 
-# System call numbers to refuse, per architecture.
-_DENIED_SYSCALLS = {
+_COMMON_DENIED = {
+    'io_uring_setup': 425, 'io_uring_enter': 426, 'io_uring_register': 427,
+    # The new mount API, which mounts without `mount`.
+    'open_tree': 428, 'move_mount': 429, 'fsopen': 430, 'fsconfig': 431,
+    'fsmount': 432, 'fspick': 433, 'mount_setattr': 442}
+_CLONE3 = 435
+
+# System call numbers to refuse, and the few that need a closer look.
+_SYSCALLS: dict[str, dict[str, Any]] = {
     'x86_64': {
-        'add_key': 248, 'request_key': 249, 'keyctl': 250,
-        'unshare': 272, 'setns': 308, 'mount': 165, 'umount2': 166,
-        'pivot_root': 155, 'chroot': 161, 'swapon': 167, 'swapoff': 168,
-        'reboot': 169, 'init_module': 175, 'delete_module': 176,
-        'finit_module': 313, 'kexec_load': 246, 'kexec_file_load': 320,
-        'bpf': 321, 'perf_event_open': 298, 'userfaultfd': 323,
-        'open_by_handle_at': 304, 'process_vm_readv': 310,
-        'process_vm_writev': 311, 'ptrace': 101,
-        'io_uring_setup': 425, 'io_uring_enter': 426,
-        'io_uring_register': 427},
+        'denied': {
+            'add_key': 248, 'request_key': 249, 'keyctl': 250,
+            'unshare': 272, 'setns': 308, 'mount': 165, 'umount2': 166,
+            'pivot_root': 155, 'chroot': 161, 'swapon': 167, 'swapoff': 168,
+            'reboot': 169, 'init_module': 175, 'delete_module': 176,
+            'finit_module': 313, 'kexec_load': 246, 'kexec_file_load': 320,
+            'bpf': 321, 'perf_event_open': 298, 'userfaultfd': 323,
+            'open_by_handle_at': 304, 'process_vm_readv': 310,
+            'process_vm_writev': 311, 'ptrace': 101, **_COMMON_DENIED},
+        'clone': 56, 'socket': 41, 'socketpair': 53},
     'aarch64': {
-        'add_key': 217, 'request_key': 218, 'keyctl': 219,
-        'unshare': 97, 'setns': 268, 'mount': 40, 'umount2': 39,
-        'pivot_root': 41, 'chroot': 51, 'swapon': 224, 'swapoff': 225,
-        'reboot': 142, 'init_module': 105, 'delete_module': 106,
-        'finit_module': 273, 'kexec_load': 104, 'kexec_file_load': 294,
-        'bpf': 280, 'perf_event_open': 241, 'userfaultfd': 282,
-        'open_by_handle_at': 265, 'process_vm_readv': 270,
-        'process_vm_writev': 271, 'ptrace': 117,
-        'io_uring_setup': 425, 'io_uring_enter': 426,
-        'io_uring_register': 427},
+        'denied': {
+            'add_key': 217, 'request_key': 218, 'keyctl': 219,
+            'unshare': 97, 'setns': 268, 'mount': 40, 'umount2': 39,
+            'pivot_root': 41, 'chroot': 51, 'swapon': 224, 'swapoff': 225,
+            'reboot': 142, 'init_module': 105, 'delete_module': 106,
+            'finit_module': 273, 'kexec_load': 104, 'kexec_file_load': 294,
+            'bpf': 280, 'perf_event_open': 241, 'userfaultfd': 282,
+            'open_by_handle_at': 265, 'process_vm_readv': 270,
+            'process_vm_writev': 271, 'ptrace': 117, **_COMMON_DENIED},
+        'clone': 220, 'socket': 198, 'socketpair': 199},
 }
+# The flags of `clone` that create a namespace (time, mount, cgroup, uts, ipc,
+# user, pid, net).
+_CLONE_NEW_MASK = (
+    0x00000080 | 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000
+    | 0x10000000 | 0x20000000 | 0x40000000)
+_ALLOWED_FAMILIES = (1, 2, 10)  # AF_UNIX, AF_INET, AF_INET6
+_X32_BIT = 0x40000000
 
 _BPF_LD_W_ABS = 0x20
 _BPF_JEQ_K = 0x15
+_BPF_JGE_K = 0x35
+_BPF_JSET_K = 0x45
 _BPF_RET_K = 0x06
 _SECCOMP_RET_ALLOW = 0x7FFF0000
 _SECCOMP_RET_ERRNO_EPERM = 0x00050001
+_SECCOMP_RET_ERRNO_ENOSYS = 0x00050026
+_OFFSET_NR = 0
+_OFFSET_ARCH = 4
+_OFFSET_ARG0 = 16  # low 32 bits of the first argument (little-endian CPUs)
+
+
+class _Assembler:
+    """Collects classic BPF instructions with names for jump targets."""
+
+    def __init__(self) -> None:
+        self._code: list[tuple[int, int, str | None, str | None]] = []
+        self._labels: dict[str, int] = {}
+
+    def label(self, name: str) -> None:
+        self._labels[name] = len(self._code)
+
+    def emit(self, code: int, k: int, yes: str | None = None,
+             no: str | None = None) -> None:
+        self._code.append((code, k, yes, no))
+
+    def assemble(self) -> bytes:
+        out = []
+        for index, (code, k, yes, no) in enumerate(self._code):
+            jumps = []
+            for target in (yes, no):
+                if target is None:
+                    jumps.append(0)
+                else:
+                    distance = self._labels[target] - index - 1
+                    if not 0 <= distance <= 255:
+                        raise ValueError(f'jump to {target} is out of range')
+                    jumps.append(distance)
+            out.append(struct.pack('=HBBI', code, jumps[0], jumps[1], k))
+        return b''.join(out)
 
 
 def seccomp_program(machine: str | None = None) -> bytes:
@@ -233,30 +293,44 @@ def seccomp_program(machine: str | None = None) -> bytes:
     machine = machine or platform.machine()
     if machine == 'arm64':
         machine = 'aarch64'
-    if machine not in _DENIED_SYSCALLS:
+    if machine not in _SYSCALLS:
         raise SandboxUnavailableError(
             f'no system-call filter for the architecture {machine!r}; '
             'refusing to run tool code without one')
-    numbers = sorted(set(_DENIED_SYSCALLS[machine].values()))
-
-    def ins(code: int, jt: int, jf: int, k: int) -> bytes:
-        return struct.pack('=HBBI', code, jt, jf, k)
-
-    program = [
-        # A call made through another architecture's numbers (32-bit on a
-        # 64-bit kernel) would dodge the list: refuse it.
-        ins(_BPF_LD_W_ABS, 0, 0, 4),
-        ins(_BPF_JEQ_K, 1, 0, _AUDIT_ARCH[machine]),
-        ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO_EPERM),
-        ins(_BPF_LD_W_ABS, 0, 0, 0),
-    ]
-    for index, number in enumerate(numbers):
-        remaining = len(numbers) - index - 1
-        # equal: jump over the remaining checks and the ALLOW, to the refusal
-        program.append(ins(_BPF_JEQ_K, remaining + 1, 0, number))
-    program.append(ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW))
-    program.append(ins(_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO_EPERM))
-    return b''.join(program)
+    table = _SYSCALLS[machine]
+    asm = _Assembler()
+    # A call made through another architecture's numbers (32-bit on a 64-bit
+    # kernel) would dodge the list: refuse it.
+    asm.emit(_BPF_LD_W_ABS, _OFFSET_ARCH)
+    asm.emit(_BPF_JEQ_K, _AUDIT_ARCH[machine], 'arch_ok', 'deny')
+    asm.label('arch_ok')
+    asm.emit(_BPF_LD_W_ABS, _OFFSET_NR)
+    if machine == 'x86_64':
+        # x32 sets bit 30 of the number and keeps the 64-bit architecture:
+        # refuse that whole range, or add_key would pass as 0x400000f8.
+        asm.emit(_BPF_JGE_K, _X32_BIT, 'deny')
+    for number in sorted(set(table['denied'].values())):
+        asm.emit(_BPF_JEQ_K, number, 'deny')
+    asm.emit(_BPF_JEQ_K, _CLONE3, 'enosys')
+    asm.emit(_BPF_JEQ_K, int(table['clone']), 'clone')
+    asm.emit(_BPF_JEQ_K, int(table['socket']), 'family')
+    asm.emit(_BPF_JEQ_K, int(table['socketpair']), 'family')
+    asm.emit(_BPF_RET_K, _SECCOMP_RET_ALLOW)
+    asm.label('clone')
+    asm.emit(_BPF_LD_W_ABS, _OFFSET_ARG0)
+    asm.emit(_BPF_JSET_K, _CLONE_NEW_MASK, 'deny', 'allow')
+    asm.label('family')
+    asm.emit(_BPF_LD_W_ABS, _OFFSET_ARG0)
+    for family in _ALLOWED_FAMILIES:
+        asm.emit(_BPF_JEQ_K, family, 'allow')
+    asm.emit(_BPF_RET_K, _SECCOMP_RET_ERRNO_EPERM)
+    asm.label('allow')
+    asm.emit(_BPF_RET_K, _SECCOMP_RET_ALLOW)
+    asm.label('enosys')
+    asm.emit(_BPF_RET_K, _SECCOMP_RET_ERRNO_ENOSYS)
+    asm.label('deny')
+    asm.emit(_BPF_RET_K, _SECCOMP_RET_ERRNO_EPERM)
+    return asm.assemble()
 
 
 def _seccomp_fd() -> int:
@@ -302,6 +376,9 @@ class BubblewrapBackend:
             # later call runs.
             '--unshare-user', '--uid', '65534', '--gid', '65534',
             '--cap-drop', 'ALL',
+            # No user namespaces inside the box: a tool must not become root
+            # in one of its own and reach kernel code meant for root.
+            '--disable-userns',
             '--die-with-parent',
             '--new-session',
             '--clearenv',
