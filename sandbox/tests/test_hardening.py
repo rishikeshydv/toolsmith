@@ -92,3 +92,42 @@ def test_M4_D4_on_linux_the_tool_has_no_capabilities_and_cannot_remount() -> Non
     assert int(result.result['caps'], 16) == 0
     assert result.result['uid'] != 0
     assert result.result['remount'] != 0  # refused
+
+
+def test_M4_D4_a_root_worker_is_refused_on_linux(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(isolation.sys, 'platform', 'linux')
+    monkeypatch.setattr(isolation.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(
+        isolation.shutil, 'which', lambda name: '/usr/bin/bwrap')
+    with pytest.raises(isolation.SandboxUnavailableError, match='root'):
+        isolation.detect()
+    monkeypatch.setattr(isolation.os, 'geteuid', lambda: 10001)
+    assert isolation.detect().name == 'bubblewrap'
+
+
+def test_M4_D4_on_linux_kernel_settings_cannot_be_written() -> None:
+    if BACKEND is None or BACKEND.name != 'bubblewrap':
+        pytest.skip('needs the Linux bubblewrap backend')
+    source = (
+        'def run() -> dict:\n'
+        '    out = {}\n'
+        '    for path in ("/proc/sys/kernel/core_pattern",\n'
+        '                 "/proc/sys/kernel/modprobe",\n'
+        '                 "/proc/sys/kernel/hostname"):\n'
+        '        try:\n'
+        '            with open(path) as f:\n'
+        '                current = f.read()\n'
+        '            with open(path, "w") as f:\n'
+        '                f.write(current)  # the same value: harmless if it works\n'
+        '            out[path] = "WROTE"\n'
+        '        except OSError as e:\n'
+        '            out[path] = type(e).__name__\n'
+        '    return out\n')
+    result = runner.run(
+        runner.RunRequest(
+            files={'tool.py': source}, file='tool.py', function='run',
+            arguments={}, timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok, result.error
+    assert 'WROTE' not in result.result.values()

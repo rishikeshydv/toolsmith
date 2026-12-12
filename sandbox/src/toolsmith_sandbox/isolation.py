@@ -203,6 +203,8 @@ class BubblewrapBackend:
             '--new-session',
             '--clearenv',
             '--proc', '/proc',
+            # A second layer: the kernel's settings can be read, never written.
+            '--ro-bind', '/proc/sys', '/proc/sys',
             '--dev', '/dev',
             '--tmpfs', '/tmp',
         ]
@@ -241,6 +243,17 @@ def detect() -> Backend:
                 'machine with nothing secret in its environment')
         return SeatbeltBackend()
     if sys.platform.startswith('linux'):
+        if os.geteuid() == 0:
+            # Even in its own user namespace a tool started by a root worker
+            # is root as the kernel sees it: it can write kernel settings
+            # (for example kernel.core_pattern, which makes the kernel run a
+            # program as real root outside every namespace), and more. Tool
+            # code must run only from a worker that is an ordinary user.
+            raise SandboxUnavailableError(
+                'the sandbox worker is running as root; start it as an '
+                'ordinary user (in a container: --user 10001:10001), '
+                'because tool code started by root is root to the kernel '
+                'and could change kernel settings')
         bwrap = shutil.which('bwrap')
         if bwrap:
             return BubblewrapBackend(bwrap)

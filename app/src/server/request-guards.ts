@@ -54,7 +54,11 @@ const tooLarge = (limit: number) =>
   new AppError(
     413,
     "payload_too_large",
-    `the request body is larger than ${Math.round(limit / (1024 * 1024)) || "1"} MB`,
+    `the request body is larger than ${
+      limit >= 1024 * 1024
+        ? `${Math.round(limit / (1024 * 1024))} MB`
+        : `${Math.round(limit / 1024)} KB`
+    }`,
   );
 
 /**

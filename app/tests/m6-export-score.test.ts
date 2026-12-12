@@ -727,4 +727,45 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
     });
     expect(many.findings.every((f) => f.points > 0)).toBe(true);
   });
+
+  test("test_M6_D1_every_way_a_tool_can_import_a_helper_keeps_the_helper", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const helper = {
+      path: "pkg/helper.py",
+      content: "def twice(x):\n    return 2 * x\n",
+    };
+    const init = { path: "pkg/__init__.py", content: "" };
+    const stray = { path: "leftover.py", content: "import os\n" };
+    const tool = (content: string) => ({ path: "pkg/main.py", content });
+    const def = [
+      {
+        source: { kind: "python" as const, file: "pkg/main.py", function: "f" },
+      },
+    ];
+    const forms = [
+      "from .helper import twice\n",
+      "from . import helper\n",
+      "from pkg.helper import twice\n",
+      "from pkg import helper\n",
+      "import pkg.helper\n",
+      "import os; import helper\n",
+      "if True: import helper\n",
+      "try: import helper\nexcept ImportError: pass\n",
+      "import os, \\\n    helper\n",
+      'import importlib\nm = importlib.import_module("helper")\n',
+      "def f():\n    from .helper import twice\n",
+    ];
+    for (const form of forms) {
+      const used = referencedPythonFiles(def, [
+        tool(form),
+        helper,
+        init,
+        stray,
+      ]);
+      expect(used.has("pkg/helper.py"), form).toBe(true);
+      expect(used.has("pkg/__init__.py"), form).toBe(true);
+      expect(used.has("leftover.py"), form).toBe(false);
+    }
+  });
 });

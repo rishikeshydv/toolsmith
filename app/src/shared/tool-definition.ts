@@ -344,14 +344,27 @@ const sourceSchema = z.discriminatedUnion("kind", [
 
 /**
  * Looks for a credential written into a tool's URL: `user:password@host`, or a
- * query parameter such as `api_key=abc123` with a literal value. Credentials
- * belong in the vault; a URL is stored in every saved version of the tool and
- * shown in answers. A `{placeholder}` value is an input, not a credential.
+ * query parameter that carries one. The URL is parsed (so `api%5Fkey` is read as
+ * `api_key`), and any parameter whose name looks like a credential (it contains
+ * key, token, secret, pass, pwd, auth, credential, signature, session, bearer
+ * or jwt, or is `sig`) must have no literal value: only empty, or exactly one
+ * `{placeholder}` that the tool fills from an input. Credentials belong in the
+ * vault; a URL is stored in every saved version of the tool and shown in answers.
  */
-const CREDENTIAL_QUERY =
-  /[?&;](api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|pwd|signature|sig|key)=(?!\{)[^&#\s{]+/i;
+const CREDENTIAL_NAME =
+  /key|token|secret|pass|pwd|auth|credential|signature|session|bearer|jwt/;
+const PLACEHOLDER = /^\{[^{}]+\}$/;
 
-function credentialInUrl(
+function literalCredentialParam(url: URL): boolean {
+  for (const [name, value] of url.searchParams) {
+    const plain = name.toLowerCase().replace(/[-_.\s]/g, "");
+    if (!(CREDENTIAL_NAME.test(plain) || plain === "sig")) continue;
+    if (value !== "" && !PLACEHOLDER.test(value)) return true;
+  }
+  return false;
+}
+
+export function credentialInUrl(
   serverUrl: string | null,
   path: string,
 ): "serverUrl" | "path" | null {
@@ -359,12 +372,19 @@ function credentialInUrl(
     try {
       const url = new URL(serverUrl);
       if (url.username || url.password) return "serverUrl";
+      if (literalCredentialParam(url)) return "serverUrl";
     } catch {
       // not a URL: the call will say so; nothing to look for here
     }
-    if (CREDENTIAL_QUERY.test(serverUrl)) return "serverUrl";
   }
-  return CREDENTIAL_QUERY.test(path) ? "path" : null;
+  try {
+    if (literalCredentialParam(new URL(`http://placeholder.invalid${path}`))) {
+      return "path";
+    }
+  } catch {
+    // not a path a URL can be made of: the call will say so
+  }
+  return null;
 }
 
 export const toolDefinitionSchema = z

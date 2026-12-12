@@ -249,3 +249,157 @@ describe("M1 the vault key and the signing secret are checked at start", () => {
     }
   });
 });
+
+describe("M1 round two: the URL rule is structural, not a list of spellings", () => {
+  const withUrl = (serverUrl: string, path = "/x") => ({
+    ...restTool("https://api.example.com", path),
+    source: {
+      kind: "rest",
+      method: "get",
+      path,
+      serverUrl,
+      parameters: [],
+      bodyProperty: null,
+      bodyContentType: null,
+    },
+  });
+  const refusedByRule = (serverUrl: string, path = "/x") =>
+    toolDefinitionSchema.safeParse(withUrl(serverUrl, path)).success === false;
+
+  test.each([
+    ["an encoded name", "https://api.example.com", "/x?api%5Fkey=K1234567"],
+    [
+      "a doubly encoded dash",
+      "https://api.example.com",
+      "/x?x%2Dapi%2Dkey=K1234567",
+    ],
+    ["client_secret", "https://api.example.com", "/x?client_secret=abcdef"],
+    ["api_token", "https://api.example.com", "/x?api_token=abcdef"],
+    ["x-api-key", "https://api.example.com/?x-api-key=abcdef", "/x"],
+    ["private_token", "https://api.example.com", "/x?private_token=abcdef"],
+    ["access_key", "https://api.example.com", "/x?access_key=abcdef"],
+    ["X-Amz-Signature", "https://api.example.com", "/x?X-Amz-Signature=abcdef"],
+    [
+      "subscription-key",
+      "https://api.example.com",
+      "/x?subscription-key=abcdef",
+    ],
+    [
+      "a placeholder followed by a literal",
+      "https://api.example.com",
+      "/x?api_key={q}LITERAL",
+    ],
+    [
+      "a literal before a placeholder",
+      "https://api.example.com",
+      "/x?api_key=LITERAL{q}",
+    ],
+    ["upper case", "https://api.example.com", "/x?API_KEY=abcdef"],
+    ["a password parameter", "https://api.example.com", "/x?passwd=abcdef"],
+    ["sig", "https://api.example.com", "/x?sig=abcdef"],
+  ])("test_M1_round2_%s_is_refused", (_label, serverUrl, path) => {
+    expect(refusedByRule(serverUrl, path)).toBe(true);
+  });
+
+  test("test_M1_round2_ordinary_parameters_and_placeholders_are_accepted", () => {
+    for (const [serverUrl, path] of [
+      ["https://api.example.com", "/x?format=json&page=2"],
+      ["https://api.example.com", "/x?api_key={api_key}"],
+      ["https://api.example.com", "/x?token="],
+      ["https://api.example.com/v1?lang=en", "/x"],
+      ["https://api.example.com", "/items/{id}?sort=name"],
+    ] as const) {
+      expect(refusedByRule(serverUrl, path)).toBe(false);
+    }
+  });
+
+  test("test_M1_round2_a_tool_stored_before_the_rule_is_refused_at_call_time_and_at_publish", async () => {
+    const { executeRest } = await import("../src/server/execution/rest");
+    const stored = toolDefinitionSchema.parse(
+      restTool("http://127.0.0.1:1", "/x"),
+    );
+    (stored.source as { path: string }).path = "/x?client_secret=abcdef12";
+    await expect(
+      executeRest(stored, {}, null, { allowPrivate: true }),
+    ).rejects.toMatchObject({ code: "invalid_url" });
+  });
+});
+
+describe("M1 round two: the other findings", () => {
+  test("test_M1_round2_a_workspace_name_of_100_characters_with_a_long_slug_is_accepted", async () => {
+    const auth = createAuth(env.db);
+    const user = await env.signUpWithWorkspace("slugs");
+    const org = await auth.api.createOrganization({
+      body: {
+        name: "w".repeat(100),
+        slug: `${"w".repeat(100)}-abcd1234`,
+        userId: user.caller.userId,
+      },
+    });
+    expect(org?.id).toBeTruthy();
+  });
+
+  test("test_M1_round2_a_nul_character_through_the_auth_library_is_a_clean_refusal", async () => {
+    const auth = createAuth(env.db);
+    const err = await refused(
+      auth.api.signUpEmail({
+        body: {
+          name: "nul\u0000name",
+          email: "nul@example.com",
+          password: "correct-horse-battery",
+        },
+      }),
+    );
+    expect(err).not.toBeNull();
+    expect(String((err as { message?: string }).message)).toMatch(/NUL/);
+  });
+
+  test("test_M1_round2_a_vault_key_with_junk_on_the_end_is_refused", async () => {
+    const original = process.env["VAULT_MASTER_KEY"];
+    try {
+      const empty = await makeEnv(); // no secrets sealed under another key
+      const good = randomBytes(32).toString("base64");
+      process.env["VAULT_MASTER_KEY"] = `${good}JUNK`;
+      resetVaultKeyForTests();
+      await expect(assertVaultKey(empty.db)).rejects.toThrow(/32 bytes/);
+      process.env["VAULT_MASTER_KEY"] = good;
+      resetVaultKeyForTests();
+      await expect(assertVaultKey(empty.db)).resolves.toBeUndefined();
+    } finally {
+      if (original === undefined) delete process.env["VAULT_MASTER_KEY"];
+      else process.env["VAULT_MASTER_KEY"] = original;
+      resetVaultKeyForTests();
+    }
+  });
+
+  test("test_M1_round2_a_secret_in_use_cannot_be_deleted_and_an_unused_one_can", async () => {
+    const { deleteSecret } = await import("../src/server/secrets-service");
+    const user = await env.signUpWithWorkspace("delsecret");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "s",
+    });
+    await createSecret(env.db, user.caller, user.workspaceId, {
+      name: "in-use",
+      secret: { type: "bearer", token: "bearer-token-12345" },
+    });
+    await createTool(
+      env.db,
+      user.caller,
+      server.id,
+      restTool("https://api.example.com", "/x", { authRef: "secret:in-use" }),
+    );
+    await expect(
+      deleteSecret(env.db, user.caller, user.workspaceId, "in-use"),
+    ).rejects.toMatchObject({ code: "secret_in_use" });
+    await createSecret(env.db, user.caller, user.workspaceId, {
+      name: "spare",
+      secret: { type: "bearer", token: "another-token-12345" },
+    });
+    await expect(
+      deleteSecret(env.db, user.caller, user.workspaceId, "spare"),
+    ).resolves.toEqual({ deleted: true });
+    await expect(
+      deleteSecret(env.db, user.caller, user.workspaceId, "spare"),
+    ).rejects.toMatchObject({ status: 404 });
+  });
+});

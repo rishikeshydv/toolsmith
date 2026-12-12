@@ -1,3 +1,4 @@
+import { credentialInUrl } from "../../shared/tool-definition";
 import dns from "node:dns";
 import net from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
@@ -307,6 +308,13 @@ function buildRequest(
       400,
       "invalid_url",
       "the base URL and path do not make a valid URL",
+    );
+  }
+  if (credentialInUrl(source.serverUrl, source.path) !== null) {
+    throw new AppError(
+      400,
+      "invalid_url",
+      "put credentials in the vault, not in the URL",
     );
   }
   if (url.username || url.password) {

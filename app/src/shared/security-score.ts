@@ -312,7 +312,7 @@ export function scoreServer(input: ScoreInput): SecurityScore {
         validation.failures.push({
           where: `${def.name}.${name}`,
           message: `The input '${name}' of ${def.name} accepts any value of its type.`,
-          fix: `Limit it in the tool's input schema: for text add maxLength, pattern, format or enum; for numbers add minimum and maximum; for lists add maxItems.`,
+          fix: `Limit it in the tool's input schema: for text add maxLength, pattern or enum; for numbers add minimum and maximum; for lists add maxItems.`,
         });
       }
       sensitive.units += 1;

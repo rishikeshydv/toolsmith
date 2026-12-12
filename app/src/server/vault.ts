@@ -93,8 +93,10 @@ function masterKey(): Buffer {
   if (cachedKey) return cachedKey;
   const raw = process.env["VAULT_MASTER_KEY"];
   if (raw) {
-    const key = Buffer.from(raw, "base64");
-    if (key.length !== 32) {
+    const key = Buffer.from(raw.trim(), "base64");
+    // Canonical base64 only: junk at the end, or a different spelling of the
+    // same bytes, is a typo and not a key.
+    if (key.length !== 32 || key.toString("base64") !== raw.trim()) {
       throw new Error(
         "VAULT_MASTER_KEY must be 32 bytes, base64 encoded (for example: openssl rand -base64 32)",
       );

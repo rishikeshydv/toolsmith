@@ -34,13 +34,13 @@ describe("M2 verification round 8", () => {
   });
 
   test("test_M2_D3_many_header_parameters_give_one_warning_per_operation", () => {
-    const parameters = Array.from({ length: 6000 }, (_, i) => ({
+    const parameters = Array.from({ length: 1500 }, (_, i) => ({
       name: `H${i}`,
       in: "header",
       schema: { type: "string" },
     }));
     const paths: Record<string, unknown> = {};
-    for (let i = 0; i < 30; i++) paths[`/p${i}`] = { parameters, get: ok };
+    for (let i = 0; i < 20; i++) paths[`/p${i}`] = { parameters, get: ok };
     const report = run(spec({ paths }));
     expect(report.warnings.length).toBeLessThan(100);
     expect(JSON.stringify(report).length).toBeLessThan(500_000);

@@ -1,3 +1,4 @@
+import { credentialInUrl } from "../shared/tool-definition";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { ToolDefinition } from "../shared/tool-definition";
@@ -139,6 +140,19 @@ export async function publishServer(
         "nothing_to_publish",
         "add at least one tool before publishing",
       );
+    }
+    for (const t of records) {
+      const source = t.definition.source;
+      if (
+        (source?.kind === "rest" || source?.kind === "openapi") &&
+        credentialInUrl(source.serverUrl, source.path) !== null
+      ) {
+        throw new AppError(
+          400,
+          "credential_in_url",
+          `${t.definition.name} has a credential in its URL; put it in the vault and save the tool again`,
+        );
+      }
     }
     // A tool may only point at a credential that exists, or it would fail on
     // its first call.

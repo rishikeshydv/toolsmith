@@ -183,20 +183,27 @@ export async function deleteSecret(
   name: string,
 ): Promise<{ deleted: true }> {
   await assertMember(db, caller, workspaceId);
-  const used = (await usageByName(db, workspaceId)).get(`secret:${name}`) ?? [];
-  if (used.length > 0) {
-    throw new AppError(
-      409,
-      "secret_in_use",
-      `secret '${name}' is still used by: ${used.join(", ")}`,
-    );
-  }
-  const deleted = await db
-    .delete(secrets)
-    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)))
-    .returning({ id: secrets.id });
-  if (deleted.length === 0) throw notFound("secret");
-  return { deleted: true };
+  return db.transaction(async (tx) => {
+    // Lock the secret first: a tool being saved that points at it holds a
+    // shared lock until it is committed, so the usage check below sees it.
+    const [row] = await tx
+      .select({ id: secrets.id })
+      .from(secrets)
+      .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)))
+      .for("update");
+    if (!row) throw notFound("secret");
+    const used =
+      (await usageByName(tx, workspaceId)).get(`secret:${name}`) ?? [];
+    if (used.length > 0) {
+      throw new AppError(
+        409,
+        "secret_in_use",
+        `secret '${name}' is still used by: ${used.join(", ")}`,
+      );
+    }
+    await tx.delete(secrets).where(eq(secrets.id, row.id));
+    return { deleted: true as const };
+  });
 }
 
 /**

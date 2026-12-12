@@ -158,7 +158,10 @@ async function assertAuthRefExists(
   const [row] = await db
     .select({ id: secrets.id })
     .from(secrets)
-    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)));
+    .where(and(eq(secrets.workspaceId, workspaceId), eq(secrets.name, name)))
+    // A shared lock for the rest of the transaction: a delete of this secret
+    // waits until the tool that uses it is saved (and then sees it).
+    .for("share");
   if (!row) {
     throw new AppError(
       400,
