@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -383,5 +384,65 @@ func TestLargeBodyRejected(t *testing.T) {
 	defer app.mu.Unlock()
 	if app.callCount != 0 {
 		t.Errorf("oversized request reached the app")
+	}
+}
+
+func TestBatchesAreRefused(t *testing.T) {
+	app := newFake()
+	gw, _ := setup(t, app)
+	var batch strings.Builder
+	batch.WriteString("[")
+	for i := 0; i < 50; i++ {
+		if i > 0 {
+			batch.WriteString(",")
+		}
+		batch.WriteString(`{"jsonrpc":"2.0","id":` + itoa(int64(i+1)) + `,"method":"tools/call","params":{"name":"ping","arguments":{}}}`)
+	}
+	batch.WriteString("]")
+	req, _ := http.NewRequest(http.MethodPost, gw+"/"+testServerID+"/mcp", strings.NewReader("  \n"+batch.String()))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", resp.StatusCode)
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if app.callCount != 0 {
+		t.Errorf("a batch reached the app: %d calls", app.callCount)
+	}
+}
+
+func TestAPublicHostHeaderBehindAProxyIsAccepted(t *testing.T) {
+	app := newFake()
+	gw, _ := setup(t, app)
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	req, _ := http.NewRequest(http.MethodPost, gw+"/"+testServerID+"/mcp", strings.NewReader(body))
+	req.Host = "gateway.example.com"
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200 (a loopback listener behind a proxy gets a public Host)", resp.StatusCode)
+	}
+}
+
+func TestConnectionsHaveTimeouts(t *testing.T) {
+	for name, d := range map[string]time.Duration{
+		"read header": readHeaderTimeout, "read": readTimeout, "write": writeTimeout, "idle": idleTimeout,
+	} {
+		if d <= 0 || d > 3*time.Minute {
+			t.Errorf("%s timeout is %v, want between 0 and 3 minutes", name, d)
+		}
 	}
 }

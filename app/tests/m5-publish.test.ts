@@ -422,6 +422,7 @@ describe("M5-T3 adapters run through the shared call path", () => {
     await addPython(s);
     await publishServer(env.db, s.caller, s.server.id);
     const key = await keyFor(s);
+    const reached = sandboxCalls.length;
     const bad = await callForGateway(env.db, {
       serverId: s.server.id,
       accessKey: key,
@@ -429,6 +430,9 @@ describe("M5-T3 adapters run through the shared call path", () => {
       arguments: { a: "x" },
     });
     expect(bad.isError).toBe(true);
+    // The arguments are checked before the sandbox is asked to run anything:
+    // the sandbox never saw this call (an unawaited check once let it through).
+    expect(sandboxCalls.length).toBe(reached);
     expect(
       await status(
         callForGateway(env.db, {

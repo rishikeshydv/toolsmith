@@ -15,7 +15,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M2 | Import | Ready for verification (fixes for attempt 3) |
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
-| M5 | Publish to a live endpoint | Ready for verification (attempt 1) |
+| M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Ready for verification (attempt 1) |
 | GATE-MVP | MVP exit gate | Not started |
 | P1 | Multi-tenant hardening | Not started |
@@ -228,11 +228,11 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M5-T6: Per-server access keys for agent clients.
 
 **Done when**
-- [ ] M5-D1: Publishing returns a working MCP endpoint without deploying anything new per server.
-- [ ] M5-D2: At least two reference MCP clients (OD-4) can connect, list tools and call them.
-- [ ] M5-D3: Calls without a valid access key are refused.
-- [ ] M5-D4: Rollback changes which version answers calls, with no failed calls during the switch.
-- [ ] M5-D5: One server's calls cannot reach another server's tools or secrets.
+- [x] M5-D1: Publishing returns a working MCP endpoint without deploying anything new per server.
+- [x] M5-D2: At least two reference MCP clients (OD-4) can connect, list tools and call them.
+- [x] M5-D3: Calls without a valid access key are refused.
+- [x] M5-D4: Rollback changes which version answers calls, with no failed calls during the switch.
+- [x] M5-D5: One server's calls cannot reach another server's tools or secrets.
 
 **Verification**
 - Publishes one server from each source and connects to each endpoint from two different MCP clients.

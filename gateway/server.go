@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -61,8 +63,31 @@ func (g *Gateway) serveMCP(w http.ResponseWriter, r *http.Request) {
 		Stateless:           true,
 		JSONResponse:        true,
 		MaxRequestBodyBytes: maxBodyBytes,
+		// The SDK's check of the Host header against loopback addresses is
+		// meant for servers that run on a developer's machine and answer
+		// browsers. This gateway always needs an access key (a rebinding page
+		// cannot supply one) and runs behind a proxy that forwards a public
+		// Host to a loopback address, where the check would refuse everything.
+		DisableLocalhostProtection: true,
 	})
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "The request body is larger than 1 MB.")
+		} else {
+			writeError(w, http.StatusBadRequest, "bad_request", "The request body could not be read.")
+		}
+		return
+	}
+	// JSON-RPC batches were removed from MCP in the 2025-06-18 revision. One
+	// request must be one message: a batch would run every item at once, and a
+	// single request could then turn into thousands of parallel tool calls.
+	if trimmed := bytes.TrimLeft(body, " \t\r\n"); len(trimmed) > 0 && trimmed[0] == '[' {
+		writeError(w, http.StatusBadRequest, "batch_not_supported", "JSON-RPC batches are not supported; send one message per request.")
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	h.ServeHTTP(w, r)
 }
 

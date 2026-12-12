@@ -10,9 +10,17 @@ const (
 	defaultAppURL = "http://localhost:3000"
 
 	readHeaderTimeout = 10 * time.Second
-	upstreamTimeout   = 60 * time.Second
-	shutdownTimeout   = 15 * time.Second
-	maxBodyBytes      = 1 << 20 // 1 MB
+	// A request (headers and body) must arrive within this time, and an idle
+	// connection is closed after idleTimeout: without them anyone, with or
+	// without a key, can hold connections open for ever.
+	readTimeout = 30 * time.Second
+	// A call may take up to upstreamTimeout (the app's own limits are shorter);
+	// the answer must be written within this time.
+	writeTimeout    = 100 * time.Second
+	idleTimeout     = 60 * time.Second
+	upstreamTimeout = 60 * time.Second
+	shutdownTimeout = 15 * time.Second
+	maxBodyBytes    = 1 << 20 // 1 MB
 )
 
 // Config holds the gateway's runtime settings, read from the environment.
