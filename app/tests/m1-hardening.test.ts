@@ -515,4 +515,24 @@ describe("M2 and M1: a NUL character is refused and located", () => {
     expect(message).toMatch(/NUL|surrogate|cannot be stored/);
     expect(message).toContain("paths");
   });
+
+  test("test_M2_D3_an_error_never_echoes_megabytes_or_control_characters", () => {
+    const long = "k".repeat(4_000_000);
+    const err = new AppError(400, "invalid_source", `${long}\u0000 is bad`, [
+      { path: `paths./${long}\u0000`, message: `${long}\u001b[31m` },
+    ]);
+    expect(err.message.length).toBeLessThanOrEqual(4000);
+    expect(JSON.stringify(err.toJSON()).length).toBeLessThan(10_000);
+    expect(JSON.stringify(err.toJSON())).not.toContain("\\u0000");
+    expect(JSON.stringify(err.toJSON())).not.toContain("\\u001b");
+    const many = new AppError(
+      400,
+      "invalid_input",
+      "x",
+      Array.from({ length: 5000 }, (_, i) => ({ path: `p${i}`, message: "m" })),
+    );
+    expect(many.issues).toHaveLength(200);
+    // Ordinary text, line breaks and tabs are left alone.
+    expect(new AppError(400, "x", "a\nb\tc").message).toBe("a\nb\tc");
+  });
 });

@@ -1052,4 +1052,49 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
     expect(used.has("plugins/a.py")).toBe(true);
     expect(used.has("plugins/deep/b.py")).toBe(true);
   });
+
+  test("test_M6_F24_a_server_of_files_at_the_end_of_deep_separate_folders_does_not_blow_up", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const chain = "a/".repeat(143);
+    const files = Array.from({ length: 120000 }, (_, i) => ({
+      path: `p${i}/${chain}m.py`,
+      content: "x = 1\n",
+    }));
+    files.push({
+      path: "tool.py",
+      content:
+        "import os\nfor r, d, f in os.walk(os.path.dirname(__file__)):\n    pass\n",
+    });
+    const before = process.memoryUsage().heapUsed;
+    const started = Date.now();
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      files,
+    );
+    expect(used.size).toBe(120001); // the walking tool keeps everything below it
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(600_000_000);
+  }, 60_000);
+
+  test("test_M6_F24_package_files_are_found_a_few_levels_up_and_nothing_is_built_per_folder", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "a/b/c/tool.py", function: "f" } }],
+      [
+        { path: "a/b/c/tool.py", content: "" },
+        { path: "a/__init__.py", content: "" },
+        { path: "a/b/__init__.py", content: "" },
+        { path: "a/b/c/__init__.py", content: "" },
+        { path: "a/b/other.py", content: "" },
+      ],
+    );
+    expect([...used].sort()).toEqual([
+      "a/__init__.py",
+      "a/b/__init__.py",
+      "a/b/c/__init__.py",
+      "a/b/c/tool.py",
+    ]);
+  });
 });

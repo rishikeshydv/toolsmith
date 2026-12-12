@@ -134,19 +134,22 @@ const RECURSIVE_SCAN =
  * words that name something. Known gap: a name built from pieces
  * (`"hel" + "per"`).
  */
+/** Folder levels looked at per file for package files and folder names (Python nests packages a few levels, not hundreds). */
+const MAX_LEVELS = 24;
+
 export function referencedPythonFiles(
   defs: Pick<ToolDefinition, "source">[],
   files: { path: string; content: string }[],
 ): Set<string> {
+  const paths = files.map((f) => f.path);
   const byPath = new Map(files.map((f) => [f.path, f]));
   // Which files a word can name as a module.
   const byName = new Map<string, string[]>();
-  // The folders: their files, their sub-folders, and which folders a name can mean.
+  // The files directly in each folder, and the files that have a folder of a
+  // given name somewhere above them (indexes into `paths`).
   const filesIn = new Map<string, string[]>();
-  const subdirs = new Map<string, string[]>();
-  const dirsByName = new Map<string, string[]>();
-  const seenDirs = new Set<string>([""]);
-  for (const f of files) {
+  const underName = new Map<string, number[]>();
+  files.forEach((f, index) => {
     const name = importName(f.path);
     if (name !== null) {
       // A name with dots (`my.helper.py`) can be loaded by any of its parts.
@@ -162,20 +165,31 @@ export function referencedPythonFiles(
     const here = filesIn.get(dir);
     if (here) here.push(f.path);
     else filesIn.set(dir, [f.path]);
-    for (let child = dir; !seenDirs.has(child);) {
-      seenDirs.add(child);
-      const cut = child.lastIndexOf("/");
-      const parent = cut < 0 ? "" : child.slice(0, cut);
-      const siblings = subdirs.get(parent);
-      if (siblings) siblings.push(child);
-      else subdirs.set(parent, [child]);
-      const last = cut < 0 ? child : child.slice(cut + 1);
-      const same = dirsByName.get(last);
-      if (same) same.push(child);
-      else dirsByName.set(last, [child]);
-      child = parent;
+    if (slash >= 0) {
+      const seen = new Set<string>();
+      for (const segment of dir.split("/", MAX_LEVELS)) {
+        if (seen.has(segment)) continue;
+        seen.add(segment);
+        const list = underName.get(segment);
+        if (list) list.push(index);
+        else underName.set(segment, [index]);
+      }
     }
-  }
+  });
+  // The paths in order, to find everything below a folder in one step.
+  const order = [...paths.keys()].sort((x, y) =>
+    paths[x]! < paths[y]! ? -1 : paths[x]! > paths[y]! ? 1 : 0,
+  );
+  const firstAtOrAfter = (prefix: string) => {
+    let lo = 0;
+    let hi = order.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (paths[order[mid]!]! < prefix) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
 
   const used = new Set<string>();
   const queue: string[] = [];
@@ -184,17 +198,24 @@ export function referencedPythonFiles(
     used.add(path); // marked when queued, never queued twice
     queue.push(path);
   };
-  const expanded = new Set<string>();
-  const addFolder = (start: string) => {
-    const stack = [start];
-    while (stack.length > 0) {
-      const dir = stack.pop()!;
-      if (expanded.has(dir)) continue;
-      expanded.add(dir);
-      for (const path of filesIn.get(dir) ?? []) add(path);
-      for (const sub of subdirs.get(dir) ?? []) stack.push(sub);
+  const treesDone = new Set<string>();
+  const addTree = (dir: string) => {
+    if (treesDone.has(dir)) return;
+    treesDone.add(dir);
+    const prefix = dir === "" ? "" : `${dir}/`;
+    for (let i = firstAtOrAfter(prefix); i < order.length; i += 1) {
+      const path = paths[order[i]!]!;
+      if (!path.startsWith(prefix)) break;
+      add(path);
     }
   };
+  const folderNamesDone = new Set<string>();
+  const addFolderNamed = (name: string) => {
+    if (folderNamesDone.has(name)) return;
+    folderNamesDone.add(name);
+    for (const index of underName.get(name) ?? []) add(paths[index]!);
+  };
+  const siblingsDone = new Set<string>();
 
   for (const def of defs) {
     if (def.source?.kind === "python" && byPath.has(def.source.file)) {
@@ -206,17 +227,18 @@ export function referencedPythonFiles(
   const seenAsImport = new Set<string>();
   const seenAsString = new Set<string>();
   const seenAsCode = new Set<string>();
-  const siblingsDone = new Set<string>();
   while (queue.length > 0) {
     const path = queue.pop()!;
     const text = byPath.get(path)!.content;
-    // The package files of the folders it is in.
     const slash = path.lastIndexOf("/");
     const dir = slash < 0 ? "" : path.slice(0, slash);
-    const folders = dir === "" ? [] : dir.split("/");
-    for (let i = 1; i <= folders.length; i += 1) {
-      const init = `${folders.slice(0, i).join("/")}/__init__.py`;
+    // The package files of the folders above it (the nearest levels).
+    let above = dir;
+    for (let level = 0; above !== "" && level < MAX_LEVELS; level += 1) {
+      const init = `${above}/__init__.py`;
       if (byPath.has(init)) add(init);
+      const cut = above.lastIndexOf("/");
+      above = cut < 0 ? "" : above.slice(0, cut);
     }
     const importWord = (word: string) => {
       if (seenAsImport.has(word) || !byName.has(word)) return;
@@ -225,15 +247,15 @@ export function referencedPythonFiles(
     };
     const stringWord = (word: string) => {
       importWord(word);
-      if (seenAsString.has(word) || !dirsByName.has(word)) return;
+      if (seenAsString.has(word) || !underName.has(word)) return;
       seenAsString.add(word);
-      for (const folder of dirsByName.get(word)!) addFolder(folder);
+      addFolderNamed(word);
     };
     scanText(text, importWord, stringWord);
     if (FOLDER_SCAN.test(text)) {
       // It looks in folders: the files next to it are in play (all below it
       // too, if it walks), and so is any folder it names.
-      if (RECURSIVE_SCAN.test(text)) addFolder(dir);
+      if (RECURSIVE_SCAN.test(text)) addTree(dir);
       else if (!siblingsDone.has(dir)) {
         // Once per folder, however many files in it look in folders.
         siblingsDone.add(dir);
@@ -241,9 +263,9 @@ export function referencedPythonFiles(
       }
       for (const m of text.matchAll(WORD)) {
         const word = m[0];
-        if (seenAsCode.has(word) || !dirsByName.has(word)) continue;
+        if (seenAsCode.has(word) || !underName.has(word)) continue;
         seenAsCode.add(word);
-        for (const folder of dirsByName.get(word)!) addFolder(folder);
+        addFolderNamed(word);
       }
     }
   }
