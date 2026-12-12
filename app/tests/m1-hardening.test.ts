@@ -531,8 +531,31 @@ describe("M2 and M1: a NUL character is refused and located", () => {
       "x",
       Array.from({ length: 5000 }, (_, i) => ({ path: `p${i}`, message: "m" })),
     );
-    expect(many.issues).toHaveLength(200);
+    // 200 are kept, then one line saying how many were left out.
+    expect(many.issues).toHaveLength(201);
+    expect(many.issues.at(-1)!.message).toBe("and 4800 more");
     // Ordinary text, line breaks and tabs are left alone.
     expect(new AppError(400, "x", "a\nb\tc").message).toBe("a\nb\tc");
+  });
+
+  test("test_M2_D3_many_long_issues_stay_small_and_a_cut_path_keeps_its_end", () => {
+    const issues = Array.from({ length: 200 }, (_, i) => ({
+      path: `${"d/".repeat(120)}file${i}.py:${i}:7`,
+      message: `unexpected '!${"z".repeat(20_000)}'`,
+    }));
+    const err = new AppError(400, "invalid_source", "broken files", issues);
+    expect(JSON.stringify(err.toJSON()).length).toBeLessThan(20_000);
+    expect(err.issues.at(-1)!.message).toMatch(/^and \d+ more$/);
+    // The end of a long path (the file name, line and column) survives.
+    expect(err.issues[0]!.path.endsWith("file0.py:0:7")).toBe(true);
+    expect(err.issues[0]!.path.length).toBeLessThanOrEqual(200);
+  });
+
+  test("test_M2_D3_c1_controls_separators_and_bidi_marks_are_replaced", () => {
+    const err = new AppError(400, "x", "a\u009bb c‮d⁦e", [
+      { path: "p\u009b", message: "m\u0085" },
+    ]);
+    expect(err.message).toBe("a?b?c?d?e");
+    expect(err.issues[0]).toEqual({ path: "p?", message: "m?" });
   });
 });
