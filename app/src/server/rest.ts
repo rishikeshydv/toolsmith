@@ -66,6 +66,13 @@ export async function handle(
         }
       }
     }
+    if (containsNul(body)) {
+      throw new AppError(
+        400,
+        "invalid_input",
+        "text may not contain the NUL (zero) character",
+      );
+    }
     const result = await run({ db, auth, caller, request, body });
     return Response.json(result, { status: successStatus });
   } catch (e) {
@@ -79,4 +86,26 @@ export async function handle(
       { status: 500 },
     );
   }
+}
+
+/** True if any text anywhere in a parsed JSON body contains a NUL character (Postgres cannot store it). */
+function containsNul(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  let seen = 0;
+  while (stack.length > 0 && seen < 1_000_000) {
+    const item = stack.pop();
+    seen += 1;
+    if (typeof item === "string") {
+      if (item.includes("\u0000")) return true;
+    } else if (item !== null && typeof item === "object") {
+      if (Array.isArray(item)) stack.push(...item);
+      else {
+        for (const [k, v] of Object.entries(item)) {
+          if (k.includes("\u0000")) return true;
+          stack.push(v);
+        }
+      }
+    }
+  }
+  return false;
 }

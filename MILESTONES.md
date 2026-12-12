@@ -11,7 +11,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | Milestone | Title | Status |
 | --- | --- | --- |
 | M0 | Decisions | Verified |
-| M1 | Foundation | In progress (D4 deferred by owner; see docs/DECISIONS.md) |
+| M1 | Foundation | Verified for D1-D3 (attempt 3, commit f1e6b4e; see docs/verification/M1-3.md); D4 deferred by owner |
 | M2 | Import | Ready for verification (fixes for attempt 3) |
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
@@ -143,9 +143,9 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M1-T5: CI that runs tests on every change and deploys to staging.
 
 **Done when**
-- [ ] M1-D1: A user can sign up, create a workspace and create an empty server.
-- [ ] M1-D2: Tool definitions can be created, read, updated and listed via the API; each update creates a new version.
-- [ ] M1-D3: Invalid tool definitions are rejected with a clear error.
+- [x] M1-D1: A user can sign up, create a workspace and create an empty server.
+- [x] M1-D2: Tool definitions can be created, read, updated and listed via the API; each update creates a new version.
+- [x] M1-D3: Invalid tool definitions are rejected with a clear error.
 - [ ] M1-D4: CI runs the test suite on every change and deploys to staging.
 
 **Verification**

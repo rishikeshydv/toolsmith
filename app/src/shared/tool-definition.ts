@@ -357,6 +357,8 @@ const PLACEHOLDER = /^\{[^{}]+\}$/;
 
 function literalCredentialParam(url: URL): boolean {
   for (const [name, value] of url.searchParams) {
+    // A name filled in from an input could be made into `api_key` at call time.
+    if (name.includes("{")) return true;
     const plain = name.toLowerCase().replace(/[-_.\s]/g, "");
     if (!(CREDENTIAL_NAME.test(plain) || plain === "sig")) continue;
     if (value !== "" && !PLACEHOLDER.test(value)) return true;
@@ -383,6 +385,16 @@ export function credentialInUrl(
     }
   } catch {
     // not a path a URL can be made of: the call will say so
+  }
+  // The call joins the two into one URL: a base ending in "?" and a path
+  // starting "&api_key=..." make a credential neither part shows by itself.
+  if (serverUrl) {
+    try {
+      const joined = new URL(serverUrl.replace(/\/+$/, "") + path);
+      if (literalCredentialParam(joined)) return "path";
+    } catch {
+      // the call will say so
+    }
   }
   return null;
 }

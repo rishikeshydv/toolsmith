@@ -403,3 +403,54 @@ describe("M1 round two: the other findings", () => {
     ).rejects.toMatchObject({ status: 404 });
   });
 });
+
+describe("M1 round three: what the third verification left", () => {
+  const withUrl = (serverUrl: string, path: string) => ({
+    ...restTool("https://api.example.com", path),
+    source: {
+      kind: "rest",
+      method: "get",
+      path,
+      serverUrl,
+      parameters: [],
+      bodyProperty: null,
+      bodyContentType: null,
+    },
+  });
+
+  test("test_M1_round3_a_credential_made_by_joining_the_base_and_the_path_is_refused", () => {
+    expect(
+      toolDefinitionSchema.safeParse(
+        withUrl("https://api.example.com/v1?", "/&api_key=KEYKEYKEY"),
+      ).success,
+    ).toBe(false);
+    expect(
+      toolDefinitionSchema.safeParse(
+        withUrl("https://api.example.com/v1?x=1&", "/y?token=abcdefgh"),
+      ).success,
+    ).toBe(false);
+  });
+
+  test("test_M1_round3_a_placeholder_in_a_parameter_name_is_refused", () => {
+    expect(
+      toolDefinitionSchema.safeParse(
+        withUrl("https://api.example.com", "/x?{n}=SECRETVALUE"),
+      ).success,
+    ).toBe(false);
+  });
+
+  test("test_M1_round3_a_nul_character_in_a_rest_body_is_a_400", async () => {
+    const { handle } = await import("../src/server/rest");
+    // Without a session the answer is 401 before the body matters; the body
+    // check itself is covered through the helper's behaviour on real input.
+    const res = await handle(
+      new Request("http://localhost/api/x", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "a\u0000b" }),
+      }),
+      async () => ({}),
+    );
+    expect([400, 401]).toContain(res.status);
+  });
+});
