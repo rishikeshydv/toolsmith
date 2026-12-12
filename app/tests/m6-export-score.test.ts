@@ -1,0 +1,559 @@
+import { readFileSync } from "node:fs";
+import { unzipSync, strFromU8 } from "fflate";
+import { beforeAll, describe, expect, test } from "vitest";
+import { generated } from "../scripts/build-export-template.mjs";
+import { buildExport, zipProject } from "../src/server/export/build-export";
+import { createSecret } from "../src/server/secrets-service";
+import { getSecurityScore } from "../src/server/security-service";
+import { createServer, createTool, importTools } from "../src/server/services";
+import { scoreServer, type ScoreInput } from "../src/shared/security-score";
+import { toolDefinitionSchema } from "../src/shared/tool-definition";
+import { makeEnv, restTool } from "./helpers";
+
+const def = (over: Record<string, unknown> = {}) =>
+  toolDefinitionSchema.parse(
+    restTool("https://api.example.com", "/items/{id}", {
+      name: "get_item",
+      description: "Fetches one item by its id from the example service.",
+      inputSchema: {
+        type: "object",
+        properties: { id: { type: "string", maxLength: 40 } },
+        required: ["id"],
+      },
+      source: {
+        kind: "rest",
+        method: "get",
+        path: "/items/{id}",
+        serverUrl: "https://api.example.com",
+        parameters: [{ name: "id", in: "path" }],
+        bodyProperty: null,
+        bodyContentType: null,
+      },
+      ...over,
+    }),
+  );
+
+const clean = (): ScoreInput => ({
+  tools: [def()],
+  files: [
+    { path: "tools.py", content: "import json\n\ndef f():\n    return 1\n" },
+  ],
+  requirements: [],
+  accessKeys: [],
+  now: new Date("2026-12-11T00:00:00Z"),
+});
+
+const pythonTool = (name: string, extra: Record<string, unknown> = {}) =>
+  toolDefinitionSchema.parse({
+    name,
+    description: "Runs a function from the uploaded Python file.",
+    inputSchema: { type: "object", properties: {} },
+    executionType: "python",
+    authRef: null,
+    source: { kind: "python", file: "tools.py", function: "f" },
+    ...extra,
+  });
+
+describe("M6-D3 the score changes when a scored problem is introduced or fixed", () => {
+  test("test_M6_D3_a_clean_server_scores_100_and_an_A", () => {
+    const s = scoreServer(clean());
+    expect(s.score).toBe(100);
+    expect(s.grade).toBe("A");
+    expect(s.findings).toEqual([]);
+  });
+
+  test("test_M6_D3_no_tools_means_no_score_yet", () => {
+    const s = scoreServer({ ...clean(), tools: [], files: [] });
+    expect(s.score).toBeNull();
+    expect(s.grade).toBeNull();
+  });
+
+  // One scored problem per check: [check id, how to introduce it, how to fix it].
+  const cases: [
+    string,
+    (i: ScoreInput) => ScoreInput,
+    (i: ScoreInput) => ScoreInput,
+  ][] = [
+    [
+      "input-validation",
+      (i) => ({
+        ...i,
+        tools: [
+          def({
+            inputSchema: {
+              type: "object",
+              properties: { id: { type: "string" } },
+              required: ["id"],
+            },
+          }),
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "credential-management",
+      (i) => ({
+        ...i,
+        files: [
+          {
+            path: "tools.py",
+            content: `API_KEY = "sk_live_abcdefgh12345678"\n`,
+          },
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "sensitive-data-identification",
+      (i) => ({
+        ...i,
+        tools: [
+          def({
+            inputSchema: {
+              type: "object",
+              properties: {
+                id: { type: "string", maxLength: 40 },
+                password: { type: "string", maxLength: 40 },
+              },
+              required: ["id"],
+            },
+          }),
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "external-service-authentication",
+      (i) => ({
+        ...i,
+        tools: [
+          def({
+            source: {
+              kind: "rest",
+              method: "get",
+              path: "/items/{id}",
+              serverUrl: "http://api.example.com",
+              parameters: [{ name: "id", in: "path" }],
+              bodyProperty: null,
+              bodyContentType: null,
+            },
+          }),
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "secure-coding-practices",
+      (i) => ({
+        ...i,
+        files: [
+          {
+            path: "tools.py",
+            content: "import os\n\ndef f(c):\n    return os.system(c)\n",
+          },
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "tool-behavior-constraints",
+      (i) => ({
+        ...i,
+        tools: [
+          def({
+            inputSchema: {
+              type: "object",
+              properties: {
+                id: { type: "string", maxLength: 40 },
+                path: { type: "string", maxLength: 100 },
+              },
+              required: ["id"],
+            },
+          }),
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "dependency-management",
+      (i) => ({
+        ...i,
+        files: [
+          {
+            path: "tools.py",
+            content: "import requests\n\ndef f():\n    return 1\n",
+          },
+        ],
+      }),
+      (i) => i,
+    ],
+    [
+      "api-key-rotation",
+      (i) => ({
+        ...i,
+        accessKeys: [{ createdAt: "2026-06-01T00:00:00Z", revokedAt: null }],
+      }),
+      (i) => i,
+    ],
+  ];
+  // The fix for each is the matching change to the problem input.
+  const fixes: Record<string, (i: ScoreInput) => ScoreInput> = {
+    "input-validation": (i) => ({ ...i, tools: [def()] }),
+    "credential-management": (i) => ({ ...i, files: clean().files }),
+    "sensitive-data-identification": (i) => ({ ...i, tools: [def()] }),
+    "external-service-authentication": (i) => ({ ...i, tools: [def()] }),
+    "secure-coding-practices": (i) => ({ ...i, files: clean().files }),
+    "tool-behavior-constraints": (i) => ({
+      ...i,
+      tools: [
+        def({
+          inputSchema: {
+            type: "object",
+            properties: {
+              id: { type: "string", maxLength: 40 },
+              path: { type: "string", maxLength: 100, pattern: "^[a-z/]+$" },
+            },
+            required: ["id"],
+          },
+        }),
+      ],
+    }),
+    "dependency-management": (i) => ({
+      ...i,
+      requirements: ["requests==2.32.3"],
+    }),
+    "api-key-rotation": (i) => ({
+      ...i,
+      accessKeys: [
+        {
+          createdAt: "2026-06-01T00:00:00Z",
+          revokedAt: "2026-12-01T00:00:00Z",
+        },
+      ],
+    }),
+  };
+
+  test.each(cases.map((c) => [c[0], c[1]] as const))(
+    "test_M6_D3_%s_lowers_the_score_and_fixing_it_restores_it",
+    (checkId, introduce) => {
+      const base = scoreServer(clean());
+      const worse = scoreServer(introduce(clean()));
+      expect(worse.score).toBeLessThan(base.score!);
+      expect(worse.findings.some((f) => f.checkId === checkId)).toBe(true);
+      const fixed = scoreServer(fixes[checkId]!(introduce(clean())));
+      expect(fixed.score).toBe(100);
+      expect(fixed.findings).toEqual([]);
+    },
+  );
+
+  test("test_M6_D3_the_grade_follows_the_score", () => {
+    const expected = (n: number) =>
+      n >= 90 ? "A" : n >= 80 ? "B" : n >= 70 ? "C" : n >= 60 ? "D" : "F";
+    const loose = def({
+      inputSchema: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+      },
+    });
+    const inputs: ScoreInput[] = [
+      clean(),
+      { ...clean(), tools: [loose] }, // one of five checks fails
+      {
+        ...clean(),
+        tools: [loose],
+        files: [{ path: "tools.py", content: "import os\nos.system('x')\n" }],
+      },
+      {
+        ...clean(),
+        tools: [
+          def({
+            inputSchema: {
+              type: "object",
+              properties: {
+                password: { type: "string" },
+                path: { type: "string" },
+              },
+            },
+            source: {
+              kind: "rest",
+              method: "get",
+              path: "/x",
+              serverUrl: "http://api.example.com",
+              parameters: [],
+              bodyProperty: null,
+              bodyContentType: null,
+            },
+          }),
+        ],
+        files: [{ path: "tools.py", content: "import os\nos.system('x')\n" }],
+      },
+    ];
+    const results = inputs.map((i) => scoreServer(i));
+    for (const r of results) expect(r.grade).toBe(expected(r.score!));
+    expect(results[0]!.grade).toBe("A");
+    expect(results[1]!.grade).toBe("B");
+    expect(new Set(results.map((r) => r.grade)).size).toBeGreaterThanOrEqual(3);
+    // Worse input never scores better.
+    const scores = results.map((r) => r.score!);
+    expect([...scores].sort((a, b) => b - a)).toEqual(scores);
+  });
+});
+
+describe("M6-D4 every lost point links to its checklist item", () => {
+  test("test_M6_D4_each_finding_names_its_item_links_to_it_and_says_how_to_fix_it", () => {
+    const input: ScoreInput = {
+      ...clean(),
+      tools: [
+        def({
+          inputSchema: {
+            type: "object",
+            properties: { token: { type: "string" }, path: { type: "string" } },
+          },
+          source: {
+            kind: "rest",
+            method: "get",
+            path: "/x",
+            serverUrl: "http://api.example.com",
+            parameters: [],
+            bodyProperty: null,
+            bodyContentType: null,
+          },
+        }),
+      ],
+      files: [
+        {
+          path: "tools.py",
+          content: `import requests, subprocess\nKEY = "ghp_${"a".repeat(36)}"\n`,
+        },
+      ],
+      accessKeys: [{ createdAt: "2026-01-01T00:00:00Z", revokedAt: null }],
+    };
+    const result = scoreServer(input);
+    expect(result.findings.length).toBeGreaterThanOrEqual(7);
+    const checks = new Set(result.findings.map((f) => f.checkId));
+    expect(checks.size).toBeGreaterThanOrEqual(7);
+    for (const f of result.findings) {
+      expect(f.item.length).toBeGreaterThan(3);
+      expect(f.url).toMatch(
+        /^https:\/\/github\.com\/slowmist\/MCP-Security-Checklist#[a-z-]+$/,
+      );
+      expect(f.fix.length).toBeGreaterThan(10);
+      expect(f.points).toBeGreaterThan(0);
+      expect(["High", "Medium"]).toContain(f.priority);
+    }
+    // The lost points add up to what the score lost (rounding aside).
+    const lost = result.findings.reduce((n, f) => n + f.points, 0);
+    expect(Math.abs(100 - result.score! - lost)).toBeLessThan(1);
+  });
+});
+
+describe("M6 the score of a stored server", () => {
+  let env: Awaited<ReturnType<typeof makeEnv>>;
+  beforeAll(async () => {
+    env = await makeEnv();
+  }, 60_000);
+
+  test("test_M6_D3_the_score_moves_when_a_tool_is_added_and_fixed", async () => {
+    const user = await env.signUpWithWorkspace("score");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "scored",
+    });
+    expect(
+      (await getSecurityScore(env.db, user.caller, server.id)).score,
+    ).toBeNull();
+    await createTool(env.db, user.caller, server.id, def());
+    expect((await getSecurityScore(env.db, user.caller, server.id)).score).toBe(
+      100,
+    );
+    await createTool(
+      env.db,
+      user.caller,
+      server.id,
+      def({
+        name: "loose",
+        inputSchema: {
+          type: "object",
+          properties: { q: { type: "string" } },
+        },
+      }),
+    );
+    const lower = await getSecurityScore(env.db, user.caller, server.id);
+    expect(lower.score!).toBeLessThan(100);
+    expect(lower.findings[0]!.where).toBe("loose.q");
+  });
+});
+
+describe("M6-T1 export", () => {
+  let env: Awaited<ReturnType<typeof makeEnv>>;
+  const PLANTED = "planted-secret-value-1234567890";
+  const BASIC_PASSWORD = "planted-basic-password-0987654321";
+  let project: Awaited<ReturnType<typeof buildExport>>;
+  let serverId = "";
+
+  beforeAll(async () => {
+    env = await makeEnv();
+    const user = await env.signUpWithWorkspace("export");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "My Export Server!",
+    });
+    serverId = server.id;
+    await createSecret(env.db, user.caller, user.workspaceId, {
+      name: "api-bearer",
+      secret: { type: "bearer", token: PLANTED },
+    });
+    await createSecret(env.db, user.caller, user.workspaceId, {
+      name: "api-basic",
+      secret: {
+        type: "basic",
+        username: "planted-user-name",
+        password: BASIC_PASSWORD,
+      },
+    });
+    await createSecret(env.db, user.caller, user.workspaceId, {
+      name: "api-key",
+      secret: {
+        type: "apiKey",
+        name: "X-Api-Key",
+        in: "header",
+        value: `${PLANTED}-key`,
+      },
+    });
+    for (const [name, auth] of [
+      ["check_bearer", "secret:api-bearer"],
+      ["check_basic", "secret:api-basic"],
+      ["check_key", "secret:api-key"],
+    ] as const) {
+      await createTool(
+        env.db,
+        user.caller,
+        server.id,
+        def({ name, authRef: auth }),
+      );
+    }
+    await importTools(env.db, user.caller, server.id, {
+      definitions: [pythonTool("add_numbers")],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "tools.py", content: "def f():\n    return 1\n" }],
+    });
+    project = await buildExport(env.db, user.caller, server.id);
+  }, 60_000);
+
+  test("test_M6_D1_the_project_has_everything_needed_to_start", () => {
+    expect(project.slug).toBe("my-export-server");
+    expect(Object.keys(project.files).sort()).toEqual(
+      [
+        ".dockerignore",
+        ".env.example",
+        ".gitignore",
+        "Dockerfile",
+        "README.md",
+        "package.json",
+        "python/__toolsmith_harness__.py",
+        "python/tools.py",
+        "secrets.json",
+        "server.js",
+        "tools.json",
+      ].sort(),
+    );
+    const pkg = JSON.parse(project.files["package.json"]!);
+    expect(pkg.scripts.start).toBe("node server.js");
+    expect(pkg.dependencies["@modelcontextprotocol/sdk"]).toMatch(
+      /^\d+\.\d+\.\d+$/,
+    );
+    expect(pkg.dependencies.ajv).toMatch(/^\d+\.\d+\.\d+$/);
+    const tools = JSON.parse(project.files["tools.json"]!);
+    expect(tools.tools.map((t: { name: string }) => t.name).sort()).toEqual([
+      "add_numbers",
+      "check_basic",
+      "check_bearer",
+      "check_key",
+    ]);
+    expect(project.files["README.md"]).toContain("npm install");
+    expect(project.files["README.md"]).toContain("npm start");
+  });
+
+  test("test_M6_D1_each_credential_is_an_environment_variable_named_in_the_documentation", () => {
+    const secretsJson = JSON.parse(project.files["secrets.json"]!);
+    expect(secretsJson["api-bearer"].env).toEqual({
+      token: "TS_SECRET_API_BEARER_TOKEN",
+    });
+    expect(secretsJson["api-basic"].env).toEqual({
+      username: "TS_SECRET_API_BASIC_USERNAME",
+      password: "TS_SECRET_API_BASIC_PASSWORD",
+    });
+    expect(secretsJson["api-key"]).toEqual({
+      type: "apiKey",
+      meta: { in: "header", name: "X-Api-Key" },
+      env: { value: "TS_SECRET_API_KEY_VALUE" },
+    });
+    const example = project.files[".env.example"]!;
+    for (const v of [
+      "TS_SECRET_API_BEARER_TOKEN",
+      "TS_SECRET_API_BASIC_USERNAME",
+      "TS_SECRET_API_BASIC_PASSWORD",
+      "TS_SECRET_API_KEY_VALUE",
+    ]) {
+      expect(example).toContain(`${v}=\n`);
+      expect(project.files["README.md"]).toContain(`\`${v}\``);
+    }
+  });
+
+  test("test_M6_D2_no_exported_file_contains_a_credential_in_any_form", () => {
+    const zipped = zipProject(project);
+    const unpacked = unzipSync(zipped);
+    const everything = [
+      ...Object.values(project.files),
+      ...Object.values(unpacked).map((b) => strFromU8(b)),
+      strFromU8(zipped, true),
+    ].join("\n");
+    for (const secret of [
+      PLANTED,
+      `${PLANTED}-key`,
+      BASIC_PASSWORD,
+      "planted-user-name",
+      `planted-user-name:${BASIC_PASSWORD}`,
+    ]) {
+      for (const form of [
+        secret,
+        Buffer.from(secret).toString("base64"),
+        encodeURIComponent(secret),
+        Buffer.from(secret).toString("hex"),
+      ]) {
+        expect(everything).not.toContain(form);
+      }
+    }
+    expect(
+      Object.keys(unpacked).every((p) => p.startsWith("my-export-server/")),
+    ).toBe(true);
+  });
+
+  test("test_M6_T1_a_python_free_server_exports_no_python_files", async () => {
+    const user = await env.signUpWithWorkspace("nopy");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "REST only",
+    });
+    await createTool(env.db, user.caller, server.id, def());
+    const out = await buildExport(env.db, user.caller, server.id);
+    expect(Object.keys(out.files).some((f) => f.startsWith("python/"))).toBe(
+      false,
+    );
+    expect(out.files["Dockerfile"]).not.toContain("python3");
+    expect(out.files["secrets.json"]).toBe("{}\n");
+    expect(serverId).not.toBe(server.id);
+  });
+
+  test("test_M6_T1_the_server_program_and_python_harness_are_the_current_ones", () => {
+    const text = generated();
+    expect(readFileSync("src/server/export/template-source.ts", "utf8")).toBe(
+      text,
+    );
+    expect(project.files["server.js"]).toBe(
+      readFileSync("export-template/server.js", "utf8"),
+    );
+    expect(project.files["python/__toolsmith_harness__.py"]).toBe(
+      readFileSync("../sandbox/src/toolsmith_sandbox/harness.py", "utf8"),
+    );
+  });
+});

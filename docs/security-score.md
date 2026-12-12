@@ -1,0 +1,53 @@
+# Security score v1
+
+A 0–100 score and an A–F grade for each server, from the checks of the [SlowMist MCP Security Checklist](https://github.com/slowmist/MCP-Security-Checklist) that can be tested automatically from what a server contains. It is shown on the server page while building (`GET /api/v1/servers/<id>/security-score`) and every lost point names its checklist item, links to its section and says how to fix it.
+
+Checklist read on 2026-12-11 (the "MCP Server (MCP Plugin) Security" part: 57 items; the client, host, multi-MCP and cryptocurrency parts are about other components and are not scored).
+
+## How the score is computed
+
+- Each check is worth its checklist priority: **High = 3, Medium = 2** (Low items are not scored).
+- Each check looks at *units*: for example every input of every tool, every Python file, every access key. The share of units that pass is the check's result.
+- The score is the weighted share of passing units over the checks that **apply to this server** (a check with nothing to look at, such as the Python checks for a REST-only server, is left out rather than counted as a pass). It is rounded to one decimal.
+- Grade: **A** 90 and up, **B** 80, **C** 70, **D** 60, **F** below 60. A server with no tools has no score yet.
+- Every failing unit is one finding, with the points it costs (so the findings add up to the points lost, within rounding). Findings are listed largest first.
+- The score is a pure function of the server's current tools, files, pinned packages and access keys (`app/src/shared/security-score.ts`), so it is the same on every request and moves when anything it looks at changes.
+
+## Checks that are scored (8)
+
+| Check id | Checklist item (section, priority) | Weight | Unit | Fails when | Fix shown |
+| --- | --- | --- | --- | --- | --- |
+| `input-validation` | Input Validation (Tools Security, High) | 3 | each input of each tool | the input accepts any value of its type: text without `maxLength`, `pattern`, `format` or `enum`; a number without both bounds; a list without `maxItems`; an object without listed properties and `additionalProperties: false` | what to add to the input schema |
+| `credential-management` | Credential Management (Server Authentication & Authorization, High) | 3 | each tool definition and each file | it contains something shaped like a credential (cloud, GitHub, Slack, OpenAI/Anthropic-style keys, private keys, JWTs, `Bearer …`, `password = "…"`) | remove it; use the vault |
+| `sensitive-data-identification` | Sensitive Data Identification (Data Security & Privacy, High) | 3 | each input of each tool | the input is named like a secret (`password`, `token`, `api_key`, `authorization`, `private_key`, `credential`, …), so the credential would pass through the model | use the vault credential instead |
+| `external-service-authentication` | External Service Authentication (Server Authentication & Authorization, High) | 3 | each REST tool | its base URL is plain `http` to a host that is not loopback (it says if a credential is sent that way) | switch to https |
+| `secure-coding-practices` | Secure Coding Practices (Tools Security, High) | 3 | each Python file | it calls `eval`, `exec`, `os.system`/`popen`, `subprocess`, `pickle.load`, `marshal.load`, `__import__` or `ctypes` (comment lines are ignored) | use a plain call or a library |
+| `tool-behavior-constraints` | Tool Behavior Constraints (Tools Security, High) | 3 | each input named `path`, `file`, `filename`, `dir`, `url`, `uri`, `host`, `endpoint`, `command`, `cmd`, `shell`, `script`, `code`, `expression` or `sql` | it has no `enum`, `const` or `pattern`, so the model may point the tool anywhere | restrict it |
+| `dependency-management` | Dependency Management (Supply Chain Security, High) | 3 | each third-party module a Python file imports | no exact pin for it (`name==1.2.3`) is listed under the server's Python packages (standard-library and uploaded modules are excluded; a small table maps import names such as `yaml` to `pyyaml`) | add the pin |
+| `api-key-rotation` | API Key Rotation (Server Authentication & Authorization, Medium) | 2 | each active access key | it is more than 90 days old | create a new key, revoke the old one |
+
+Known limits of these checks: they are pattern and structure checks, not a full analysis (a credential split over two strings, a call hidden behind an alias, or an import name that differs from its package name and is not in the small table will be missed or flagged wrongly); `credential-management` can only see definitions and Python files; the stdlib list is Python 3.13's.
+
+## Items the platform provides (not scored)
+
+These are properties of Toolsmith itself, the same for every server, so scoring them would add the same number to every score. They are listed so nobody mistakes "not scored" for "missing".
+
+| Checklist item | How Toolsmith provides it | Where it is tested |
+| --- | --- | --- |
+| Tool Isolation; Isolation Environment (High) | Python tools run in a separate process confined by the operating system (macOS Seatbelt for development, Linux bubblewrap), with no network, no host files and an empty environment | M4-D4 |
+| Credential Management — storage (High) | AES-256-GCM vault; credentials are never in definitions, logs, API answers, traces or exports | M1, M3, M6-D2 |
+| Data Encryption (High); Data Isolation (High); Data Access Control (High) | vault encryption; workspace membership scopes every read | M1 |
+| Access Control; Resource Access Control; Isolation Between MCP Instances (High) | per-server access keys that open only their own server; one gateway answer never reaches another server's tools or secrets | M5-D3, M5-D5 |
+| Resource Limits (Medium) | time, output-size and memory limits on every call; per-account limits on imports and validation | M2, M3, M4 |
+| Error Handling (Medium) | credentials are scrubbed from upstream answers and errors | M3 |
+
+## Items not covered in v1, and why
+
+| Checklist item | Why not |
+| --- | --- |
+| API Rate Limiting; Detailed Logging; Security Event Alerts; Anomaly Detection; Centralized Log Management; Log Integrity; Audit Capability; Background Activity Monitoring | need running infrastructure and are Phase 2 (P1/P2); nothing a server's contents can show |
+| Integrity Verification Mechanisms; Remote Validation; Secure Boot; Package Integrity (hashes) | need signing and attestation of builds; exports are not signed in the MVP |
+| Container Security; Least Privilege; Lifecycle Management; Shutdown Cleanup; Health Check Mechanism; Activity Restrictions | properties of how a server is deployed, which the MVP does not do for the user (the exported `Dockerfile` runs as a non-root user, but the score cannot see how it is run) |
+| Service Identity Authentication; Environment Variable Security (Medium) | the exported project reads credentials from the environment and never logs them, but nothing in a server's contents can show it |
+| Data Minimization; Output Encoding; Resource Template Security; Sensitive Resource Labeling; Tool Permission Control; Tool Permission Separation; Namespace Isolation; Third-party Interface Response Security; Data Validation | need a judgement about what a tool *should* do; planned with the policy engine (P2) |
+| Code Obfuscation & Hardening (Low); Cross-platform Compatibility Testing; Platform-specific Risk Assessment; Client-specific Handling; Source Verification; Secure Build; System Resource Isolation | not testable from a server's contents, or Low priority |

@@ -4,3 +4,4 @@ pnpm-lock.yaml
 drizzle
 next-env.d.ts
 src/server/importers/openapi-worker-source.ts
+src/server/export/template-source.ts

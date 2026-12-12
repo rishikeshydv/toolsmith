@@ -1,5 +1,6 @@
 "use client";
 
+import { SecurityScorePanel } from "@/components/security-score-panel";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
@@ -75,8 +76,17 @@ export default function ServerPage() {
         )}
         <Link href={`/servers/${serverId}/chat`}>Try Chat</Link>
         <Link href={`/servers/${serverId}/publish`}>Publish</Link>
+        <a href={`/api/v1/servers/${serverId}/export`} download>
+          Export (Node.js project)
+        </a>
       </nav>
       <h1>{server.data?.name ?? "Server"}</h1>
+      <SecurityScorePanel
+        serverId={serverId}
+        refreshKey={(tools.data ?? [])
+          .map((t) => `${t.id}:${t.version}`)
+          .join(",")}
+      />
 
       <div className="columns">
         <section>
