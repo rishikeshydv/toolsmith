@@ -16,7 +16,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
 | M5 | Publish to a live endpoint | Ready for verification (attempt 1) |
-| M6 | Export and security score | Not started |
+| M6 | Export and security score | Ready for verification (attempt 1) |
 | GATE-MVP | MVP exit gate | Not started |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |

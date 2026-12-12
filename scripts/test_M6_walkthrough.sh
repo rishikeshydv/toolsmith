@@ -152,7 +152,7 @@ for secret in "$BEARER" "$HEADER" "$QUERY" "$BASIC_PASS" "$BASIC_USER:$BASIC_PAS
   done
 done
 check "M6-D2 no planted credential is in any exported file or in the zip (raw, base64 or hex)" 0 "$leaks"
-check "M6-D2 the project lists the variables to fill in" 4 "$(grep -c '^TS_SECRET_' "$proj/.env.example")"
+check "M6-D2 the project lists the variables to fill in" 5 "$(grep -c '^TS_SECRET_' "$proj/.env.example")"
 check "M6-D2 the .env file is git- and docker-ignored" 2 "$(grep -c '^.env$' "$proj/.gitignore" "$proj/.dockerignore" | awk -F: '{s+=$2} END {print s}')"
 
 echo "     installing the exported project (npm install)..."
@@ -219,7 +219,7 @@ check "M6-D1 and no request was made without it" "$before" "$(upstream_log | jq 
 # --- serving over HTTP ---
 (cd "$proj" && MCP_AUTH_TOKEN= node server.js --http >"$tmp/nohttp.log" 2>&1); check "M6-D1 HTTP mode refuses to start without MCP_AUTH_TOKEN" 1 "$?"
 http_token="$(openssl rand -hex 24)"
-(cd "$proj" && MCP_AUTH_TOKEN="$http_token" PORT="$http_port" node server.js --http >"$tmp/http.log" 2>&1) &
+(cd "$proj" && MCP_AUTH_TOKEN="$http_token" PORT="$http_port" exec node server.js --http >"$tmp/http.log" 2>&1) &
 http_pid=$!; pids+=($http_pid)
 wait_for_http=0; for _ in $(seq 1 30); do curl -s -o /dev/null "http://127.0.0.1:$http_port/mcp" && break; sleep 0.5; done
 rpc='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
