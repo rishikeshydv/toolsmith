@@ -62,7 +62,7 @@ const tooLarge = (limit: number) =>
  * bytes, so a huge or endless body (even without a Content-Length header)
  * cannot fill the server's memory.
  */
-export export async function readLimited(
+export async function readLimited(
   request: Request,
   limit: number,
 ): Promise<string> {
@@ -84,4 +84,3 @@ export export async function readLimited(
   }
   return Buffer.concat(chunks).toString("utf8");
 }
-

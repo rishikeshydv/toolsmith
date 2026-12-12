@@ -20,13 +20,6 @@ export function withWarnings<T extends { definition: ToolDefinition }>(
 /** The biggest request body any endpoint reads. Imports allow up to 5 MB of text. */
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
-const tooLarge = () =>
-  new AppError(
-    413,
-    "payload_too_large",
-    "the request body is larger than 10 MB",
-  );
-
 interface RestContext {
   db: Db;
   auth: Auth;
@@ -87,4 +80,3 @@ export async function handle(
     );
   }
 }
-

@@ -100,14 +100,12 @@ describe("M3 executor behaviour", () => {
   });
 
   test("test_M3_credentials_in_the_url_are_refused", async () => {
-    const err = await failure(
-      executeRest(
-        def("http://user:pass12345@127.0.0.1:1", "/x"),
-        {},
-        null,
-        local,
-      ),
-    );
+    // Saving such a tool is refused now (see m1-hardening.test.ts); the call
+    // refuses it too, for a definition stored before that rule or built by hand.
+    const stored = def("http://127.0.0.1:1", "/x");
+    (stored.source as { serverUrl: string }).serverUrl =
+      "http://user:pass12345@127.0.0.1:1";
+    const err = await failure(executeRest(stored, {}, null, local));
     expect(err.code).toBe("invalid_url");
   });
 

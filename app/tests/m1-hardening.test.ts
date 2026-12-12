@@ -1,0 +1,251 @@
+import { randomBytes } from "node:crypto";
+import { beforeAll, describe, expect, test } from "vitest";
+import { createAuth } from "../src/server/auth";
+import { mapDbError } from "../src/server/db-errors";
+import { AppError } from "../src/server/errors";
+import {
+  assertSameOrigin,
+  withLimitedBody,
+} from "../src/server/request-guards";
+import { assertVaultKey, createSecret } from "../src/server/secrets-service";
+import { createServer, createTool } from "../src/server/services";
+import { resetVaultKeyForTests } from "../src/server/vault";
+import { toolDefinitionSchema } from "../src/shared/tool-definition";
+import { makeEnv, restTool } from "./helpers";
+
+let env: Awaited<ReturnType<typeof makeEnv>>;
+beforeAll(async () => {
+  env = await makeEnv();
+}, 60_000);
+
+const refused = async (p: Promise<unknown>) =>
+  p.then(
+    () => null,
+    (e: unknown) => e,
+  );
+
+describe("M1-D3 a credential written into a tool's URL is refused when the tool is saved", () => {
+  const withUrl = (serverUrl: string, path = "/x") => ({
+    ...restTool("https://api.example.com", path),
+    source: {
+      kind: "rest",
+      method: "get",
+      path,
+      serverUrl,
+      parameters: [],
+      bodyProperty: null,
+      bodyContentType: null,
+    },
+  });
+
+  test.each([
+    ["user:password@host", "http://admin:s3cretpass@api.example.com", "/x"],
+    ["a user name only", "https://admin@api.example.com", "/x"],
+    [
+      "api_key in the base URL",
+      "https://api.example.com/?api_key=abc123def",
+      "/x",
+    ],
+    ["token in the path", "https://api.example.com", "/x?token=abc123def456"],
+    [
+      "key in the path",
+      "https://api.example.com",
+      "/x?a=1&key=AIzaSyD-literal",
+    ],
+  ])("test_M1_D3_%s_is_refused", (_label, serverUrl, path) => {
+    const parsed = toolDefinitionSchema.safeParse(withUrl(serverUrl, path));
+    expect(parsed.success).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues)).toContain("vault");
+  });
+
+  test("test_M1_D3_a_placeholder_or_plain_url_is_accepted", () => {
+    for (const [serverUrl, path] of [
+      ["https://api.example.com", "/items/{id}?api_key={key}"],
+      ["https://api.example.com", "/x"],
+      ["https://api.example.com/v1", "/x?page=2"],
+    ] as const) {
+      expect(
+        toolDefinitionSchema.safeParse(withUrl(serverUrl, path)).success,
+      ).toBe(true);
+    }
+  });
+
+  test("test_M1_D3_it_is_refused_through_the_service_too", async () => {
+    const user = await env.signUpWithWorkspace("urlcred");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "s",
+    });
+    const err = await refused(
+      createTool(
+        env.db,
+        user.caller,
+        server.id,
+        withUrl("http://admin:s3cretpass@api.example.com"),
+      ),
+    );
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).status).toBe(400);
+    expect(JSON.stringify((err as AppError).toJSON())).not.toContain(
+      "s3cretpass",
+    );
+  });
+});
+
+describe("M1 names and bodies have size limits", () => {
+  test("test_M1_a_name_over_100_characters_is_refused_at_sign_up_and_for_workspaces", async () => {
+    const auth = createAuth(env.db);
+    const long = "x".repeat(101);
+    const err = await refused(
+      auth.api.signUpEmail({
+        body: {
+          name: long,
+          email: "long@example.com",
+          password: "correct-horse-battery",
+        },
+      }),
+    );
+    expect(err).not.toBeNull();
+    const user = await env.signUpWithWorkspace("longws");
+    const headers = new Headers();
+    const created = await refused(
+      auth.api.createOrganization({
+        body: { name: long, slug: "long-slug-1", userId: user.caller.userId },
+        headers,
+      }),
+    );
+    expect(created).not.toBeNull();
+    // A normal name still works.
+    const ok = await auth.api.signUpEmail({
+      body: {
+        name: "x".repeat(100),
+        email: "fine@example.com",
+        password: "correct-horse-battery",
+      },
+    });
+    expect(ok.user.id).toBeTruthy();
+  });
+
+  test("test_M1_a_request_body_over_the_limit_is_refused_even_without_a_content_length", async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("x".repeat(2000)));
+        controller.close();
+      },
+    });
+    const request = new Request("http://localhost/api/x", {
+      method: "POST",
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const err = await refused(withLimitedBody(request, 1000));
+    expect((err as AppError).status).toBe(413);
+    const small = await withLimitedBody(
+      new Request("http://localhost/api/x", { method: "POST", body: "{}" }),
+      1000,
+    );
+    expect(await small.text()).toBe("{}");
+  });
+});
+
+describe("M1 a request from another site is refused", () => {
+  const post = (origin: string | null, method = "POST") =>
+    new Request("http://localhost:3000/api/v1/servers", {
+      method,
+      headers: origin ? { origin } : {},
+    });
+
+  test("test_M1_another_origin_is_refused_for_changes_but_not_for_reads", () => {
+    expect(() => assertSameOrigin(post("http://localhost:3001"))).toThrow(
+      AppError,
+    );
+    expect(() => assertSameOrigin(post("https://evil.example"))).toThrow(
+      AppError,
+    );
+    expect(() =>
+      assertSameOrigin(post("http://localhost:3001", "GET")),
+    ).not.toThrow();
+  });
+
+  test("test_M1_the_apps_own_origin_and_calls_without_an_origin_pass", () => {
+    expect(() => assertSameOrigin(post("http://localhost:3000"))).not.toThrow();
+    expect(() => assertSameOrigin(post(null))).not.toThrow();
+  });
+});
+
+describe("M1 database errors a user's input can cause are clean answers", () => {
+  test("test_M1_a_nul_character_in_a_name_is_a_400_not_a_500", async () => {
+    const user = await env.signUpWithWorkspace("nul");
+    const err = await refused(
+      createServer(env.db, user.caller, user.workspaceId, { name: "a\u0000b" }),
+    );
+    expect(err).not.toBeNull();
+    const mapped = err instanceof AppError ? err : mapDbError(err);
+    expect(mapped?.status).toBe(400);
+  });
+
+  test("test_M1_a_unique_violation_is_a_409", () => {
+    expect(mapDbError({ code: "23505" })?.status).toBe(409);
+    expect(mapDbError({ cause: { code: "23505" } })?.status).toBe(409);
+    expect(mapDbError(new Error("other"))).toBeNull();
+  });
+});
+
+describe("M1 the vault key and the signing secret are checked at start", () => {
+  const original = process.env["VAULT_MASTER_KEY"];
+  const restore = () => {
+    if (original === undefined) delete process.env["VAULT_MASTER_KEY"];
+    else process.env["VAULT_MASTER_KEY"] = original;
+    resetVaultKeyForTests();
+  };
+
+  test("test_M1_a_key_that_does_not_open_the_stored_secrets_stops_the_start", async () => {
+    try {
+      process.env["VAULT_MASTER_KEY"] = randomBytes(32).toString("base64");
+      resetVaultKeyForTests();
+      const user = await env.signUpWithWorkspace("vaultcheck");
+      await createSecret(env.db, user.caller, user.workspaceId, {
+        name: "k",
+        secret: { type: "bearer", token: "bearer-token-12345" },
+      });
+      await expect(assertVaultKey(env.db)).resolves.toBeUndefined();
+      process.env["VAULT_MASTER_KEY"] = randomBytes(32).toString("base64");
+      resetVaultKeyForTests();
+      await expect(assertVaultKey(env.db)).rejects.toThrow(/does not match/);
+    } finally {
+      restore();
+    }
+  });
+
+  test("test_M1_a_missing_or_short_key_is_a_clear_error_at_start_when_data_persists", async () => {
+    try {
+      process.env["VAULT_MASTER_KEY"] =
+        Buffer.from("too short").toString("base64");
+      resetVaultKeyForTests();
+      await expect(assertVaultKey(env.db)).rejects.toThrow(/32 bytes/);
+    } finally {
+      restore();
+    }
+  });
+
+  test("test_M1_without_a_signing_secret_persistent_data_refuses_to_start", () => {
+    const saved = {
+      s: process.env["BETTER_AUTH_SECRET"],
+      d: process.env["PGLITE_DIR"],
+    };
+    try {
+      delete process.env["BETTER_AUTH_SECRET"];
+      process.env["PGLITE_DIR"] = "/tmp/x-not-used";
+      expect(() => createAuth(env.db)).toThrow(
+        /BETTER_AUTH_SECRET is required/,
+      );
+      process.env["BETTER_AUTH_SECRET"] =
+        "a-real-secret-for-this-test-0123456789";
+      expect(() => createAuth(env.db)).not.toThrow();
+    } finally {
+      if (saved.s === undefined) delete process.env["BETTER_AUTH_SECRET"];
+      else process.env["BETTER_AUTH_SECRET"] = saved.s;
+      if (saved.d === undefined) delete process.env["PGLITE_DIR"];
+      else process.env["PGLITE_DIR"] = saved.d;
+    }
+  });
+});
