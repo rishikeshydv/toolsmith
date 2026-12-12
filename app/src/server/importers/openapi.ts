@@ -138,8 +138,8 @@ function scanDocument(root: unknown): Scan {
  * clock on the wall on purpose: a busy machine stretches the wall clock a
  * lot, and CPU time much less. It is not immune: on a machine with every core
  * busy the same parse uses more CPU time too, so a spec near the limit can be
- * refused by accident, and a refusal is charged to its sender only lightly
- * (see `openapi-isolated.ts`). The check is cooperative: loops call
+ * refused by accident; a refusal is charged to its sender like a timeout
+ * (see `openapi-isolated.ts` for why). The check is cooperative: loops call
  * `checkDeadline`.
  */
 const IMPORT_DEADLINE_MS = 5000;

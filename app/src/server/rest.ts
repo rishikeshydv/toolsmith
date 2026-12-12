@@ -66,11 +66,13 @@ export async function handle(
         }
       }
     }
-    if (containsNul(body)) {
+    const nulAt = locateNul(body);
+    if (nulAt !== null) {
       throw new AppError(
         400,
         "invalid_input",
-        "text may not contain the NUL (zero) character",
+        `${nulAt}: text may not contain the NUL (zero) character`,
+        [{ path: nulAt, message: "contains a NUL (zero) character" }],
       );
     }
     const result = await run({ db, auth, caller, request, body });
@@ -88,24 +90,45 @@ export async function handle(
   }
 }
 
-/** True if any text anywhere in a parsed JSON body contains a NUL character (Postgres cannot store it). */
-function containsNul(value: unknown): boolean {
-  const stack: unknown[] = [value];
+/**
+ * Where in a parsed JSON body the first NUL character is, or null. Postgres
+ * cannot store a NUL, so it is refused before anything runs, but it must say
+ * where: for an uploaded file that is the file's own path, otherwise the JSON
+ * path of the text (`content`, `name`, `files.3.content`).
+ */
+export function locateNul(value: unknown): string | null {
+  const stack: { node: unknown; path: string; file: string | null }[] = [
+    { node: value, path: "", file: null },
+  ];
   let seen = 0;
   while (stack.length > 0 && seen < 1_000_000) {
-    const item = stack.pop();
+    const { node, path, file } = stack.pop()!;
     seen += 1;
-    if (typeof item === "string") {
-      if (item.includes("\u0000")) return true;
-    } else if (item !== null && typeof item === "object") {
-      if (Array.isArray(item)) stack.push(...item);
-      else {
-        for (const [k, v] of Object.entries(item)) {
-          if (k.includes("\u0000")) return true;
-          stack.push(v);
+    if (typeof node === "string") {
+      if (node.includes("\u0000")) return file ?? (path || "the request");
+    } else if (node !== null && typeof node === "object") {
+      if (Array.isArray(node)) {
+        node.forEach((item, i) =>
+          stack.push({
+            node: item,
+            path: path ? `${path}.${i}` : `${i}`,
+            file,
+          }),
+        );
+      } else {
+        const record = node as Record<string, unknown>;
+        // An uploaded file is named by its own path.
+        const name =
+          typeof record["path"] === "string" &&
+          typeof record["content"] === "string"
+            ? record["path"]
+            : file;
+        for (const [k, v] of Object.entries(record)) {
+          if (k.includes("\u0000")) return name ?? (path || "the request");
+          stack.push({ node: v, path: path ? `${path}.${k}` : k, file: name });
         }
       }
     }
   }
-  return false;
+  return null;
 }

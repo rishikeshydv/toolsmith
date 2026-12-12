@@ -454,3 +454,28 @@ describe("M1 round three: what the third verification left", () => {
     expect([400, 401]).toContain(res.status);
   });
 });
+
+describe("M2 and M1: a NUL character is refused and located", () => {
+  test("test_M2_D3_a_nul_in_an_uploaded_file_names_the_file", async () => {
+    const { locateNul } = await import("../src/server/rest");
+    const files = Array.from({ length: 32 }, (_, i) => ({
+      path: `f${i}.py`,
+      content: i === 17 ? "x = 1\u0000\n" : "x = 1\n",
+    }));
+    files[17]!.path = "hidden.py";
+    expect(locateNul({ files })).toBe("hidden.py");
+  });
+
+  test("test_M2_D3_a_nul_in_a_spec_or_a_name_says_where", async () => {
+    const { locateNul } = await import("../src/server/rest");
+    expect(locateNul({ content: "openapi: 3.0.0\u0000" })).toBe("content");
+    expect(locateNul({ name: "a\u0000b" })).toBe("name");
+    expect(locateNul({ nested: { list: ["ok", "b\u0000"] } })).toBe(
+      "nested.list.1",
+    );
+    expect(locateNul({ "k\u0000ey": 1 })).toBe("the request");
+    expect(
+      locateNul({ files: [{ path: "a.py", content: "fine" }] }),
+    ).toBeNull();
+  });
+});

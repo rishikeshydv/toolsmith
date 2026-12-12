@@ -489,7 +489,7 @@ describe("process pool", () => {
     }
   }, 40_000);
 
-  test("test_M3_isolation_one_penalty_ranks_an_account_behind_a_newcomer_and_makes_it_evictable", async () => {
+  test("test_M3_isolation_one_penalty_ranks_an_account_behind_a_newcomer", async () => {
     const pool = workPool(100, 60_000, 1);
     const order: string[] = [];
     pool.penalize("refused-once");
