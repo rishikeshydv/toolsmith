@@ -48,6 +48,40 @@ const unavailable = (detail: string) =>
     `the Python sandbox could not be reached or gave a bad answer (${detail})`,
   );
 
+/** What the sandbox accepts in one call (`MAX_FILES`, `MAX_TOTAL_BYTES` there). */
+const SANDBOX_MAX_FILES = 200;
+const SANDBOX_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * The files to send for one call. Every file of the server when they fit what
+ * the sandbox takes (a tool may load any of them, however it names them). A
+ * larger server sends only what this tool can load, by the rule the score and
+ * the export use; if even that is too much, the call is refused with a clear
+ * message.
+ */
+function filesForSandbox(
+  files: PythonFile[],
+  def: ToolDefinition,
+  ownFile: string,
+): PythonFile[] {
+  const bytes = (list: PythonFile[]) =>
+    list.reduce((total, f) => total + f.content.length, 0);
+  if (files.length <= SANDBOX_MAX_FILES && bytes(files) <= SANDBOX_MAX_BYTES) {
+    return files;
+  }
+  const needed = new Set(referencedPythonFiles([def], files));
+  needed.add(ownFile);
+  const sent = files.filter((f) => needed.has(f.path));
+  if (sent.length > SANDBOX_MAX_FILES || bytes(sent) > SANDBOX_MAX_BYTES) {
+    throw new AppError(
+      400,
+      "too_many_files",
+      `this tool uses ${sent.length} Python files (${Math.ceil(bytes(sent) / 1024 / 1024)} MB), and at most ${SANDBOX_MAX_FILES} files and 10 MB can run in one call; split the server, or import only the files your tools need`,
+    );
+  }
+  return sent;
+}
+
 /**
  * Runs a Python tool in the sandbox worker and returns what happened.
  *
@@ -81,12 +115,7 @@ export async function executePython(
     );
   }
   await validateArguments(def, args, owner);
-  // The sandbox takes at most 200 files (and 10 MB) in one call, and a server
-  // may hold far more files than that, so send only what this tool can load
-  // (the same rule the score and the export use).
-  const needed = new Set(referencedPythonFiles([def], files));
-  needed.add(source.file);
-  const sent = files.filter((f) => needed.has(f.path));
+  const sent = filesForSandbox(files, def, source.file);
 
   const base = process.env["SANDBOX_URL"] ?? "http://localhost:8082";
   const token = process.env["SANDBOX_TOKEN"];
