@@ -359,7 +359,7 @@ describe("process pool", () => {
         await pool.run("old", { ms: 300, who: "old" }, 10_000);
       }
       const now = real.call(Date);
-      Date.now = () => now + 20 * 60_000; // twenty minutes later
+      Date.now = () => now + 3 * 60 * 60_000; // three hours later
       const order: string[] = [];
       const blocker = pool.run("blocker", { ms: 200, who: "blocker" }, 10_000);
       const a = pool
@@ -375,4 +375,135 @@ describe("process pool", () => {
       Date.now = real;
     }
   }, 40_000);
+
+  test("test_M3_isolation_a_newcomer_goes_before_callers_that_already_have_a_job_running", async () => {
+    const pool = workPool(100, 60_000, 2);
+    const order: string[] = [];
+    // Two attacker accounts each have a job running; each also has one waiting.
+    const running = ["a1", "a2"].map((who) =>
+      pool.run(who, { ms: 2200, who }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const waitingAttackers = ["a1", "a2"].map((who) =>
+      pool.run(who, { ms: 50, who }, 10_000).then((r) => (order.push(who), r)),
+    );
+    // A brand-new caller arrives after them and must still go first.
+    const victim = pool
+      .run("victim", { who: "victim" }, 10_000)
+      .then((r) => (order.push("victim"), r));
+    await Promise.all([...running, ...waitingAttackers, victim]);
+    expect(order[0]).toBe("victim");
+  }, 40_000);
+
+  test("test_M3_isolation_a_job_that_expired_while_waiting_does_not_cost_its_owner", async () => {
+    const pool = workPool(100, 700, 1);
+    const order: string[] = [];
+    const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
+    // "known" waits out its time behind the blocker, which is not its fault.
+    const first = await pool.run("known", { who: "known" }, 10_000);
+    expect(first.kind).toBe("expired");
+    // Its next job must rank like a newcomer's, not behind it.
+    const again = pool
+      .run("known", { who: "known" }, 10_000)
+      .then((r) => (order.push("known"), r));
+    const other = pool
+      .run("stranger", { who: "stranger" }, 10_000)
+      .then((r) => (order.push("stranger"), r));
+    await Promise.all([blocker, again, other]);
+    expect(order).toEqual(["known", "stranger"]);
+  }, 30_000);
+
+  test("test_M3_isolation_accounts_that_cost_the_same_do_not_throw_each_other_out", async () => {
+    const pool = workPool(3, 20_000, 1);
+    const blocker = pool.run("blocker", { ms: 1200, who: "blocker" }, 10_000);
+    const first = [0, 1, 2].map((i) =>
+      pool.run(`a${i}`, { who: `a${i}` }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    // The queue is full of single-job callers that have cost nothing. A
+    // newcomer who costs the same is turned away, and being turned away does
+    // not let it (or anyone it would have thrown out) start a chain of evictions.
+    const outcomes = await Promise.all(
+      ["x", "y", "z"].map((who) =>
+        pool.run(who, { who }, 10_000).then(
+          (r) => r.kind,
+          () => "refused",
+        ),
+      ),
+    );
+    expect(outcomes).toEqual(["refused", "refused", "refused"]);
+    const kept = await Promise.all([blocker, ...first]);
+    expect(kept.every((r) => r.kind === "ok")).toBe(true);
+  }, 30_000);
+
+  test("test_M3_isolation_a_newcomer_takes_a_place_from_a_caller_holding_several", async () => {
+    const pool = workPool(4, 20_000, 1);
+    const blocker = pool.run("blocker", { ms: 1200, who: "blocker" }, 10_000);
+    // Two callers hold two places each and fill the queue.
+    const crowd = [0, 0, 1, 1].map((i) =>
+      pool.run(`crowd${i}`, { who: `crowd${i}` }, 10_000),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    // A newcomer is not turned away: it takes the newest place of a caller
+    // that holds more than one.
+    const newcomer = await Promise.race([
+      pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+        (r) => r.kind,
+        () => "refused",
+      ),
+      new Promise((r) => setTimeout(() => r("pending"), 200)),
+    ]);
+    expect(newcomer).toBe("pending");
+    const results = await Promise.all([blocker, ...crowd]);
+    expect(results.filter((r) => r.kind === "expired")).toHaveLength(1);
+  }, 30_000);
+
+  test("test_M3_isolation_a_caller_that_timed_out_stays_evictable_for_a_long_while", async () => {
+    const pool = workPool(2, 20_000, 1);
+    const real = Date.now;
+    try {
+      // Two accounts each time out once (a slow job with a short limit).
+      for (const who of ["c0", "c1"]) {
+        const r = await pool.run(who, { ms: 5000, who }, 200);
+        expect(r.kind).toBe("timeout");
+      }
+      const now = real.call(Date);
+      Date.now = () => now + 10 * 60_000; // ten minutes later, flood still on
+      const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
+      await new Promise((r) => setTimeout(r, 100));
+      const crowd = ["c0", "c1"].map((who) => pool.run(who, { who }, 10_000));
+      await new Promise((r) => setTimeout(r, 50));
+      // The queue is full; the newcomer must still get a place, taken from an
+      // account that timed out ten minutes ago.
+      const newcomer = await Promise.race([
+        pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+          (r) => r.kind,
+          () => "refused",
+        ),
+        new Promise((r) => setTimeout(() => r("pending"), 200)),
+      ]);
+      expect(newcomer).toBe("pending");
+      await Promise.all([blocker, ...crowd]);
+    } finally {
+      Date.now = real;
+    }
+  }, 40_000);
+
+  test("test_M3_isolation_one_light_penalty_changes_nothing_but_repeated_ones_do", async () => {
+    const pool = workPool(100, 60_000, 1);
+    const order: string[] = [];
+    pool.penalize("once", 0.15);
+    pool.penalize("often", 0.15);
+    pool.penalize("often", 0.15);
+    pool.penalize("often", 0.15);
+    const blocker = pool.run("blocker", { ms: 400, who: "blocker" }, 10_000);
+    // "often" asks first, then "once", then a stranger.
+    const jobs = ["often", "once", "stranger"].map((who) =>
+      pool.run(who, { who }, 10_000).then((r) => (order.push(who), r)),
+    );
+    await Promise.all([blocker, ...jobs]);
+    // One light penalty is ignored (it ties with the stranger, and asked
+    // before it); three add up to more than the ignore level and go last.
+    expect(order).toEqual(["once", "stranger", "often"]);
+  }, 30_000);
 });

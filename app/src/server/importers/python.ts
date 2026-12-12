@@ -40,7 +40,8 @@ const unavailable = (detail: string) =>
  * checked against the app's own tool rules before anything is saved.
  */
 const MAX_TOOL_BYTES = 1024 * 1024;
-const MAX_SKIPPED = 5000;
+// One skip per function at most, and an upload may define 25,000 functions.
+const MAX_SKIPPED = 30_000;
 const MAX_WARNINGS = 1000;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */

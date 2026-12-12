@@ -78,6 +78,24 @@ interface Slot {
 
 /** Total CPU seconds a child may use over its life before the kernel ends it. */
 const CHILD_CPU_SECONDS = 300;
+/**
+ * How long a failure (a timeout or a crash) keeps counting against a caller:
+ * it halves every ten minutes. It has to outlast a flood: with a short memory
+ * the accounts of a flood become "cheap" again within minutes, refill the
+ * queue as fast as it empties, and shut everyone out, newcomers too.
+ */
+const FAILURE_HALF_LIFE_MS = 10 * 60_000;
+/**
+ * A caller whose recent cost is below this counts as costing nothing, both
+ * for who goes first and for who may lose a place. It keeps one small,
+ * possibly accidental charge (a refusal near a limit on a busy machine, a
+ * second of worker time) from ranking an honest account behind newcomers,
+ * while a caller that keeps costing (timeouts, crashes, repeated refusals,
+ * long jobs) is well above it.
+ */
+const MIN_COST = 1;
+/** Time allowed for a fresh child to start, not charged to the job. */
+const START_UP_SECONDS = 1.5;
 /** Extra time for the first job of a freshly started child. */
 const START_GRACE_MS = 2000;
 
@@ -93,6 +111,32 @@ process.once("exit", () => {
   }
 });
 
+/**
+ * Frees space in a map of fading records: drops records that have faded to
+ * nothing and, if that is not enough, the oldest ones. Never clears the lot, so
+ * a crowd of accounts cannot wipe everyone's record by filling the map.
+ */
+function trim(
+  records: Map<string, { score?: number; secs?: number; at: number }>,
+  halfLifeMs: number,
+) {
+  const now = Date.now();
+  const current = (record: { score?: number; secs?: number; at: number }) =>
+    (record.score ?? record.secs ?? 0) *
+    0.5 ** ((now - record.at) / halfLifeMs);
+  for (const [key, record] of records) {
+    if (current(record) < 0.05) records.delete(key);
+  }
+  const excess = records.size - 9_000;
+  if (excess <= 0) return;
+  // Drop the cheapest records, so the callers that cost the most are the last
+  // to be forgotten.
+  const cheapest = [...records.entries()]
+    .sort((x, y) => current(x[1]) - current(y[1]))
+    .slice(0, excess);
+  for (const [key] of cheapest) records.delete(key);
+}
+
 export class ProcessPool<Q, R> {
   private readonly slots: Slot[];
   private readonly waiting = new Map<string, Job<Q, R>[]>();
@@ -103,6 +147,8 @@ export class ProcessPool<Q, R> {
   private readonly penalties = new Map<string, { score: number; at: number }>();
   private readonly usage = new Map<string, { secs: number; at: number }>();
   private dispatches = 0;
+  /** Jobs each caller has running right now. */
+  private readonly running = new Map<string, number>();
   private file: string | null = null;
 
   constructor(private readonly options: PoolOptions) {
@@ -116,10 +162,14 @@ export class ProcessPool<Q, R> {
   run(owner: string, request: Q, timeoutMs: number): Promise<PoolResult<R>> {
     const mine = this.inFlight.get(owner) ?? 0;
     if (mine >= this.options.maxPerOwner) {
+      this.punish(owner, 0.2);
       return Promise.reject(
         new PoolBusyError("owner", "this caller has too many jobs running"),
       );
     }
+    // A caller turned away because the queue is full has done nothing wrong, so
+    // it is not charged: charging it made an honest caller who retried rank
+    // behind the very accounts that were holding the queue's places.
     if (this.queued >= this.options.maxQueue && !this.makeRoomFor(owner)) {
       return Promise.reject(
         new PoolBusyError("queue", "too many jobs are waiting"),
@@ -140,6 +190,9 @@ export class ProcessPool<Q, R> {
       job.waitTimer = setTimeout(() => {
         if (this.dropWaiting(job)) {
           this.release(job.owner);
+          // Not charged: a job that waited out its time was held up by other
+          // callers' jobs, and charging it made a caller stuck behind a flood
+          // rank with the accounts causing the flood.
           job.resolve({ kind: "expired" });
         }
       }, this.options.maxWaitMs);
@@ -164,7 +217,7 @@ export class ProcessPool<Q, R> {
    * How much a caller should wait behind others, from what its recent jobs
    * have cost the pool: the seconds its jobs held a child (fading by half every
    * 30 seconds) plus five for each timeout or crash (fading by half every
-   * minute). A caller whose jobs are cheap is served first, however many
+   * ten minutes). A caller whose jobs are cheap is served first, however many
    * accounts are sending slow work; a caller that keeps children busy, or keeps
    * killing them, is served last and is the first to lose a place when the
    * queue is full. Small values count as zero, so an old failure stops
@@ -175,28 +228,52 @@ export class ProcessPool<Q, R> {
     const penalty = this.penalties.get(owner);
     const used = this.usage.get(owner);
     const failures = penalty
-      ? penalty.score * 0.5 ** ((now - penalty.at) / 60_000)
+      ? penalty.score * 0.5 ** ((now - penalty.at) / FAILURE_HALF_LIFE_MS)
       : 0;
     const seconds = used ? used.secs * 0.5 ** ((now - used.at) / 30_000) : 0;
-    const total = seconds + 5 * failures;
-    return total < 0.05 ? 0 : total;
+    // A caller that already has a job on a child ranks behind every caller
+    // that has nothing running: otherwise a crowd of accounts that have never
+    // finished a job (and so cost nothing yet) would all tie with a newcomer.
+    // Each job a caller has waiting counts too, so the owners of a full queue
+    // do not all look as innocent as a newcomer.
+    const waiting = this.waiting.get(owner)?.length ?? 0;
+    const cost = seconds + 5 * failures;
+    return (
+      (cost < MIN_COST ? 0 : cost) +
+      2 * (this.running.get(owner) ?? 0) +
+      waiting
+    );
   }
 
-  /** Counts a failure against a caller (used for failures the pool itself cannot see). */
-  penalize(owner: string) {
-    this.punish(owner);
+  /**
+   * Counts a failure against a caller (used for failures the pool itself
+   * cannot see). `weight` 1 is a timeout or crash; a smaller weight is for a
+   * refusal that can be an accident of a busy machine, so one of them is
+   * ignored and only repeated ones count (see `MIN_COST`).
+   */
+  penalize(owner: string, weight = 1) {
+    this.punish(owner, weight);
   }
 
-  private punish(owner: string) {
-    if (this.penalties.size > 10_000) this.penalties.clear();
+  /**
+   * Counts a failure against a caller. Only what a caller's own jobs did
+   * counts (a timeout or crash, or going over its own limit); waiting in the
+   * queue, being evicted or being turned away because the queue is full are
+   * the result of other callers' load, and never cost the caller anything.
+   */
+  private punish(owner: string, weight = 1) {
+    if (this.penalties.size > 10_000)
+      trim(this.penalties, FAILURE_HALF_LIFE_MS);
     const now = Date.now();
     const old = this.penalties.get(owner);
-    const score = old ? old.score * 0.5 ** ((now - old.at) / 60_000) : 0;
-    this.penalties.set(owner, { score: score + 1, at: now });
+    const score = old
+      ? old.score * 0.5 ** ((now - old.at) / FAILURE_HALF_LIFE_MS)
+      : 0;
+    this.penalties.set(owner, { score: score + weight, at: now });
   }
 
   private charge(owner: string, seconds: number) {
-    if (this.usage.size > 10_000) this.usage.clear();
+    if (this.usage.size > 10_000) trim(this.usage, 30_000);
     const now = Date.now();
     const old = this.usage.get(owner);
     const before = old ? old.secs * 0.5 ** ((now - old.at) / 30_000) : 0;
@@ -229,7 +306,9 @@ export class ProcessPool<Q, R> {
     let best = Infinity;
     for (const owner of this.turn) {
       const job = this.waiting.get(owner)![0]!;
-      const key = fair ? job.queuedAt : this.priorityOf(owner);
+      const priority = fair ? 0 : this.priorityOf(owner);
+      // Equal priorities: the job that has waited longest goes first.
+      const key = priority * 1e13 + job.queuedAt;
       if (key < best) {
         best = key;
         chosen = job;
@@ -242,7 +321,10 @@ export class ProcessPool<Q, R> {
   /** Makes room by dropping the newest waiting job of the costliest caller, if that is clearly worse than `owner`. */
   private makeRoomFor(owner: string): boolean {
     let worst: string | null = null;
-    let worstPriority = this.priorityOf(owner) + 0.5;
+    // The newcomer's own job counts once it is queued (one place), so only an
+    // owner clearly worse than that loses a place: equals never throw each
+    // other out, and an account that was just thrown out cannot do it back.
+    let worstPriority = this.priorityOf(owner) + 1 + 0.5;
     for (const waitingOwner of this.waiting.keys()) {
       const priority = this.priorityOf(waitingOwner);
       if (priority > worstPriority) {
@@ -372,6 +454,7 @@ export class ProcessPool<Q, R> {
     }
     const id = this.nextId++;
     const startedAt = Date.now();
+    this.running.set(job.owner, (this.running.get(job.owner) ?? 0) + 1);
     let finished = false;
     const finish = (result: PoolResult<R>, discard: boolean) => {
       if (finished) return;
@@ -388,7 +471,15 @@ export class ProcessPool<Q, R> {
       }
       slot.busy = false;
       this.release(job.owner);
-      this.charge(job.owner, (Date.now() - startedAt) / 1000);
+      const stillRunning = (this.running.get(job.owner) ?? 1) - 1;
+      if (stillRunning <= 0) this.running.delete(job.owner);
+      else this.running.set(job.owner, stillRunning);
+      // The moment a fresh child needs to start is the pool's cost, not the
+      // job's: after another caller's timeout killed the child, a tiny job
+      // would otherwise be charged a second for the restart.
+      const used =
+        (Date.now() - startedAt) / 1000 - (fresh ? START_UP_SECONDS : 0);
+      this.charge(job.owner, Math.max(0, used));
       if (result.kind === "timeout" || result.kind === "crashed") {
         this.punish(job.owner);
       }
