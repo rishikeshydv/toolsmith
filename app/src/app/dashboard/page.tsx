@@ -40,7 +40,18 @@ export default function Dashboard() {
   return (
     <>
       <h1>Workspaces</h1>
-      <p className="muted">Signed in as {session.user.email}</p>
+      <p className="muted">
+        Signed in as {session.user.email}{" "}
+        <button
+          type="button"
+          onClick={async () => {
+            await authClient.signOut();
+            router.push("/sign-in");
+          }}
+        >
+          Sign out
+        </button>
+      </p>
       <form onSubmit={createWorkspace}>
         <input name="name" placeholder="New workspace name" required />
         <button type="submit">Create workspace</button>

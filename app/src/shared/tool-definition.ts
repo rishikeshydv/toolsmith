@@ -342,6 +342,31 @@ const sourceSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
+/**
+ * Looks for a credential written into a tool's URL: `user:password@host`, or a
+ * query parameter such as `api_key=abc123` with a literal value. Credentials
+ * belong in the vault; a URL is stored in every saved version of the tool and
+ * shown in answers. A `{placeholder}` value is an input, not a credential.
+ */
+const CREDENTIAL_QUERY =
+  /[?&;](api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|pwd|signature|sig|key)=(?!\{)[^&#\s{]+/i;
+
+function credentialInUrl(
+  serverUrl: string | null,
+  path: string,
+): "serverUrl" | "path" | null {
+  if (serverUrl) {
+    try {
+      const url = new URL(serverUrl);
+      if (url.username || url.password) return "serverUrl";
+    } catch {
+      // not a URL: the call will say so; nothing to look for here
+    }
+    if (CREDENTIAL_QUERY.test(serverUrl)) return "serverUrl";
+  }
+  return CREDENTIAL_QUERY.test(path) ? "path" : null;
+}
+
 export const toolDefinitionSchema = z
   .object({
     name: z
@@ -382,6 +407,18 @@ export const toolDefinitionSchema = z
         message: "the tool definition is larger than 1 MB",
       });
       return;
+    }
+    if (def.source?.kind === "rest" || def.source?.kind === "openapi") {
+      const field = credentialInUrl(def.source.serverUrl, def.source.path);
+      if (field !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["source", field],
+          message:
+            "put credentials in the vault, not in the URL (no user:password@ and no api_key=value in it)",
+        });
+        return;
+      }
     }
     const hit = findUnstorable(def);
     if (hit !== null) {

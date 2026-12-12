@@ -1,6 +1,7 @@
 import { createAuth, type Auth } from "./auth";
 import { createDb, type Db } from "./db";
 import { AppError } from "./errors";
+import { assertVaultKey } from "./secrets-service";
 import type { Caller } from "./services";
 
 interface Env {
@@ -15,6 +16,8 @@ const globalForEnv = globalThis as unknown as { __toolsmithEnv?: Promise<Env> };
 export function getEnv(): Promise<Env> {
   globalForEnv.__toolsmithEnv ??= (async () => {
     const db = await createDb();
+    // Fail now, with a clear message, rather than on someone's first credential.
+    await assertVaultKey(db);
     return { db, auth: createAuth(db) };
   })();
   return globalForEnv.__toolsmithEnv;

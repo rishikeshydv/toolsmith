@@ -113,6 +113,11 @@ function masterKey(): Buffer {
 }
 
 /** Forgets the cached key; for tests that change the environment. */
+/** Throws a clear error now if the vault key is missing or unusable (it is otherwise first read on first use). */
+export function masterKeyCheck(): void {
+  masterKey();
+}
+
 export function resetVaultKeyForTests() {
   cachedKey = undefined;
 }

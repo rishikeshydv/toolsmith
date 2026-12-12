@@ -1,7 +1,11 @@
 import type { ToolDefinition } from "../shared/tool-definition";
 import { lintTool } from "../shared/tool-lint";
 import { callerFrom, getEnv } from "./context";
+import { mapDbError } from "./db-errors";
 import { AppError } from "./errors";
+import { assertSameOrigin, readLimited } from "./request-guards";
+
+export { readLimited };
 import type { Caller } from "./services";
 import type { Auth } from "./auth";
 import type { Db } from "./db";
@@ -42,6 +46,7 @@ export async function handle(
   successStatus = 200,
 ): Promise<Response> {
   try {
+    assertSameOrigin(request);
     const caller = await callerFrom(request.headers);
     const { db, auth } = await getEnv();
     let body: unknown;
@@ -71,8 +76,9 @@ export async function handle(
     const result = await run({ db, auth, caller, request, body });
     return Response.json(result, { status: successStatus });
   } catch (e) {
-    if (e instanceof AppError) {
-      return Response.json(e.toJSON(), { status: e.status });
+    const known = e instanceof AppError ? e : mapDbError(e);
+    if (known) {
+      return Response.json(known.toJSON(), { status: known.status });
     }
     console.error(e);
     return Response.json(
@@ -82,30 +88,3 @@ export async function handle(
   }
 }
 
-/**
- * Reads the request body as text but stops as soon as it goes over `limit`
- * bytes, so a huge or endless body (even without a Content-Length header)
- * cannot fill the server's memory.
- */
-export async function readLimited(
-  request: Request,
-  limit: number,
-): Promise<string> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > limit) throw tooLarge();
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > limit) {
-      await reader.cancel();
-      throw tooLarge();
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}

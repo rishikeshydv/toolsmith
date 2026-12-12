@@ -2,6 +2,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import type { Db } from "./db";
 import { callTool } from "./execution/call";
+import { mapDbError } from "./db-errors";
 import { AppError } from "./errors";
 import * as secretsService from "./secrets-service";
 import * as services from "./services";
@@ -16,6 +17,7 @@ const t = initTRPC.context<TrpcContext>().create();
 const CODES = {
   400: "BAD_REQUEST",
   401: "UNAUTHORIZED",
+  403: "FORBIDDEN",
   404: "NOT_FOUND",
   409: "CONFLICT",
   413: "PAYLOAD_TOO_LARGE",
@@ -27,8 +29,13 @@ const CODES = {
 /** Keeps the service layer's clear messages when an error crosses tRPC. */
 const translateErrors = t.middleware(async ({ next }) => {
   const result = await next();
-  if (!result.ok && result.error.cause instanceof AppError) {
-    const e = result.error.cause;
+  const known = result.ok
+    ? null
+    : result.error.cause instanceof AppError
+      ? result.error.cause
+      : mapDbError(result.error.cause);
+  if (!result.ok && known) {
+    const e = known;
     throw new TRPCError({
       code: CODES[e.status],
       message: e.message,

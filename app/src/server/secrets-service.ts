@@ -7,6 +7,7 @@ import { schema } from "./db";
 import { AppError, notFound, type Issue } from "./errors";
 import { assertMember, type Caller } from "./services";
 import {
+  masterKeyCheck,
   open,
   publicMetaOf,
   seal,
@@ -222,6 +223,26 @@ export async function resolveSecret(
       500,
       "secret_unreadable",
       `the stored secret '${name}' could not be decrypted (wrong VAULT_MASTER_KEY, or the stored data was damaged)`,
+    );
+  }
+}
+
+/**
+ * Checks, when the app starts, that the vault key can be used and that it is
+ * the key the stored secrets were sealed with. Without this a missing or wrong
+ * `VAULT_MASTER_KEY` only shows later, as a generic failure on the first
+ * credential someone uses, and a wrong key would quietly seal new secrets with
+ * a key that cannot open the old ones.
+ */
+export async function assertVaultKey(db: Db): Promise<void> {
+  masterKeyCheck();
+  const [row] = await db.select().from(secrets).limit(1);
+  if (!row) return;
+  try {
+    open(row.workspaceId, row.name, row);
+  } catch {
+    throw new Error(
+      "VAULT_MASTER_KEY does not match the key the stored secrets were sealed with (or the stored data was damaged); refusing to start",
     );
   }
 }
