@@ -28,10 +28,11 @@ format:
 	uv --directory sandbox run ruff format .
 
 # Starts the gateway (:8080), importer (:8081), sandbox worker (:8082) and app (:3000); Ctrl-C stops all.
+# The gateway and the app share GATEWAY_TOKEN (a fixed value here, for development only).
 dev:
 	trap 'kill 0' INT TERM; \
-	go -C gateway run . & \
+	GATEWAY_TOKEN=$${GATEWAY_TOKEN:-dev-gateway-token} go -C gateway run . & \
 	uv --directory importer-python run uvicorn toolsmith_importer.api:create_app --factory --port 8081 & \
 	SANDBOX_ALLOW_DEV_MACOS=1 uv --directory sandbox run uvicorn toolsmith_sandbox.api:create_app --factory --port 8082 & \
-	pnpm --dir app dev & \
+	GATEWAY_TOKEN=$${GATEWAY_TOKEN:-dev-gateway-token} pnpm --dir app dev & \
 	wait
