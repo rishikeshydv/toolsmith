@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { referencedPythonFiles } from "../../shared/python-files";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import { AppError } from "../errors";
 import { validateArguments } from "./rest";
@@ -80,6 +81,12 @@ export async function executePython(
     );
   }
   await validateArguments(def, args, owner);
+  // The sandbox takes at most 200 files (and 10 MB) in one call, and a server
+  // may hold far more files than that, so send only what this tool can load
+  // (the same rule the score and the export use).
+  const needed = new Set(referencedPythonFiles([def], files));
+  needed.add(source.file);
+  const sent = files.filter((f) => needed.has(f.path));
 
   const base = process.env["SANDBOX_URL"] ?? "http://localhost:8082";
   const token = process.env["SANDBOX_TOKEN"];
@@ -92,7 +99,7 @@ export async function executePython(
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
-        files,
+        files: sent,
         file: source.file,
         function: source.function,
         arguments: args,
