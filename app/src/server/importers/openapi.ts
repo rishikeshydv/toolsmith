@@ -134,18 +134,27 @@ function scanDocument(root: unknown): Scan {
 }
 
 /**
- * Wall-clock limit for processing one spec. Parsing runs on the app's only
- * thread, so anything slower than this would hold every other request. The
- * check is cooperative: loops call `checkDeadline`.
+ * Limit on the CPU time spent processing one spec. It is CPU time and not the
+ * clock on the wall on purpose: on a busy machine a normal spec takes longer
+ * on the wall clock, and refusing it (and charging its sender for it) for
+ * something the sender did not cause would be wrong. A spec that really needs
+ * this much work is too complex whoever sends it. The check is cooperative:
+ * loops call `checkDeadline`.
  */
 const IMPORT_DEADLINE_MS = 5000;
 let deadline = Number.POSITIVE_INFINITY;
 let deadlineTicks = 0;
 
+/** CPU time this process has used so far, in milliseconds. */
+function cpuMs(): number {
+  const usage = process.cpuUsage();
+  return (usage.user + usage.system) / 1000;
+}
+
 function checkDeadline() {
   deadlineTicks += 1;
-  if (deadlineTicks % 16 !== 0) return;
-  if (Date.now() > deadline) {
+  if (deadlineTicks % 64 !== 0) return;
+  if (cpuMs() > deadline) {
     throw invalid(
       "the spec took too long to process; it is too large or too complex",
       "document",
@@ -789,7 +798,7 @@ const PATH_ITEM_FIELDS = new Set([
 ]);
 
 export function parseOpenApi(content: string): ParsedImport {
-  deadline = Date.now() + IMPORT_DEADLINE_MS;
+  deadline = cpuMs() + IMPORT_DEADLINE_MS;
   try {
     return parseOpenApiWithin(content);
   } finally {

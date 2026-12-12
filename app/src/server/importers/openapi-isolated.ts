@@ -99,8 +99,9 @@ export async function parseOpenApiIsolated(
   const answer = outcome.value;
   if (!answer.ok) {
     const e = answer.error;
-    // The parser's own deadline is a refusal, not a pool failure, but it costs
-    // as much as a timeout: count it against the caller all the same.
+    // The parser's own limit is on CPU time, so reaching it means the spec
+    // really is that costly (never a busy machine): it counts against the
+    // caller like a timeout, even though it is a refusal and not a pool failure.
     if (/took too long/.test(e.message)) pool.penalize(owner);
     throw new AppError(e.status, e.code, e.message, e.issues);
   }
