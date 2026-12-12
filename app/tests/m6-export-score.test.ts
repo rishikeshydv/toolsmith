@@ -1007,4 +1007,49 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
     expect(used.has("my.helper.py")).toBe(true);
     expect(used.has("other.py")).toBe(false);
   });
+
+  test("test_M6_F22_tens_of_thousands_of_files_that_look_in_folders_are_not_quadratic", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const files = Array.from({ length: 40000 }, (_, i) => ({
+      path: `pkg/m${i}.py`,
+      content: `import glob\nimport m${i + 1}\n`,
+    }));
+    files.push({ path: "tool.py", content: "import m0\n" });
+    const started = Date.now();
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      files,
+    );
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(used.size).toBeGreaterThan(1);
+  });
+
+  test.each([
+    [
+      "os.walk of the tool's own folder",
+      "import os\nfor root, dirs, names in os.walk(os.path.dirname(__file__)):\n    pass\n",
+    ],
+    [
+      "glob with recursive=True",
+      'import glob\nfound = glob.glob("**/*.py", recursive=True)\n',
+    ],
+    [
+      "Path.glob with a double star",
+      "from pathlib import Path\nfound = list(Path(__file__).parent.glob('**/*.py'))\n",
+    ],
+  ])("test_M6_F23_%s_keeps_the_files_below", async (_name, tool) => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        { path: "tool.py", content: tool },
+        { path: "plugins/a.py", content: "" },
+        { path: "plugins/deep/b.py", content: "" },
+      ],
+    );
+    expect(used.has("plugins/a.py")).toBe(true);
+    expect(used.has("plugins/deep/b.py")).toBe(true);
+  });
 });

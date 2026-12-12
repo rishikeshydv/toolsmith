@@ -105,10 +105,11 @@ function scanText(
 
 /** Calls that find files by looking in a folder instead of naming them. */
 const FOLDER_SCAN =
-  /\b(?:iter_modules|walk_packages|listdir|scandir|iterdir|rglob|glob|__path__)\b/;
+  /\b(?:iter_modules|walk_packages|walk|listdir|scandir|iterdir|rglob|glob|__path__)\b/;
 
 /** Calls that look in all the folders below as well. */
-const RECURSIVE_SCAN = /\b(?:rglob|walk|walk_packages)\b/;
+const RECURSIVE_SCAN =
+  /\b(?:rglob|walk|walk_packages)\b|\brecursive\s*=\s*True\b|\*\*/;
 
 /**
  * The files a server's tools actually use: the file of each Python tool, then
@@ -205,6 +206,7 @@ export function referencedPythonFiles(
   const seenAsImport = new Set<string>();
   const seenAsString = new Set<string>();
   const seenAsCode = new Set<string>();
+  const siblingsDone = new Set<string>();
   while (queue.length > 0) {
     const path = queue.pop()!;
     const text = byPath.get(path)!.content;
@@ -232,7 +234,11 @@ export function referencedPythonFiles(
       // It looks in folders: the files next to it are in play (all below it
       // too, if it walks), and so is any folder it names.
       if (RECURSIVE_SCAN.test(text)) addFolder(dir);
-      else for (const sibling of filesIn.get(dir) ?? []) add(sibling);
+      else if (!siblingsDone.has(dir)) {
+        // Once per folder, however many files in it look in folders.
+        siblingsDone.add(dir);
+        for (const sibling of filesIn.get(dir) ?? []) add(sibling);
+      }
       for (const m of text.matchAll(WORD)) {
         const word = m[0];
         if (seenAsCode.has(word) || !dirsByName.has(word)) continue;
