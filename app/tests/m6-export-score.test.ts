@@ -844,4 +844,75 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
     expect(used.has("pkg/beta.py")).toBe(true);
     expect(used.has("pkg/__init__.py")).toBe(true);
   });
+
+  test("test_M6_F16_thousands_of_tiny_files_in_one_package_are_not_quadratic", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const files = Array.from({ length: 20000 }, (_, i) => ({
+      path: `pkg/m${i}.py`,
+      content: "from pkg import x\n",
+    }));
+    files.push({ path: "pkg/__init__.py", content: "" });
+    files.push({ path: "pkg/x.py", content: "" });
+    files.push({ path: "tool.py", content: "from pkg import x\n" });
+    const started = Date.now();
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      files,
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    // `pkg` alone names the package's __init__, not every file in the folder.
+    expect(used.has("pkg/x.py")).toBe(true);
+    expect(used.has("pkg/__init__.py")).toBe(true);
+    expect(used.has("pkg/m0.py")).toBe(false);
+  });
+
+  test("test_M6_F17_a_leftover_in_a_package_named_by_an_absolute_import_is_dropped", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        { path: "tool.py", content: "from pkg.helper import twice\n" },
+        { path: "pkg/__init__.py", content: "" },
+        { path: "pkg/helper.py", content: "" },
+        { path: "pkg/leftover.py", content: "" },
+      ],
+    );
+    expect(used.has("pkg/helper.py")).toBe(true);
+    expect(used.has("pkg/leftover.py")).toBe(false);
+  });
+
+  test("test_M6_F18_an_escaped_quote_or_a_long_string_earlier_on_the_line_does_not_hide_a_name", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const longText = "x".repeat(500);
+    for (const line of [
+      `importlib.import_module("helper"); msg = "say \\"hi\\""\n`,
+      `msg = "say \\"hi\\""; importlib.import_module("helper")\n`,
+      `note = "${longText}"; importlib.import_module("helper")\n`,
+      `a = 'it\\'s'; b = "helper.py"\n`,
+    ]) {
+      const used = referencedPythonFiles(
+        [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+        [
+          { path: "tool.py", content: `import importlib\n${line}` },
+          { path: "helper.py", content: "" },
+        ],
+      );
+      expect(used.has("helper.py"), line).toBe(true);
+    }
+  });
+
+  test("test_M6_a_hostile_run_of_quotes_and_backslashes_is_linear", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const hostile = ('"\\' + "'").repeat(200_000) + "\n";
+    const started = Date.now();
+    referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [{ path: "tool.py", content: hostile }],
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
 });

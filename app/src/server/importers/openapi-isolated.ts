@@ -99,13 +99,16 @@ export async function parseOpenApiIsolated(
   const answer = outcome.value;
   if (!answer.ok) {
     const e = answer.error;
-    // The parser's own limit is on CPU time. A busy machine makes the same
-    // spec use more CPU time (shared caches, lower clock speeds), so a spec
-    // near the limit can be refused by accident: one such refusal weighs
-    // little (below the pool's `MIN_COST`, so it changes nothing), and
-    // repeated ones add up, as they do for a sender who keeps sending costly
-    // specs.
-    if (/took too long/.test(e.message)) pool.penalize(owner, 0.15);
+    // The parser's own limit is on CPU time. Reaching it counts against the
+    // caller like a timeout, even though it is a refusal and not a pool
+    // failure: a sender whose specs keep costing that much must rank behind
+    // others. On a machine with every core busy the same parse uses more CPU
+    // time, so a valid spec near the limit can be refused by accident and its
+    // sender is charged for it all the same; no per-account rule can tell that
+    // one refusal from the one an attacker account gets once every few
+    // minutes, and keeping the service available during a flood matters more
+    // (see docs/DECISIONS.md, "M2 twenty-second verification").
+    if (/took too long/.test(e.message)) pool.penalize(owner);
     throw new AppError(e.status, e.code, e.message, e.issues);
   }
   return answer.result;

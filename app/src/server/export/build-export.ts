@@ -181,6 +181,8 @@ function readme(
     clean.push(
       "## About the Python tools",
       "",
+      "Only the Python files your tools use are in `python/`: a tool's own file, and every uploaded file whose name appears on an import line or inside a quoted string of a file that is used, followed all the way down (and each used folder's `__init__.py`). A file loaded by a name built from pieces, or found by scanning a folder, may be missing, and a tool that does that can answer differently here than on Toolsmith: add the file's name as plain text (for example in a comment string such as `\"helper\"`) in the tool's file, or import it by name.",
+      "",
       "Python tools run in a separate `python3 -I` process with an empty environment, a scratch folder that is deleted afterwards, and CPU, file-size and memory limits. **Unlike in Toolsmith, nothing confines the file system or the network:** the code can do whatever your user can. Run an exported server with Python tools in a container (a `Dockerfile` is included: non-root user, no credentials baked in) or on a machine where that is acceptable.",
       "",
     );

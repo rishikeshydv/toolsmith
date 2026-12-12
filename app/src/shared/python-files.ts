@@ -23,14 +23,45 @@ export function importedModules(content: string): string[] {
   return [...names];
 }
 
-/** The names a file can be imported by: its module (or package) name and its folders'. */
-function importNames(path: string): string[] {
+/**
+ * The name a file is imported by: its module name, or for a package's
+ * `__init__.py` the name of its folder. (A folder name alone does not make
+ * every file in the folder used: `import pkg` runs `pkg/__init__.py`, which
+ * names what it needs itself, and `from pkg import helper` names `helper`.)
+ */
+function importName(path: string): string | null {
   const parts = path.replace(/\.py$/, "").split("/");
-  if (parts[parts.length - 1] === "__init__") parts.pop();
-  return parts.filter((n) => n.length > 0);
+  const last = parts.pop()!;
+  if (last === "__init__") return parts.pop() ?? null;
+  return last || null;
 }
 
 const WORD = /[A-Za-z0-9_\u0080-\uffff-]+/g;
+
+/**
+ * The text of each quoted string on one line, found by walking the line once:
+ * a backslash skips the next character, and a string that is not closed on the
+ * line runs to its end. (A regular expression for this is quadratic on a long
+ * run of quotes and backslashes.)
+ */
+function stringsIn(line: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    const quote = line[i];
+    if (quote !== '"' && quote !== "'") {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < line.length && line[j] !== quote) {
+      j += line[j] === "\\" ? 2 : 1;
+    }
+    out.push(line.slice(i + 1, Math.min(j, line.length)));
+    i = j + 1;
+  }
+  return out;
+}
 
 /**
  * The words in a file's text that can name something it loads: every word on
@@ -59,8 +90,8 @@ function loadableWords(text: string): Set<string> {
       );
       continued = line.trimEnd().endsWith("\\");
     }
-    for (const m of line.matchAll(/(["'])((?:(?!\1).){0,300})\1/g)) {
-      add(m[2]!);
+    if (line.includes('"') || line.includes("'")) {
+      for (const text of stringsIn(line)) add(text);
     }
   }
   return words;
@@ -86,37 +117,41 @@ export function referencedPythonFiles(
   files: { path: string; content: string }[],
 ): Set<string> {
   const byPath = new Map(files.map((f) => [f.path, f]));
-  // Which files can be named by a word: module or package name, and the
-  // folders it is in.
+  // Which files a word can name.
   const byName = new Map<string, string[]>();
   for (const f of files) {
-    for (const name of importNames(f.path)) {
-      const list = byName.get(name);
-      if (list) list.push(f.path);
-      else byName.set(name, [f.path]);
-    }
+    const name = importName(f.path);
+    if (name === null) continue;
+    const list = byName.get(name);
+    if (list) list.push(f.path);
+    else byName.set(name, [f.path]);
   }
   const used = new Set<string>();
   const queue: string[] = [];
+  const add = (path: string) => {
+    if (used.has(path)) return;
+    used.add(path); // marked when queued, never queued twice
+    queue.push(path);
+  };
   for (const def of defs) {
     if (def.source?.kind === "python" && byPath.has(def.source.file)) {
-      queue.push(def.source.file);
+      add(def.source.file);
     }
   }
+  // Each distinct word is looked up once, however many files say it.
+  const lookedUp = new Set<string>();
   while (queue.length > 0) {
     const path = queue.pop()!;
-    if (used.has(path)) continue;
-    used.add(path);
     // The package files of the folders it is in.
     const folders = path.split("/").slice(0, -1);
     for (let i = 1; i <= folders.length; i += 1) {
       const init = `${folders.slice(0, i).join("/")}/__init__.py`;
-      if (byPath.has(init) && !used.has(init)) queue.push(init);
+      if (byPath.has(init)) add(init);
     }
     for (const word of loadableWords(byPath.get(path)!.content)) {
-      for (const candidate of byName.get(word) ?? []) {
-        if (!used.has(candidate)) queue.push(candidate);
-      }
+      if (lookedUp.has(word)) continue;
+      lookedUp.add(word);
+      for (const candidate of byName.get(word) ?? []) add(candidate);
     }
   }
   return used;
