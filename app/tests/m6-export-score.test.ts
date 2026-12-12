@@ -768,4 +768,80 @@ describe("M6 score: findings that cannot be fixed, and false alarms", () => {
       expect(used.has("leftover.py"), form).toBe(false);
     }
   });
+
+  test("test_M6_F12_the_used_file_rule_is_fast_on_a_large_server", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const files = Array.from({ length: 2000 }, (_, i) => ({
+      path: `mod${i}.py`,
+      content:
+        `import mod${(i + 1) % 2000}\n` + "x = 1  # filler\n".repeat(1500),
+    }));
+    files.push({ path: "tool.py", content: "import mod0\n" });
+    const started = Date.now();
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      files,
+    );
+    expect(used.size).toBe(2001);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+
+  test("test_M6_F13_a_common_word_in_ordinary_code_does_not_keep_a_leftover_file", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        {
+          path: "tool.py",
+          content: "client = make()\ndata = client.get()\nx = str(data)\n",
+        },
+        { path: "client.py", content: "" },
+        { path: "data.py", content: "" },
+        { path: "str.py", content: "" },
+      ],
+    );
+    expect([...used]).toEqual(["tool.py"]);
+  });
+
+  test("test_M6_F14_a_helper_named_with_a_hyphen_or_loaded_by_path_is_kept", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        {
+          path: "tool.py",
+          content:
+            'import importlib.util\nspec = importlib.util.spec_from_file_location("m", "my-helper.py")\n',
+        },
+        { path: "my-helper.py", content: "" },
+        { path: "other.py", content: "" },
+      ],
+    );
+    expect(used.has("my-helper.py")).toBe(true);
+    expect(used.has("other.py")).toBe(false);
+  });
+
+  test("test_M6_import_statements_continued_over_lines_keep_every_name", async () => {
+    const { referencedPythonFiles } =
+      await import("../src/shared/python-files");
+    const used = referencedPythonFiles(
+      [{ source: { kind: "python", file: "tool.py", function: "f" } }],
+      [
+        {
+          path: "tool.py",
+          content: "from pkg import (\n    alpha,\n    beta,\n)\n",
+        },
+        { path: "pkg/__init__.py", content: "" },
+        { path: "pkg/alpha.py", content: "" },
+        { path: "pkg/beta.py", content: "" },
+        { path: "pkg/unused.py", content: "" },
+      ],
+    );
+    expect(used.has("pkg/alpha.py")).toBe(true);
+    expect(used.has("pkg/beta.py")).toBe(true);
+    expect(used.has("pkg/__init__.py")).toBe(true);
+  });
 });

@@ -427,6 +427,7 @@ export async function importTools(
     // A file already on the server with different content is refused whether
     // or not this import creates a tool, so a changed helper is never ignored
     // without a word.
+    const isUnused = unusedFileCheck(tx, caller, serverId);
     for (const file of parsed.files ?? []) {
       const [existing] = await tx
         .select()
@@ -440,7 +441,7 @@ export async function importTools(
       if (existing && existing.content !== file.content) {
         // A file that no active tool uses (it is left over from a removed
         // tool) can be replaced: nothing depends on its old content.
-        if (await isUnusedFile(tx, caller, serverId, file.path)) {
+        if (await isUnused(file.path)) {
           await tx
             .update(serverFiles)
             .set({ content: file.content })
@@ -711,19 +712,26 @@ export async function copyTool(
   });
 }
 
-/** True if no active tool of the server uses this file (directly or through an import). */
-async function isUnusedFile(
-  tx: Db,
-  caller: Caller,
-  serverId: string,
-  path: string,
-): Promise<boolean> {
-  const defs = (await listTools(tx, caller, serverId)).map((t) => t.definition);
-  const files = await tx
-    .select({ path: serverFiles.path, content: serverFiles.content })
-    .from(serverFiles)
-    .where(eq(serverFiles.serverId, serverId));
-  return !referencedPythonFiles(defs, files).has(path);
+/**
+ * Answers "does no active tool of the server use this file?" (directly or
+ * through what it loads). The set of used files is worked out once, the first
+ * time it is asked, however many files an import changes.
+ */
+function unusedFileCheck(tx: Db, caller: Caller, serverId: string) {
+  let used: Promise<Set<string>> | null = null;
+  return async (path: string): Promise<boolean> => {
+    used ??= (async () => {
+      const defs = (await listTools(tx, caller, serverId)).map(
+        (t) => t.definition,
+      );
+      const files = await tx
+        .select({ path: serverFiles.path, content: serverFiles.content })
+        .from(serverFiles)
+        .where(eq(serverFiles.serverId, serverId));
+      return referencedPythonFiles(defs, files);
+    })();
+    return !(await used).has(path);
+  };
 }
 
 export async function listToolVersions(
