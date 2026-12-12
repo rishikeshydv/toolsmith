@@ -359,7 +359,7 @@ describe("process pool", () => {
         await pool.run("old", { ms: 300, who: "old" }, 10_000);
       }
       const now = real.call(Date);
-      Date.now = () => now + 20 * 60_000; // twenty minutes later
+      Date.now = () => now + 3 * 60 * 60_000; // three hours later
       const order: string[] = [];
       const blocker = pool.run("blocker", { ms: 200, who: "blocker" }, 10_000);
       const a = pool
@@ -381,7 +381,7 @@ describe("process pool", () => {
     const order: string[] = [];
     // Two attacker accounts each have a job running; each also has one waiting.
     const running = ["a1", "a2"].map((who) =>
-      pool.run(who, { ms: 700, who }, 10_000),
+      pool.run(who, { ms: 2200, who }, 10_000),
     );
     await new Promise((r) => setTimeout(r, 150));
     const waitingAttackers = ["a1", "a2"].map((who) =>
@@ -457,4 +457,35 @@ describe("process pool", () => {
     const results = await Promise.all([blocker, ...crowd]);
     expect(results.filter((r) => r.kind === "expired")).toHaveLength(1);
   }, 30_000);
+
+  test("test_M3_isolation_a_caller_that_timed_out_stays_evictable_for_a_long_while", async () => {
+    const pool = workPool(2, 20_000, 1);
+    const real = Date.now;
+    try {
+      // Two accounts each time out once (a slow job with a short limit).
+      for (const who of ["c0", "c1"]) {
+        const r = await pool.run(who, { ms: 5000, who }, 200);
+        expect(r.kind).toBe("timeout");
+      }
+      const now = real.call(Date);
+      Date.now = () => now + 10 * 60_000; // ten minutes later, flood still on
+      const blocker = pool.run("blocker", { ms: 1500, who: "blocker" }, 10_000);
+      await new Promise((r) => setTimeout(r, 100));
+      const crowd = ["c0", "c1"].map((who) => pool.run(who, { who }, 10_000));
+      await new Promise((r) => setTimeout(r, 50));
+      // The queue is full; the newcomer must still get a place, taken from an
+      // account that timed out ten minutes ago.
+      const newcomer = await Promise.race([
+        pool.run("newcomer", { who: "newcomer" }, 10_000).then(
+          (r) => r.kind,
+          () => "refused",
+        ),
+        new Promise((r) => setTimeout(() => r("pending"), 200)),
+      ]);
+      expect(newcomer).toBe("pending");
+      await Promise.all([blocker, ...crowd]);
+    } finally {
+      Date.now = real;
+    }
+  }, 40_000);
 });

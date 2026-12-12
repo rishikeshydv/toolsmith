@@ -78,6 +78,13 @@ interface Slot {
 
 /** Total CPU seconds a child may use over its life before the kernel ends it. */
 const CHILD_CPU_SECONDS = 300;
+/**
+ * How long a failure (a timeout or a crash) keeps counting against a caller:
+ * it halves every ten minutes. It has to outlast a flood: with a short memory
+ * the accounts of a flood become "cheap" again within minutes, refill the
+ * queue as fast as it empties, and shut everyone out, newcomers too.
+ */
+const FAILURE_HALF_LIFE_MS = 10 * 60_000;
 /** Time allowed for a fresh child to start, not charged to the job. */
 const START_UP_SECONDS = 1.5;
 /** Extra time for the first job of a freshly started child. */
@@ -201,7 +208,7 @@ export class ProcessPool<Q, R> {
    * How much a caller should wait behind others, from what its recent jobs
    * have cost the pool: the seconds its jobs held a child (fading by half every
    * 30 seconds) plus five for each timeout or crash (fading by half every
-   * minute). A caller whose jobs are cheap is served first, however many
+   * ten minutes). A caller whose jobs are cheap is served first, however many
    * accounts are sending slow work; a caller that keeps children busy, or keeps
    * killing them, is served last and is the first to lose a place when the
    * queue is full. Small values count as zero, so an old failure stops
@@ -212,7 +219,7 @@ export class ProcessPool<Q, R> {
     const penalty = this.penalties.get(owner);
     const used = this.usage.get(owner);
     const failures = penalty
-      ? penalty.score * 0.5 ** ((now - penalty.at) / 60_000)
+      ? penalty.score * 0.5 ** ((now - penalty.at) / FAILURE_HALF_LIFE_MS)
       : 0;
     const seconds = used ? used.secs * 0.5 ** ((now - used.at) / 30_000) : 0;
     // A caller that already has a job on a child ranks behind every caller
@@ -239,10 +246,13 @@ export class ProcessPool<Q, R> {
    * the result of other callers' load, and never cost the caller anything.
    */
   private punish(owner: string, weight = 1) {
-    if (this.penalties.size > 10_000) trim(this.penalties, 60_000);
+    if (this.penalties.size > 10_000)
+      trim(this.penalties, FAILURE_HALF_LIFE_MS);
     const now = Date.now();
     const old = this.penalties.get(owner);
-    const score = old ? old.score * 0.5 ** ((now - old.at) / 60_000) : 0;
+    const score = old
+      ? old.score * 0.5 ** ((now - old.at) / FAILURE_HALF_LIFE_MS)
+      : 0;
     this.penalties.set(owner, { score: score + weight, at: now });
   }
 
