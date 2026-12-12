@@ -61,3 +61,6 @@ The three checklist names that appear twice in the checklist (Input Validation u
 | Code Obfuscation & Hardening (Low); Cross-platform Compatibility Testing; Platform-specific Risk Assessment; Client-specific Handling; Source Verification; Secure Build; System Resource Isolation | not testable from a server's contents, or Low priority |
 
 A server may hold at most 5,000 Python files (a size limit counts bytes, not files, and hundreds of thousands of tiny files made every pass over a server slow); a larger import is refused with a clear message.
+
+Size limits of one server, the same for every way of adding to it (import, copy, create a tool, save or revert a version): 5,000 Python files, 20,000 tools, and 100 MB of tool definitions (all versions) plus files. A change that would go over is refused with `server_too_large` and keeps nothing. On a server at the limits, scoring and export take a few seconds (3.0 s and 3.6 s for 20,000 tools in 5,000 files, 86 MiB, measured in verification M6-10).
+

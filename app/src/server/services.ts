@@ -250,7 +250,15 @@ export async function createTool(
   const server = await loadServer(db, caller, serverId);
   const definition = parseOrThrow(toolDefinitionSchema, input);
 
-  return db.transaction((tx) => insertNewTool(tx, caller, server, definition));
+  return db.transaction(async (tx) => {
+    await lockServer(tx, serverId);
+    const created = await insertNewTool(tx, caller, server, definition);
+    await assertServerWithinLimits(tx, serverId, {
+      incomingBytes: 0,
+      incomingTools: 0,
+    });
+    return created;
+  });
 }
 
 export async function updateTool(
@@ -264,6 +272,7 @@ export async function updateTool(
   const definition = parseOrThrow(toolDefinitionSchema, input);
 
   return db.transaction(async (tx) => {
+    await lockServer(tx, existing.serverId);
     // Lock the row so two simultaneous saves get version n+1 and n+2, not two n+1s.
     const [tool] = await tx
       .select()
@@ -303,6 +312,11 @@ export async function updateTool(
       .update(tools)
       .set({ name: definition.name, currentVersion: version })
       .where(eq(tools.id, toolId));
+    // History counts toward the server's size, so a new version can go over.
+    await assertServerWithinLimits(tx, tool.serverId, {
+      incomingBytes: 0,
+      incomingTools: 0,
+    });
     return {
       id: toolId,
       serverId: tool.serverId,
@@ -387,6 +401,15 @@ const MAX_SERVER_TOOLS = 20_000;
  */
 export const MAX_SERVER_FILES = 5_000;
 
+/** Changes to one server take turns: the checks of the next one see this one. */
+async function lockServer(tx: Db, serverId: string): Promise<void> {
+  await tx
+    .select({ id: servers.id })
+    .from(servers)
+    .where(eq(servers.id, serverId))
+    .for("update");
+}
+
 /**
  * The size limits of one server: files, tools, and bytes of definitions plus
  * files. Every way of adding files or tools to a server calls this inside the
@@ -465,11 +488,7 @@ export async function importTools(
   return db.transaction(async (tx) => {
     // Imports into one server take turns, so the size and count checks below
     // always see the result of the previous import.
-    await tx
-      .select({ id: servers.id })
-      .from(servers)
-      .where(eq(servers.id, serverId))
-      .for("update");
+    await lockServer(tx, serverId);
     const taken = new Set(
       (
         await tx
@@ -704,12 +723,7 @@ export async function copyTool(
   });
 
   return db.transaction(async (tx) => {
-    // Changes to one server take turns (importTools does the same).
-    await tx
-      .select({ id: servers.id })
-      .from(servers)
-      .where(eq(servers.id, serverId))
-      .for("update");
+    await lockServer(tx, serverId);
     if (definition.source?.kind === "python") {
       const file = definition.source.file;
       const [from] = await tx

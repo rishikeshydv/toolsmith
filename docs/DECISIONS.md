@@ -687,3 +687,14 @@ The ninth independent verification passed everything inside the new 5,000-file l
 - **F29 (documentation)** the 24-level cap also applies to a folder named in a string, and `scandir` and any `**` also count as looking in folders; `docs/security-score.md` now says so.
 
 Not checked by the verifier: real Postgres (the lock was read in the code, tests use PGlite).
+
+## M6 (verification M6-10): creating and saving tools obey the same limits
+
+The tenth independent verification confirmed the copy fix (F28) under heavy races (120 copies at 5,000 files all refused; 40 concurrent copies at 19,995 tools kept exactly 5; concurrent copies at the byte limit ended at 99.7 MiB; 30 copies plus one import at the file limit always ended at exactly 5,000), a maximal server within the limits (95 MB, 5,000 files: score 1.2 s, export 2.1 s; 20,000 tools in 5,000 files, 86 MiB: score 3.0 s, export 3.6 s; no 500; app peak 1.95 GB), the regression checks (506 credential-echo cases with 0 leaks, 0 secrets in 624 exported files and the Docker image, all eight checks both ways, walkthrough 54 ok, `make test` green) and the documentation. It found:
+
+- **F30 (blocking)** `createTool` neither locked the server nor checked the tool or byte limits: 600 tools of about 1 MB made export and the tool list answer 500 (`RangeError: Invalid string length`), 60,000 small tools made score, export and the list take 9 s.
+- **F31 (blocking)** `updateTool` (and so `revertTool`, which calls it) added versions without the 100 MB check although history counts: 600 versions of about 1 MB made the version list answer 500.
+
+The claim recorded above, that every way of adding files or tools uses `assertServerWithinLimits`, was false for these two. Fix: `createTool` and `updateTool` now take the server lock (`lockServer`, also used by import and copy) and call `assertServerWithinLimits` after adding. `revertTool` goes through `updateTool`. Restoring a removed tool adds nothing (its history was already counted); removing a tool frees nothing from history. Test `test_M2_D3_creating_and_saving_tools_obey_the_size_limit`: saves of 900 KB versions end in `server_too_large`, the refused save keeps nothing, and a same-sized create is refused too. Lock order is always server row, then tool row.
+
+N1/N2 (information, fixed in the documentation): the score doc now lists all three limits and the measured times on a maximal server.

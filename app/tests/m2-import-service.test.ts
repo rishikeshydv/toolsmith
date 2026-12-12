@@ -300,4 +300,39 @@ describe("M2 saving an import", () => {
     expect(await files(c.server.id)).toHaveLength(MAX_SERVER_FILES);
     expect(await listTools(env.db, c.caller, c.server.id)).toHaveLength(1);
   }, 120_000);
+
+  test("test_M2_D3_creating_and_saving_tools_obey_the_size_limit", async () => {
+    const { createTool, updateTool } = await import("../src/server/services");
+    const c = await newServer("imp-size-limit");
+    // The weight goes in the input schema, whose size is not capped.
+    const big = (name: string, kb: number, fill = "d") => ({
+      ...pyTool(name, `${name}.py`),
+      inputSchema: {
+        type: "object",
+        properties: {
+          a: { type: "string", description: fill.repeat(kb * 1024) },
+        },
+      },
+    });
+    const first = await createTool(env.db, c.caller, c.server.id, big("t0", 1));
+    // Each save adds a version; history counts, so saving ends in a refusal.
+    let err: unknown = null;
+    for (let i = 0; i < 200 && !err; i++) {
+      await updateTool(
+        env.db,
+        c.caller,
+        first.id,
+        big("t0", 900, String(i % 10)),
+      ).catch((e: unknown) => {
+        err = e;
+      });
+    }
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).code).toBe("server_too_large");
+    // The refused save kept nothing: a same-sized create is refused too.
+    const next = await createTool(env.db, c.caller, c.server.id, big("t1", 900))
+      .then(() => null)
+      .catch((e: unknown) => e);
+    expect((next as AppError).code).toBe("server_too_large");
+  }, 120_000);
 });
