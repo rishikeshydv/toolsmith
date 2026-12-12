@@ -273,22 +273,35 @@ export async function rollbackServer(
       { path: "version", message: "version must be a whole number" },
     ]);
   }
-  const [row] = await db
-    .select({ id: serverVersions.id })
-    .from(serverVersions)
-    .where(
-      and(
-        eq(serverVersions.serverId, serverId),
-        eq(serverVersions.version, version as number),
-      ),
-    );
-  if (!row) {
-    throw new AppError(404, "not_found", `version ${version} not found`);
-  }
-  await db
-    .update(servers)
-    .set({ liveVersion: version as number })
-    .where(eq(servers.id, serverId));
+  // Under the server's lock, like publishing (which drops old versions), so
+  // the version cannot be dropped between the check and the update.
+  await db.transaction(async (tx) => {
+    await tx
+      .select({ id: servers.id })
+      .from(servers)
+      .where(eq(servers.id, serverId))
+      .for("update");
+    const [row] = await tx
+      .select({ id: serverVersions.id })
+      .from(serverVersions)
+      .where(
+        and(
+          eq(serverVersions.serverId, serverId),
+          eq(serverVersions.version, version as number),
+        ),
+      );
+    if (!row) {
+      throw new AppError(
+        404,
+        "not_found",
+        `version ${version} not found (only the newest ${KEPT_VERSIONS} published versions are kept)`,
+      );
+    }
+    await tx
+      .update(servers)
+      .set({ liveVersion: version as number })
+      .where(eq(servers.id, serverId));
+  });
   return { live: version as number };
 }
 

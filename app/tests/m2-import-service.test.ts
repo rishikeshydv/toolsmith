@@ -229,7 +229,7 @@ describe("M2 saving an import", () => {
 
   test("test_M2_D3_new_files_are_counted_once_against_the_server_size_limit", async () => {
     const c = await newServer("imp-size-once");
-    const big = (tag: string) => `# ${tag}\n` + "x".repeat(40 * 1024 * 1024);
+    const big = (tag: string) => `# ${tag}\n` + "x".repeat(4 * 1024 * 1024);
     for (const [i, name] of ["one", "two"].entries()) {
       await importTools(env.db, c.caller, c.server.id, {
         definitions: [pyTool(`tool_${name}`, `${name}.py`)],
@@ -334,5 +334,53 @@ describe("M2 saving an import", () => {
       .then(() => null)
       .catch((e: unknown) => e);
     expect((next as AppError).code).toBe("server_too_large");
+  }, 120_000);
+
+  test("test_M2_D3_a_server_may_hold_only_10_MB_of_python_files", async () => {
+    const c = await newServer("imp-file-bytes");
+    const file = (name: string) => ({
+      path: `${name}.py`,
+      content: "x".repeat(1024 * 1024 - 8),
+    });
+    const err = await importTools(env.db, c.caller, c.server.id, {
+      definitions: [pyTool("only_tool", "f0.py")],
+      skipped: [],
+      warnings: [],
+      files: Array.from({ length: 11 }, (_, i) => file(`f${i}`)),
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect((err as AppError).code).toBe("server_too_large");
+    expect(await files(c.server.id)).toHaveLength(0);
+  }, 120_000);
+
+  test("test_M2_D3_the_library_stops_when_definitions_add_up_to_16_MB", async () => {
+    const { createTool, listWorkspaceTools } =
+      await import("../src/server/services");
+    const c = await newServer("imp-library-bytes");
+    const second = await createServer(env.db, c.caller, c.workspaceId, {
+      name: "Second",
+    });
+    const heavy = (name: string) => ({
+      ...pyTool(name, `${name}.py`),
+      inputSchema: {
+        type: "object",
+        properties: {
+          a: { type: "string", description: "d".repeat(1024 * 1024 - 4096) },
+        },
+      },
+    });
+    for (const server of [c.server, second]) {
+      for (let i = 0; i < 9; i++) {
+        await createTool(
+          env.db,
+          c.caller,
+          server.id,
+          heavy(`tool_${server.name}_${i}`.toLowerCase()),
+        );
+      }
+    }
+    const library = await listWorkspaceTools(env.db, c.caller, c.workspaceId);
+    expect(library.length).toBeGreaterThan(10);
+    expect(library.length).toBeLessThan(18);
   }, 120_000);
 });

@@ -409,6 +409,13 @@ export const MAX_SERVER_FILES = 5_000;
  */
 export const MAX_DEFINITION_BYTES = 12 * 1024 * 1024;
 
+/**
+ * Bytes of Python files one server may hold. Every Python call sends the
+ * server's files to the sandbox, which refuses more than 10 MB in one call
+ * (`MAX_TOTAL_BYTES` in the sandbox API), so a server may not hold more.
+ */
+export const MAX_FILE_BYTES_TOTAL = 10 * 1024 * 1024;
+
 /** Changes to one server take turns: the checks of the next one see this one. */
 async function lockServer(tx: Db, serverId: string): Promise<void> {
   await tx
@@ -461,6 +468,13 @@ async function assertServerWithinLimits(
       400,
       "server_too_large",
       `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
+    );
+  }
+  if (Number(heldFiles?.bytes ?? 0) > MAX_FILE_BYTES_TOTAL) {
+    throw new AppError(
+      400,
+      "server_too_large",
+      "a server may hold at most 10 MB of Python files (the sandbox runs them in one piece); import only the files your tools need",
     );
   }
   if (
@@ -686,6 +700,7 @@ export async function restoreTool(
 }
 
 const MAX_LIBRARY_TOOLS = 2_000;
+const MAX_LIBRARY_BYTES = 16 * 1024 * 1024;
 
 /** Every active tool in a workspace, with the server it lives on. */
 export async function listWorkspaceTools(
@@ -703,12 +718,23 @@ export async function listWorkspaceTools(
     // A workspace may hold any number of servers; the library shows the first
     // MAX_LIBRARY_TOOLS (by server and tool name) so one answer stays small.
     .limit(MAX_LIBRARY_TOOLS);
-  return Promise.all(
-    rows.map(async ({ tool, server }) => ({
+  // Tools are read one by one until their definitions add up to the size
+  // budget, so the answer stays small whatever the servers hold.
+  const library: {
+    server: { id: string; name: string };
+    tool: ToolRecord;
+  }[] = [];
+  let bytes = 0;
+  for (const { tool, server } of rows) {
+    const record = await readVersion(db, tool, tool.currentVersion);
+    bytes += Buffer.byteLength(JSON.stringify(record.definition));
+    if (bytes > MAX_LIBRARY_BYTES) break;
+    library.push({
       server: { id: server.id, name: server.name },
-      tool: await readVersion(db, tool, tool.currentVersion),
-    })),
-  );
+      tool: record,
+    });
+  }
+  return library;
 }
 
 /**
