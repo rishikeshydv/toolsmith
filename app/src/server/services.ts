@@ -401,6 +401,14 @@ const MAX_SERVER_TOOLS = 20_000;
  */
 export const MAX_SERVER_FILES = 5_000;
 
+/**
+ * Bytes of tool definitions (all versions) one server may hold. The gateway
+ * reads a published server's tools in one answer of at most 16 MB, so the
+ * limit stays well below that; files have their own, larger share of the
+ * 100 MB.
+ */
+export const MAX_DEFINITION_BYTES = 12 * 1024 * 1024;
+
 /** Changes to one server take turns: the checks of the next one see this one. */
 async function lockServer(tx: Db, serverId: string): Promise<void> {
   await tx
@@ -453,6 +461,16 @@ async function assertServerWithinLimits(
       400,
       "server_too_large",
       `a server may hold at most ${MAX_SERVER_TOOLS} tools; remove tools or import fewer`,
+    );
+  }
+  if (
+    Number(held?.bytes ?? 0) + incoming.incomingBytes >
+    MAX_DEFINITION_BYTES
+  ) {
+    throw new AppError(
+      400,
+      "server_too_large",
+      "this change would take the server over 12 MB of tool definitions (all versions count); remove tools or import fewer",
     );
   }
   if (
@@ -667,6 +685,8 @@ export async function restoreTool(
   });
 }
 
+const MAX_LIBRARY_TOOLS = 2_000;
+
 /** Every active tool in a workspace, with the server it lives on. */
 export async function listWorkspaceTools(
   db: Db,
@@ -679,7 +699,10 @@ export async function listWorkspaceTools(
     .from(tools)
     .innerJoin(servers, eq(tools.serverId, servers.id))
     .where(and(eq(servers.workspaceId, workspaceId), isNull(tools.removedAt)))
-    .orderBy(asc(servers.name), asc(tools.name));
+    .orderBy(asc(servers.name), asc(tools.name))
+    // A workspace may hold any number of servers; the library shows the first
+    // MAX_LIBRARY_TOOLS (by server and tool name) so one answer stays small.
+    .limit(MAX_LIBRARY_TOOLS);
   return Promise.all(
     rows.map(async ({ tool, server }) => ({
       server: { id: server.id, name: server.name },

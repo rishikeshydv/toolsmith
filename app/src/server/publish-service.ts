@@ -1,6 +1,6 @@
 import { credentialInUrl } from "../shared/tool-definition";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
 import type { ToolDefinition } from "../shared/tool-definition";
 import type { Db } from "./db";
 import { accessKeys, secrets, serverVersions, servers } from "./db/schema";
@@ -19,6 +19,12 @@ export interface Bundle {
 }
 
 const MAX_REQUIREMENTS = 100;
+/**
+ * Published versions kept per server. Each one stores a full copy of the
+ * server, so older ones are dropped when a new one is published; rollback
+ * reaches the newest this many.
+ */
+export const KEPT_VERSIONS = 20;
 const PIN =
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}==[A-Za-z0-9][A-Za-z0-9.!+_-]{0,99}$/;
 
@@ -210,6 +216,14 @@ export async function publishServer(
       .update(servers)
       .set({ liveVersion: version })
       .where(eq(servers.id, serverId));
+    await tx
+      .delete(serverVersions)
+      .where(
+        and(
+          eq(serverVersions.serverId, serverId),
+          lte(serverVersions.version, version - KEPT_VERSIONS),
+        ),
+      );
     return {
       version,
       endpoint: endpointFor(serverId),

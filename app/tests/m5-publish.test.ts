@@ -133,6 +133,18 @@ const status = async (p: Promise<unknown>) =>
   );
 
 describe("M5-T1 publish makes immutable versions", () => {
+  test("test_M5_T1_only_the_newest_versions_are_kept", async () => {
+    const { KEPT_VERSIONS } = await import("../src/server/publish-service");
+    const s = await setup("pub-kept");
+    for (let i = 0; i < KEPT_VERSIONS + 2; i++) {
+      await publishServer(env.db, s.caller, s.server.id);
+    }
+    const listed = await listVersions(env.db, s.caller, s.server.id);
+    expect(listed.live).toBe(KEPT_VERSIONS + 2);
+    expect(listed.versions).toHaveLength(KEPT_VERSIONS);
+    expect(Math.min(...listed.versions.map((v) => v.version))).toBe(3);
+  }, 120_000);
+
   test("test_M5_T1_publish_numbers_versions_and_keeps_old_ones_unchanged", async () => {
     const s = await setup("pub");
     const v1 = await publishServer(env.db, s.caller, s.server.id);
