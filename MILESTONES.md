@@ -16,7 +16,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
 | M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
-| M6 | Export and security score | Ready for verification (attempt 1) |
+| M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Not started |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
@@ -249,10 +249,10 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M6-T3: Show the score while building; each lost point names its checklist item and a fix.
 
 **Done when**
-- [ ] M6-D1: An exported project starts with its documented commands and behaves as the playground did.
-- [ ] M6-D2: No exported project contains a credential.
-- [ ] M6-D3: The score changes when a scored problem is introduced or fixed.
-- [ ] M6-D4: Every lost point links to its checklist item.
+- [x] M6-D1: An exported project starts with its documented commands and behaves as the playground did.
+- [x] M6-D2: No exported project contains a credential.
+- [x] M6-D3: The score changes when a scored problem is introduced or fixed.
+- [x] M6-D4: Every lost point links to its checklist item.
 
 **Verification**
 - Exports servers from both sources, runs them on a clean machine, and repeats the playground calls against them.
