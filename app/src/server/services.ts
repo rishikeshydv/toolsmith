@@ -1,3 +1,4 @@
+import { referencedPythonFiles } from "../shared/python-files";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -420,6 +421,15 @@ export async function importTools(
           ),
         );
       if (existing && existing.content !== file.content) {
+        // A file that no active tool uses (it is left over from a removed
+        // tool) can be replaced: nothing depends on its old content.
+        if (await isUnusedFile(tx, caller, serverId, file.path)) {
+          await tx
+            .update(serverFiles)
+            .set({ content: file.content })
+            .where(eq(serverFiles.id, existing.id));
+          continue;
+        }
         throw new AppError(
           409,
           "file_changed",
@@ -679,6 +689,21 @@ export async function copyTool(
     }
     return insertNewTool(tx, caller, target, definition);
   });
+}
+
+/** True if no active tool of the server uses this file (directly or through an import). */
+async function isUnusedFile(
+  tx: Db,
+  caller: Caller,
+  serverId: string,
+  path: string,
+): Promise<boolean> {
+  const defs = (await listTools(tx, caller, serverId)).map((t) => t.definition);
+  const files = await tx
+    .select({ path: serverFiles.path, content: serverFiles.content })
+    .from(serverFiles)
+    .where(eq(serverFiles.serverId, serverId));
+  return !referencedPythonFiles(defs, files).has(path);
 }
 
 export async function listToolVersions(

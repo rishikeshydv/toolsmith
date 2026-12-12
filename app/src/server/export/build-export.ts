@@ -1,10 +1,11 @@
 import { zipSync, strToU8 } from "fflate";
 import { and, eq, inArray } from "drizzle-orm";
+import { referencedPythonFiles } from "../../shared/python-files";
 import type { ToolDefinition } from "../../shared/tool-definition";
 import type { Db } from "../db";
 import { secrets } from "../db/schema";
 import { getServer, getServerFiles, listTools, type Caller } from "../services";
-import { HARNESS_PY, SERVER_JS } from "./template-source";
+import { HARNESS_PY, SCRUB_JS, SERVER_JS } from "./template-source";
 
 /** Exact versions the exported project depends on (kept in step with the app's own). */
 const MCP_SDK_VERSION = "1.32.2";
@@ -97,7 +98,7 @@ function readme(
   hasPython: boolean,
 ): string {
   const lines: string[] = [];
-  lines.push(`# ${name}`, "");
+  lines.push(`# ${name.replace(/\s+/g, " ").trim()}`, "");
   lines.push(
     "An MCP server exported from Toolsmith. It behaves like the playground: the same tools, the same argument checks, the same requests, and answers in the same shape.",
     "",
@@ -307,6 +308,7 @@ export async function buildExport(
       2,
     ) + "\n";
   files["server.js"] = SERVER_JS;
+  files["scrub.js"] = SCRUB_JS;
   files["tools.json"] =
     JSON.stringify({ name: slug, version: 1, tools: defs }, null, 2) + "\n";
   files["secrets.json"] = JSON.stringify(config, null, 2) + "\n";
@@ -325,7 +327,10 @@ export async function buildExport(
   files["Dockerfile"] = dockerfile(hasPython, requirements);
   files[".dockerignore"] = ".env\nnode_modules/\npython_packages/\n";
   if (hasPython) {
-    for (const f of pythonFiles) files[`python/${f.path}`] = f.content;
+    const used = referencedPythonFiles(defs, pythonFiles);
+    for (const f of pythonFiles) {
+      if (used.has(f.path)) files[`python/${f.path}`] = f.content;
+    }
     files["python/__toolsmith_harness__.py"] = HARNESS_PY;
     if (requirements.length > 0) {
       files["requirements.txt"] = requirements.join("\n") + "\n";

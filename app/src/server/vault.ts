@@ -1,3 +1,4 @@
+import { needlesFor } from "./needles";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { z } from "zod";
 
@@ -247,7 +248,7 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
     case "apiKey":
       return forms(payload.value);
     case "bearer":
-      return forms(payload.token);
+      return [...forms(payload.token), ...forms(`Bearer ${payload.token}`)];
     case "basic": {
       const pair = Buffer.from(
         `${payload.username}:${payload.password}`,
@@ -255,6 +256,7 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
       return [
         ...forms(payload.password),
         ...forms(payload.username),
+        ...forms(`Basic ${pair}`),
         pair,
         pair.replace(/=+$/, ""),
         Buffer.from(`${payload.username}:${payload.password}`).toString(
@@ -272,25 +274,5 @@ export function sensitiveStrings(payload: SecretPayload): string[] {
  * first, see `scrub.ts`, so no encoded forms are listed here.
  */
 export function scrubNeedles(payload: SecretPayload): string[] {
-  const values =
-    payload.type === "apiKey"
-      ? [payload.value]
-      : payload.type === "bearer"
-        ? [payload.token]
-        : [
-            payload.password,
-            payload.username,
-            `${payload.username}:${payload.password}`,
-          ];
-  const out = new Set<string>();
-  for (const value of values) {
-    out.add(value);
-    const bytes = Buffer.from(value);
-    const padded = bytes.toString("base64");
-    out.add(padded);
-    out.add(padded.replace(/=+$/, ""));
-    const url = bytes.toString("base64url");
-    out.add(url);
-  }
-  return [...out].filter((v) => v.length >= 8);
+  return needlesFor(payload);
 }

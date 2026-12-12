@@ -27,6 +27,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Ajv2020 from "ajv/dist/2020.js";
+import { needlesFor, scrubAndCut } from "./scrub.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -103,27 +104,6 @@ function readSecret(authRef) {
   }
   return { secret: { ...config.meta, type: config.type, ...values } };
 }
-
-/** Every text a credential could be written as, to hide it from answers. */
-function needlesOf(secret) {
-  const raw = [];
-  if (secret.type === "bearer") raw.push(secret.token);
-  if (secret.type === "apiKey") raw.push(secret.value);
-  if (secret.type === "basic") {
-    raw.push(secret.password, `${secret.username}:${secret.password}`);
-  }
-  const out = new Set();
-  for (const value of raw) {
-    if (!value) continue;
-    out.add(value);
-    out.add(Buffer.from(value).toString("base64"));
-    out.add(encodeURIComponent(value));
-  }
-  return [...out].sort((a, b) => b.length - a.length);
-}
-
-const scrub = (text, needles) =>
-  needles.reduce((t, n) => t.split(n).join(REDACTED), text);
 
 // --- REST tools ---
 
@@ -240,7 +220,8 @@ async function runRest(def, args) {
     if (read.error) return { isError: true, text: read.error };
     secret = read.secret;
   }
-  const needles = secret ? needlesOf(secret) : [];
+  // The very same scrubber and list of spellings the app uses (scrub.js).
+  const needles = secret ? needlesFor(secret) : [];
   let request;
   try {
     request = buildRequest(def, args, secret);
@@ -273,17 +254,17 @@ async function runRest(def, args) {
         chunks.push(Buffer.from(chunk));
       }
     }
-    const text = scrub(
+    const body = scrubAndCut(
       decodeBody(Buffer.concat(chunks), response.headers.get("content-type")),
       needles,
+      REDACTED,
+      MAX_RESPONSE_BYTES,
+      overflow,
+      margin,
     );
-    const cut = overflow || Buffer.byteLength(text) > MAX_RESPONSE_BYTES;
-    const shown = cut
-      ? Buffer.from(text).subarray(0, MAX_RESPONSE_BYTES).toString("utf8")
-      : text;
     return {
       isError: response.status >= 400,
-      text: `HTTP ${response.status}\n${shown}${cut ? "\n[output was cut short]" : ""}`,
+      text: `HTTP ${response.status}\n${body.text}${body.truncated ? "\n[output was cut short]" : ""}`,
     };
   } catch (e) {
     if (e?.name === "TimeoutError" || e?.name === "AbortError") {
@@ -321,6 +302,14 @@ const harness = existsSync(path.join(pythonDir, "__toolsmith_harness__.py"))
   ? readFileSync(path.join(pythonDir, "__toolsmith_harness__.py"), "utf8")
   : "";
 
+function killGroup(child) {
+  try {
+    if (child.pid) process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
+}
+
 async function runPython(def, args) {
   const source = def.source;
   const dir = mkdtempSync(path.join(tmpdir(), "toolsmith-run-"));
@@ -348,11 +337,17 @@ async function runPython(def, args) {
     const child = spawn(
       process.env.PYTHON ?? "python3",
       ["-I", "-S", "-B", "-X", "utf8", "__toolsmith_harness__.py"],
-      { cwd: dir, env: {}, stdio: ["ignore", "ignore", "ignore"] },
+      // Its own process group, so nothing it starts can outlive the call.
+      {
+        cwd: dir,
+        env: {},
+        stdio: ["ignore", "ignore", "ignore"],
+        detached: true,
+      },
     );
     const outcome = await new Promise((resolve) => {
       const timer = setTimeout(() => {
-        child.kill("SIGKILL");
+        killGroup(child);
         resolve("timeout");
       }, PYTHON_TIMEOUT_MS);
       child.on("error", () => {
@@ -361,6 +356,7 @@ async function runPython(def, args) {
       });
       child.on("exit", () => {
         clearTimeout(timer);
+        killGroup(child);
         resolve("exit");
       });
     });
@@ -378,7 +374,12 @@ async function runPython(def, args) {
     }
     let result;
     try {
-      result = JSON.parse(readFileSync(path.join(dir, "result.json"), "utf8"));
+      const resultFile = path.join(dir, "result.json");
+      if (!statSync(resultFile).isFile()) throw new Error("not a file");
+      if (statSync(resultFile).size > MAX_RESPONSE_BYTES) {
+        return { isError: true, text: "the result is larger than 1 MB" };
+      }
+      result = JSON.parse(readFileSync(resultFile, "utf8"));
     } catch {
       return { isError: true, text: "the tool stopped without a result" };
     }
@@ -389,7 +390,11 @@ async function runPython(def, args) {
       text: `${result.error?.type ?? "Error"}: ${result.error?.message ?? "the tool failed"}`,
     };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // a scratch folder that cannot be removed must not fail the call
+    }
   }
 }
 
@@ -462,6 +467,11 @@ async function main() {
       res.writeHead(404).end();
       return;
     }
+    // Stateless: there is no stream to open and nothing to delete.
+    if (req.method !== "POST") {
+      res.writeHead(405, { allow: "POST" }).end();
+      return;
+    }
     if (!timingSafeEqual(presented, expected)) {
       res.writeHead(401, { "www-authenticate": "Bearer" }).end();
       return;
@@ -471,7 +481,8 @@ async function main() {
     for await (const chunk of req) {
       size += chunk.length;
       if (size > 2 * MAX_ARGUMENT_BYTES) {
-        res.writeHead(413).end();
+        res.writeHead(413, { connection: "close" }).end();
+        req.destroy();
         return;
       }
       chunks.push(chunk);

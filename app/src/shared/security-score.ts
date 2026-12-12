@@ -1,4 +1,9 @@
 import { PYTHON_STDLIB } from "./python-stdlib";
+import {
+  codeLines,
+  importedModules,
+  referencedPythonFiles,
+} from "./python-files";
 import type { ToolDefinition } from "./tool-definition";
 
 /**
@@ -234,7 +239,7 @@ function isConstrained(s: Schema): boolean {
   return types.every((t) => {
     switch (t) {
       case "string":
-        return has(s, "maxLength", "pattern", "format");
+        return has(s, "maxLength", "pattern");
       case "integer":
       case "number":
         return (
@@ -271,28 +276,6 @@ function isLoopback(host: string): boolean {
     /^127\./.test(h) ||
     h.endsWith(".localhost")
   );
-}
-
-function codeLines(content: string): string[] {
-  return content.split("\n").filter((l) => !/^\s*#/.test(l));
-}
-
-/** The first-level module names a Python file imports. */
-function importedModules(content: string): string[] {
-  const names = new Set<string>();
-  for (const line of codeLines(content)) {
-    const plain = /^\s*import\s+(.+)$/.exec(line);
-    if (plain) {
-      for (const part of plain[1]!.split(",")) {
-        const name = /^\s*([A-Za-z_]\w*)/.exec(part)?.[1];
-        if (name) names.add(name);
-      }
-      continue;
-    }
-    const from = /^\s*from\s+([A-Za-z_]\w*)[\w.]*\s+import\b/.exec(line);
-    if (from) names.add(from[1]!);
-  }
-  return [...names];
 }
 
 // --- The scorer ---
@@ -353,6 +336,11 @@ export function scoreServer(input: ScoreInput): SecurityScore {
     }
   }
 
+  // Only files the tools use count: a file left over from a removed tool is
+  // not part of what the server does (and is not exported).
+  const usedPaths = referencedPythonFiles(input.tools, input.files);
+  const files = input.files.filter((f) => usedPaths.has(f.path));
+
   // Credential Management: no credential written into a definition or a file.
   const credentials = start(CHECKS.credentialManagement);
   for (const def of input.tools) {
@@ -366,7 +354,7 @@ export function scoreServer(input: ScoreInput): SecurityScore {
       });
     }
   }
-  for (const file of input.files) {
+  for (const file of files) {
     credentials.units += 1;
     if (SECRET_PATTERNS.some((p) => p.test(file.content))) {
       credentials.failures.push({
@@ -403,7 +391,7 @@ export function scoreServer(input: ScoreInput): SecurityScore {
 
   // Secure Coding Practices: Python tools avoid calls that run arbitrary code or programs.
   const coding = start(CHECKS.secureCoding);
-  for (const file of input.files) {
+  for (const file of files) {
     if (!file.path.endsWith(".py")) continue;
     coding.units += 1;
     const found = new Set<string>();
@@ -424,16 +412,21 @@ export function scoreServer(input: ScoreInput): SecurityScore {
   // Dependency Management: every third-party import is a pinned requirement.
   const deps = start(CHECKS.dependencies);
   const local = new Set(
-    input.files.map((f) => f.path.split("/")[0]!.replace(/\.py$/, "")),
+    files.map((f) => f.path.split("/")[0]!.replace(/\.py$/, "")),
   );
   const pinned = new Set(
     input.requirements.map((r) => normalizePackage(r.split("==")[0]!)),
   );
   const seen = new Set<string>();
-  for (const file of input.files) {
+  for (const file of files) {
     if (!file.path.endsWith(".py")) continue;
     for (const name of importedModules(file.content)) {
-      if (PYTHON_STDLIB.has(name) || local.has(name) || seen.has(name))
+      if (
+        PYTHON_STDLIB.has(name) ||
+        name === "__future__" ||
+        local.has(name) ||
+        seen.has(name)
+      )
         continue;
       seen.add(name);
       deps.units += 1;
@@ -463,7 +456,8 @@ export function scoreServer(input: ScoreInput): SecurityScore {
     }
   }
 
-  const applicable = runs.filter((r) => r.units > 0);
+  const applicable =
+    input.tools.length === 0 ? [] : runs.filter((r) => r.units > 0);
   const checks: CheckSummary[] = applicable.map((r) => ({
     checkId: r.def.id,
     item: r.def.item,
@@ -490,8 +484,8 @@ export function scoreServer(input: ScoreInput): SecurityScore {
       url: `${CHECKLIST}#${r.def.anchor}`,
       points:
         Math.round(
-          ((100 * WEIGHT[r.def.priority]) / totalWeight / r.units) * 10,
-        ) / 10,
+          ((100 * WEIGHT[r.def.priority]) / totalWeight / r.units) * 10000,
+        ) / 10000,
     })),
   );
   const raw = applicable.reduce(

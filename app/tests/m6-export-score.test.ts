@@ -34,7 +34,7 @@ const def = (over: Record<string, unknown> = {}) =>
   );
 
 const clean = (): ScoreInput => ({
-  tools: [def()],
+  tools: [def(), pythonTool("run_f")],
   files: [
     { path: "tools.py", content: "import json\n\ndef f():\n    return 1\n" },
   ],
@@ -79,6 +79,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
       (i) => ({
         ...i,
         tools: [
+          pythonTool("run_f"),
           def({
             inputSchema: {
               type: "object",
@@ -108,6 +109,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
       (i) => ({
         ...i,
         tools: [
+          pythonTool("run_f"),
           def({
             inputSchema: {
               type: "object",
@@ -127,6 +129,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
       (i) => ({
         ...i,
         tools: [
+          pythonTool("run_f"),
           def({
             source: {
               kind: "rest",
@@ -160,6 +163,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
       (i) => ({
         ...i,
         tools: [
+          pythonTool("run_f"),
           def({
             inputSchema: {
               type: "object",
@@ -198,14 +202,15 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
   ];
   // The fix for each is the matching change to the problem input.
   const fixes: Record<string, (i: ScoreInput) => ScoreInput> = {
-    "input-validation": (i) => ({ ...i, tools: [def()] }),
+    "input-validation": (i) => ({ ...i, tools: clean().tools }),
     "credential-management": (i) => ({ ...i, files: clean().files }),
-    "sensitive-data-identification": (i) => ({ ...i, tools: [def()] }),
-    "external-service-authentication": (i) => ({ ...i, tools: [def()] }),
+    "sensitive-data-identification": (i) => ({ ...i, tools: clean().tools }),
+    "external-service-authentication": (i) => ({ ...i, tools: clean().tools }),
     "secure-coding-practices": (i) => ({ ...i, files: clean().files }),
     "tool-behavior-constraints": (i) => ({
       ...i,
       tools: [
+        pythonTool("run_f"),
         def({
           inputSchema: {
             type: "object",
@@ -267,6 +272,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
       {
         ...clean(),
         tools: [
+          pythonTool("run_f"),
           def({
             inputSchema: {
               type: "object",
@@ -292,7 +298,7 @@ describe("M6-D3 the score changes when a scored problem is introduced or fixed",
     const results = inputs.map((i) => scoreServer(i));
     for (const r of results) expect(r.grade).toBe(expected(r.score!));
     expect(results[0]!.grade).toBe("A");
-    expect(results[1]!.grade).toBe("B");
+    expect(results[1]!.score!).toBeLessThan(results[0]!.score!);
     expect(new Set(results.map((r) => r.grade)).size).toBeGreaterThanOrEqual(3);
     // Worse input never scores better.
     const scores = results.map((r) => r.score!);
@@ -305,6 +311,7 @@ describe("M6-D4 every lost point links to its checklist item", () => {
     const input: ScoreInput = {
       ...clean(),
       tools: [
+        pythonTool("run_f"),
         def({
           inputSchema: {
             type: "object",
@@ -452,6 +459,7 @@ describe("M6-T1 export", () => {
         "package.json",
         "python/__toolsmith_harness__.py",
         "python/tools.py",
+        "scrub.js",
         "secrets.json",
         "server.js",
         "tools.json",
@@ -544,8 +552,8 @@ describe("M6-T1 export", () => {
     expect(serverId).not.toBe(server.id);
   });
 
-  test("test_M6_T1_the_server_program_and_python_harness_are_the_current_ones", () => {
-    const text = generated();
+  test("test_M6_T1_the_server_program_and_python_harness_are_the_current_ones", async () => {
+    const text = await generated();
     expect(readFileSync("src/server/export/template-source.ts", "utf8")).toBe(
       text,
     );
@@ -555,5 +563,168 @@ describe("M6-T1 export", () => {
     expect(project.files["python/__toolsmith_harness__.py"]).toBe(
       readFileSync("../sandbox/src/toolsmith_sandbox/harness.py", "utf8"),
     );
+  });
+
+  test("test_M6_D2_the_exported_scrubber_is_the_apps_own_and_hides_every_spelling", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "scrub-"));
+    writeFileSync(join(dir, "scrub.js"), project.files["scrub.js"]!);
+    const { needlesFor, scrubAndCut } = await import(join(dir, "scrub.js"));
+    const token = "Zx9.v2-PLANTED/bearer+31337~!()";
+    const needles = needlesFor({ type: "bearer", token });
+    const spellings = [
+      token,
+      Buffer.from(`Bearer ${token}`).toString("base64"),
+      token.replace(/\//g, "\\/"),
+      "Zx9.v2-PLANTED%2Fbearer%2B31337~!()",
+      "Zx9.v2-PLANTED\\u002Fbearer+31337~!()",
+    ];
+    for (const spelling of spellings) {
+      const out = scrubAndCut(
+        `{"echo":"${spelling}"}`,
+        needles,
+        "[redacted]",
+        1024,
+        false,
+      );
+      expect(out.text).toBe('{"echo":"[redacted]"}');
+    }
+  });
+});
+
+describe("M6 score: findings that cannot be fixed, and false alarms", () => {
+  test("test_M6_D3_a_file_no_tool_uses_is_not_scored_and_not_exported", async () => {
+    const env2 = await makeEnv();
+    const user = await env2.signUpWithWorkspace("leftover");
+    const server = await createServer(env2.db, user.caller, user.workspaceId, {
+      name: "leftover",
+    });
+    await importTools(env2.db, user.caller, server.id, {
+      definitions: [pythonTool("risky")],
+      skipped: [],
+      warnings: [],
+      files: [
+        {
+          path: "tools.py",
+          content: "import os\n\ndef f(c):\n    return os.system(c)\n",
+        },
+      ],
+    });
+    await createTool(env2.db, user.caller, server.id, def());
+    const bad = await getSecurityScore(env2.db, user.caller, server.id);
+    expect(
+      bad.findings.some((f) => f.checkId === "secure-coding-practices"),
+    ).toBe(true);
+    // Remove the Python tool: the leftover file no longer counts or ships.
+    const { listTools, removeTool } = await import("../src/server/services");
+    const tools = await listTools(env2.db, user.caller, server.id);
+    const py = tools.find((t) => t.definition.executionType === "python")!;
+    await removeTool(env2.db, user.caller, py.id);
+    const after = await getSecurityScore(env2.db, user.caller, server.id);
+    expect(after.score).toBe(100);
+    const out = await buildExport(env2.db, user.caller, server.id);
+    expect(Object.keys(out.files).some((f) => f.startsWith("python/"))).toBe(
+      false,
+    );
+  });
+
+  test("test_M6_D3_a_corrected_file_replaces_one_that_no_active_tool_uses", async () => {
+    const env2 = await makeEnv();
+    const user = await env2.signUpWithWorkspace("replace");
+    const server = await createServer(env2.db, user.caller, user.workspaceId, {
+      name: "replace",
+    });
+    const put = (content: string) =>
+      importTools(env2.db, user.caller, server.id, {
+        definitions: [pythonTool("risky")],
+        skipped: [],
+        warnings: [],
+        files: [{ path: "tools.py", content }],
+      });
+    await put("import os\n\ndef f(c):\n    return os.system(c)\n");
+    // While the tool is active, the changed file is refused (nothing may change under a tool).
+    await expect(put("def f():\n    return 1\n")).rejects.toMatchObject({
+      status: 409,
+    });
+    const { listTools, removeTool } = await import("../src/server/services");
+    const py = (await listTools(env2.db, user.caller, server.id))[0]!;
+    await removeTool(env2.db, user.caller, py.id);
+    // Once no active tool uses it, the corrected file is accepted.
+    await put("def f():\n    return 1\n");
+    const score = await getSecurityScore(env2.db, user.caller, server.id);
+    expect(score.findings).toEqual([]);
+  });
+
+  test("test_M6_D3_future_imports_are_the_standard_library_and_format_alone_is_not_a_limit", () => {
+    const base = clean();
+    const future = scoreServer({
+      ...base,
+      files: [
+        {
+          path: "tools.py",
+          content:
+            "from __future__ import annotations\n\ndef f():\n    return 1\n",
+        },
+      ],
+    });
+    expect(future.findings).toEqual([]);
+    const formatOnly = scoreServer({
+      ...base,
+      tools: [
+        def({
+          inputSchema: {
+            type: "object",
+            properties: { id: { type: "string", format: "uuid" } },
+          },
+        }),
+        pythonTool("run_f"),
+      ],
+    });
+    expect(
+      formatOnly.findings.some((f) => f.checkId === "input-validation"),
+    ).toBe(true);
+  });
+
+  test("test_M6_D3_a_server_with_no_tools_has_no_score_even_with_access_keys", () => {
+    const s = scoreServer({
+      ...clean(),
+      tools: [],
+      files: [],
+      accessKeys: [{ createdAt: "2026-12-01T00:00:00Z", revokedAt: null }],
+    });
+    expect(s.score).toBeNull();
+  });
+
+  test("test_M6_D4_the_points_add_up_to_the_points_lost_for_a_large_server", () => {
+    const tools = Array.from({ length: 150 }, (_, i) =>
+      def({
+        name: `tool_${i}`,
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+        },
+      }),
+    );
+    const s = scoreServer({
+      ...clean(),
+      tools: [...tools, pythonTool("run_f")],
+    });
+    const lost = s.findings.reduce((n, f) => n + f.points, 0);
+    expect(Math.abs(100 - s.score! - lost)).toBeLessThan(0.2);
+    const many = scoreServer({
+      ...clean(),
+      tools: Array.from({ length: 2000 }, (_, i) =>
+        def({
+          name: `t${i}`,
+          inputSchema: {
+            type: "object",
+            properties: { id: { type: "string" } },
+          },
+        }),
+      ),
+    });
+    expect(many.findings.every((f) => f.points > 0)).toBe(true);
   });
 });

@@ -81,7 +81,8 @@ export function SecurityScorePanel({
         <ul>
           {result.findings.slice(0, 20).map((f, i) => (
             <li key={`${f.checkId}-${f.where ?? ""}-${i}`}>
-              <strong>−{f.points}</strong> {f.message} <em>Fix:</em> {f.fix}{" "}
+              <strong>−{f.points >= 0.1 ? f.points.toFixed(1) : "<0.1"}</strong>{" "}
+              {f.message} <em>Fix:</em> {f.fix}{" "}
               <a href={f.url} target="_blank" rel="noreferrer">
                 Checklist: {f.item} ({f.priority})
               </a>
