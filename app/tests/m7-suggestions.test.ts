@@ -776,3 +776,95 @@ describe("M7-T6 a failing model never undoes the import", () => {
     expect(left).toHaveLength(10);
   });
 });
+
+describe("M7-T7 consent and privacy", () => {
+  test("test_M7_T7_a_file_with_a_credential_is_never_sent", async () => {
+    const c = await newServer("m7-t7-a", true);
+    const analysis = privateAnalysis();
+    // The credential sits in another function of the same file, not in the
+    // one the model would be shown: the whole file is still held back.
+    analysis.files = [
+      {
+        path: "notes.py",
+        content:
+          NOTES_SOURCE +
+          '\ndef other():\n    password = "hunter2hunter2hunter2"\n',
+      },
+    ];
+    reply = () =>
+      answer([
+        {
+          function: "_read_note",
+          description: "Reads.",
+          parameters: {},
+          types: {},
+          risk: "",
+        },
+      ]);
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      analysis,
+      { client },
+    );
+    expect(requests).toHaveLength(0);
+    expect(report.suggested).toEqual([]);
+    expect(report.skipped[0]!.reason).toContain(
+      "suggestion failed: the file contains something that looks like a credential, so it was not sent",
+    );
+  });
+
+  test("test_M7_T7_other_files_are_still_sent_when_one_holds_a_credential", async () => {
+    const c = await newServer("m7-t7-b", true);
+    const clean = privateAnalysis();
+    const dirty = untypedAnalysis();
+    dirty.files = [
+      {
+        path: "net.py",
+        content: 'TOKEN = "abcdefghijklmnop1234"\n' + dirty.files![0]!.content,
+      },
+    ];
+    reply = () =>
+      answer([
+        {
+          function: "_read_note",
+          description: "Reads.",
+          parameters: {},
+          types: {},
+          risk: "",
+        },
+      ]);
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      {
+        ...clean,
+        files: [...clean.files!, ...dirty.files!],
+        candidates: [...clean.candidates!, ...dirty.candidates!],
+      },
+      { client },
+    );
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.user).toContain("File: notes.py");
+    expect(requests[0]!.user).not.toContain("abcdefghijklmnop1234");
+    expect(report.suggested.map((t) => t.name)).toEqual(["read_note"]);
+  });
+
+  test("test_M7_T7_with_the_switch_off_no_source_leaves_the_app", async () => {
+    const c = await newServer("m7-t7-c", false);
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    // Turning it on later does not send anything about an earlier import.
+    await updateWorkspaceSettings(env.db, c.caller, c.workspaceId, {
+      suggestionsEnabled: true,
+    });
+    expect(requests).toHaveLength(0);
+  });
+});

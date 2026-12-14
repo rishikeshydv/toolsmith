@@ -163,6 +163,10 @@ const SECRET_PATTERNS: RegExp[] = [
   /\b(password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*["'][^"'\s]{8,}["']/i,
 ];
 
+/** True when the text holds something that looks like a credential. */
+export const containsCredential = (text: string): boolean =>
+  SECRET_PATTERNS.some((p) => p.test(text));
+
 /** Python calls that run text or other programs, or load code from data. */
 const DANGEROUS_PYTHON: { pattern: RegExp; what: string }[] = [
   { pattern: /(^|[^\w.])eval\s*\(/, what: "eval()" },

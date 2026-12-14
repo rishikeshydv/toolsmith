@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
 import { and, eq, isNotNull, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
+import { containsCredential } from "../shared/security-score";
 import {
   toolDefinitionSchema,
   type ToolDefinition,
@@ -118,6 +119,10 @@ const SYSTEM_PROMPT = [
 /** Control characters replaced (see `clip`), whitespace tidied, length cut. */
 function clean(text: string, max: number): string {
   return clip(text.replace(/[ \t]+/g, " ").trim(), max);
+}
+
+function fileOf(candidate: Candidate): string {
+  return candidate.item.slice(0, candidate.item.lastIndexOf("::"));
 }
 
 function functionName(candidate: Candidate): string {
@@ -277,8 +282,24 @@ export async function importWithSuggestions(
   }
 
   const failed = new Map<string, string>();
+  // A file that looks like it holds a credential is never sent, whole.
+  const heldBack = new Set(
+    (analysis.files ?? [])
+      .filter((f) => containsCredential(f.content))
+      .map((f) => f.path),
+  );
   // One import asks about a bounded number of functions; the rest stay skipped.
-  const candidates = found.slice(0, MAX_SUGGESTIONS_PER_IMPORT);
+  const candidates: Candidate[] = [];
+  for (const c of found.slice(0, MAX_SUGGESTIONS_PER_IMPORT)) {
+    if (heldBack.has(fileOf(c))) {
+      failed.set(
+        c.item,
+        "the file contains something that looks like a credential, so it was not sent",
+      );
+    } else {
+      candidates.push(c);
+    }
+  }
   for (const c of found.slice(MAX_SUGGESTIONS_PER_IMPORT)) {
     failed.set(c.item, "over the suggestion limit");
   }
@@ -289,7 +310,7 @@ export async function importWithSuggestions(
 
   const byFile = new Map<string, Candidate[]>();
   for (const c of candidates) {
-    const file = c.item.slice(0, c.item.lastIndexOf("::"));
+    const file = fileOf(c);
     byFile.set(file, [...(byFile.get(file) ?? []), c]);
   }
   for (const [file, list] of byFile) {
