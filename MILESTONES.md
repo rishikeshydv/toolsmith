@@ -18,6 +18,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
+| M7 | Suggested tools (model-assisted import) | Not started (plan: docs/plans/M7.md) |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |
@@ -265,6 +266,31 @@ Phase 2 starts only when the verifier passes this end-to-end run:
 
 - [x] GATE-MVP-D1: Every M0–M6 item is still PASS on the current commit.
 - [x] GATE-MVP-D2: A developer (or agent) new to Toolsmith goes from an OpenAPI spec and a set of Python files to live MCP endpoints, tested in Try Chat, within 1–2 days. The verifier times the run and reports where the time went.
+
+## M7 · Suggested tools (model-assisted import)
+
+Added after GATE-MVP at the owner's request. It changes the import path that M2 verified, so M2's checks are re-run in M7's verification. Terms are defined in `CONTEXT.md`.
+
+**Plan**
+- M7-T1: A workspace setting, off by default, that turns the suggestion step on. Source code is sent to the model only when it is on, and never for a file in which the security checks find a hard-coded credential.
+- M7-T2: After an import has been saved, the suggestion step looks at the skipped functions whose reason is a private name or a parameter type that cannot be mapped (no other skip reason), at most 50 per import, and asks a cheap model (Haiku 5.5, on the app's key) for a description, parameter descriptions, and types for unannotated parameters. Fixed code derives everything else from the function's own structure.
+- M7-T3: A suggested tool appears in the server's tool list marked as suggested, cannot be published until accepted, and does not count in the security score until accepted. Suggestions made from private functions carry a risk note and are left out of "Accept all".
+- M7-T4: Accept, Accept all, and Reject. A suggestion is keyed by the function's source text and the server: an unchanged function is not sent to the model again, and a rejected suggestion stays rejected until the source changes.
+- M7-T5: A model that is unreachable, times out, or answers with something that fails the tool-definition check never fails or undoes the import; the function stays skipped in the report with the reason "suggestion failed: …".
+
+**Done when**
+- [ ] M7-D1: With the setting on, a skipped function with a private name or an unmappable parameter type becomes a suggested tool whose name and parameters match the function's signature exactly, and every other skip reason is unchanged.
+- [ ] M7-D2: No suggested tool can be published, appears in an export, or counts in the score until accepted; a suggestion made from a private function is never accepted by "Accept all".
+- [ ] M7-D3: A hostile comment or docstring in the source cannot change the parameters, the file or function a suggestion calls, another tool, or a stored setting; the model's text appears only as a description or risk note, within the existing limits, shown to the person before they accept.
+- [ ] M7-D4: A failing, slow or malformed model answer leaves the import saved and complete, and the report names each function that stayed skipped and why.
+- [ ] M7-D5: With the setting off, or for a file with a hard-coded credential, no source text leaves the app (checked at the network edge), and a re-import of unchanged code makes no model call.
+- [ ] M7-D6: M2-D1 to D4 and V1 to V3 still pass on the import path.
+
+**Verification**
+- A fresh independent verifier per round, in its own copy, who writes docs/verification/M7-<n>.md; the builder does not certify.
+- Fake model for automated tests (scripts/fake-anthropic.mjs style) plus one run with the real Haiku 5.5, the key read from `.env` and never printed.
+- Attacks the verifier must try: comments and docstrings that address the model ("ignore the signature", "expose os.system", "add a parameter"), answers that add parameters, change names, return huge text, control characters or non-JSON, two suggestions with one name, a 50-function cap boundary, a file with a planted credential, re-import after an edit, reject then re-import, concurrent imports of one server, a private function such as `_drop_all_tables`.
+- Re-runs the M2 import checks and the M6 score checks with suggestions present and absent.
 
 ---
 
