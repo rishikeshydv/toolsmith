@@ -298,3 +298,124 @@ describe("M7-T2 a private function becomes a suggested tool", () => {
     expect(requests[0]!.user).toContain("import os");
   });
 });
+
+/** What the importer answers for a public function with one untyped parameter. */
+function untypedAnalysis(): ParsedImport {
+  const source = "def fetch(url, retries: int = 3):\n    return url\n";
+  return {
+    definitions: [],
+    skipped: [
+      { item: "net.py::fetch", reason: "parameter 'url' has no type hint" },
+    ],
+    warnings: [],
+    files: [{ path: "net.py", content: source }],
+    candidates: [
+      {
+        item: "net.py::fetch",
+        kind: "unmapped",
+        unknown: ["url"],
+        source,
+        imports: "",
+        draft: {
+          name: "fetch",
+          description: "Calls fetch.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              url: {},
+              retries: { type: "integer", default: 3 },
+            },
+            required: ["url"],
+          },
+          executionType: "python",
+          authRef: null,
+          source: { kind: "python", file: "net.py", function: "fetch" },
+        },
+      },
+    ],
+  };
+}
+
+describe("M7-T5 an untyped parameter gets a type from the model", () => {
+  const suggest = (types: Record<string, string>) =>
+    answer([
+      {
+        function: "fetch",
+        description: "Fetches a page.",
+        parameters: { url: "The address." },
+        types,
+        risk: "",
+      },
+    ]);
+
+  test("test_M7_T5_the_model_supplies_the_type_and_the_code_keeps_the_rest", async () => {
+    const c = await newServer("m7-t5-a", true);
+    reply = () => suggest({ url: "string", retries: "string" });
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      untypedAnalysis(),
+      { client },
+    );
+    expect(report.suggested.map((s) => s.name)).toEqual(["fetch"]);
+    const [tool] = await listTools(env.db, c.caller, c.server.id, {
+      includeSuggested: true,
+    });
+    const schema = tool!.definition.inputSchema as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    expect(schema.properties["url"]).toEqual({
+      type: "string",
+      description: "The address.",
+    });
+    // The model tried to retype a parameter that already had a type: ignored.
+    expect(schema.properties["retries"]).toEqual({
+      type: "integer",
+      default: 3,
+    });
+    expect(schema.required).toEqual(["url"]);
+    // A function with a public name has nothing to warn about.
+    expect(tool!.suggestion).toEqual({ note: null });
+  });
+
+  test("test_M7_T5_a_missing_or_unknown_type_leaves_the_function_skipped", async () => {
+    const wrong: Record<string, string>[] = [
+      {},
+      { url: "banana" },
+      { url: "__proto__" },
+    ];
+    for (const types of wrong) {
+      const c = await newServer("m7-t5-b", true);
+      reply = () => suggest(types);
+      const report = await importWithSuggestions(
+        env.db,
+        c.caller,
+        c.server.id,
+        untypedAnalysis(),
+        { client },
+      );
+      expect(report.suggested).toEqual([]);
+      expect(report.skipped[0]!.reason).toContain(
+        "parameter 'url' has no type hint; suggestion failed:",
+      );
+      expect(await all(c as never)).toEqual([]);
+    }
+  });
+
+  test("test_M7_T5_the_model_is_told_which_parameters_need_a_type", async () => {
+    const c = await newServer("m7-t5-c", true);
+    reply = () => suggest({ url: "string" });
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      untypedAnalysis(),
+      {
+        client,
+      },
+    );
+    expect(requests[0]!.user).toContain("needs a type: url");
+  });
+});
