@@ -282,26 +282,31 @@ export async function importWithSuggestions(
   }
 
   const failed = new Map<string, string>();
+  // Functions that need no model call, and why (not failures).
+  const settled = new Map<string, string>();
   // A file that looks like it holds a credential is never sent, whole.
   const heldBack = new Set(
     (analysis.files ?? [])
       .filter((f) => containsCredential(f.content))
       .map((f) => f.path),
   );
+  const earlier = await earlierDecisions(db, serverId);
   // One import asks about a bounded number of functions; the rest stay skipped.
   const candidates: Candidate[] = [];
-  for (const c of found.slice(0, MAX_SUGGESTIONS_PER_IMPORT)) {
+  for (const c of found) {
+    const before = earlier.get(sourceKey(c));
     if (heldBack.has(fileOf(c))) {
       failed.set(
         c.item,
         "the file contains something that looks like a credential, so it was not sent",
       );
+    } else if (before) {
+      settled.set(c.item, before);
+    } else if (candidates.length >= MAX_SUGGESTIONS_PER_IMPORT) {
+      failed.set(c.item, "over the suggestion limit");
     } else {
       candidates.push(c);
     }
-  }
-  for (const c of found.slice(MAX_SUGGESTIONS_PER_IMPORT)) {
-    failed.set(c.item, "over the suggestion limit");
   }
   const definitions: ToolDefinition[] = [];
   const marks: SuggestionMarks = {};
@@ -368,9 +373,36 @@ export async function importWithSuggestions(
 
   const skipped: SkippedItem[] = report.skipped.map((s) => {
     const why = failed.get(s.item);
-    return why ? { ...s, reason: `${s.reason}; suggestion failed: ${why}` } : s;
+    if (why) return { ...s, reason: `${s.reason}; suggestion failed: ${why}` };
+    const note = settled.get(s.item);
+    return note ? { ...s, reason: `${s.reason}; ${note}` } : s;
   });
   return { ...report, skipped, suggested };
+}
+
+/**
+ * What was decided earlier about functions of this server, by source key:
+ * suggested before (waiting, accepted or removed) or rejected. Either way the
+ * same source is not sent to the model again.
+ */
+async function earlierDecisions(
+  db: Db,
+  serverId: string,
+): Promise<Map<string, string>> {
+  const decided = new Map<string, string>();
+  const suggestedBefore = await db
+    .select({ key: tools.suggestionKey })
+    .from(tools)
+    .where(and(eq(tools.serverId, serverId), isNotNull(tools.suggestionKey)));
+  for (const row of suggestedBefore) {
+    if (row.key) decided.set(row.key, "already suggested");
+  }
+  const rejected = await db
+    .select({ key: rejectedSuggestions.key })
+    .from(rejectedSuggestions)
+    .where(eq(rejectedSuggestions.serverId, serverId));
+  for (const row of rejected) decided.set(row.key, "rejected earlier");
+  return decided;
 }
 
 function errorText(e: unknown): string {

@@ -868,3 +868,139 @@ describe("M7-T7 consent and privacy", () => {
     expect(requests).toHaveLength(0);
   });
 });
+
+describe("M7-T8 repeat imports", () => {
+  const readNote = () =>
+    answer([
+      {
+        function: "_read_note",
+        description: "Reads a note.",
+        parameters: {},
+        types: {},
+        risk: "Reads a note.",
+      },
+    ]);
+
+  test("test_M7_T8_an_unchanged_function_is_not_sent_again", async () => {
+    const c = await newServer("m7-t8-a", true);
+    reply = readNote;
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(1);
+    const again = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(1);
+    expect(again.suggested).toEqual([]);
+    expect(again.skipped[0]!.reason).toContain("already suggested");
+    expect(await all(c as never)).toHaveLength(1);
+  });
+
+  test("test_M7_T8_an_accepted_function_is_not_suggested_again", async () => {
+    const c = await newServer("m7-t8-b", true);
+    reply = readNote;
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    const [tool] = await all(c as never);
+    await acceptSuggestion(env.db, c.caller, tool!.id);
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(1);
+    expect(await all(c as never)).toHaveLength(1);
+  });
+
+  test("test_M7_T8_a_rejected_suggestion_stays_rejected", async () => {
+    const c = await newServer("m7-t8-c", true);
+    reply = readNote;
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    const [tool] = await all(c as never);
+    await rejectSuggestion(env.db, c.caller, tool!.id);
+    const again = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(1);
+    expect(again.suggested).toEqual([]);
+    expect(again.skipped[0]!.reason).toContain("rejected earlier");
+    expect(await all(c as never)).toEqual([]);
+  });
+
+  test("test_M7_T8_a_changed_function_is_suggested_again_even_after_a_reject", async () => {
+    const c = await newServer("m7-t8-d", true);
+    reply = readNote;
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    const [tool] = await all(c as never);
+    await rejectSuggestion(env.db, c.caller, tool!.id);
+    const edited = privateAnalysis();
+    edited.candidates![0]!.source += "    # now also trims the name\n";
+    const again = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      edited,
+      { client },
+    );
+    expect(requests).toHaveLength(2);
+    expect(again.suggested.map((t) => t.name)).toEqual(["read_note"]);
+  });
+
+  test("test_M7_T8_another_server_is_not_affected_by_a_rejection", async () => {
+    const c = await newServer("m7-t8-e", true);
+    reply = readNote;
+    await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    const [tool] = await all(c as never);
+    await rejectSuggestion(env.db, c.caller, tool!.id);
+    const other = await createServer(env.db, c.caller, c.workspaceId, {
+      name: "Other",
+    });
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      other.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(2);
+    expect(report.suggested.map((t) => t.name)).toEqual(["read_note"]);
+  });
+});
