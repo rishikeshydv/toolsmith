@@ -580,3 +580,199 @@ describe("M7-T4 a suggestion is out of everything until it is accepted", () => {
     expect(library.map((l) => l.tool.definition.name)).toEqual(["read_note"]);
   });
 });
+
+describe("M7-T6 a failing model never undoes the import", () => {
+  /** An import with one ordinary tool and one rescuable private function. */
+  function mixedAnalysis(): ParsedImport {
+    const base = privateAnalysis();
+    const source = NOTES_SOURCE + "\ndef plain(a: int) -> int:\n    return a\n";
+    return {
+      ...base,
+      definitions: [
+        {
+          name: "plain",
+          description: "A plain tool.",
+          inputSchema: {
+            type: "object",
+            properties: { a: { type: "integer" } },
+            required: ["a"],
+          },
+          executionType: "python",
+          authRef: null,
+          source: { kind: "python", file: "notes.py", function: "plain" },
+        },
+      ],
+      files: [{ path: "notes.py", content: source }],
+    };
+  }
+
+  const failures: [string, () => { status: number; text: string }, string][] = [
+    [
+      "the model API errors",
+      () => ({ status: 500, text: "boom" }),
+      "suggestion failed:",
+    ],
+    [
+      "the answer is not JSON",
+      () => ({ status: 200, text: "sorry, no" }),
+      "suggestion failed: the answer holds no JSON",
+    ],
+    [
+      "the answer has the wrong shape",
+      () => ({ status: 200, text: '{"suggestions": 3}' }),
+      "suggestion failed: the answer is not in the expected shape",
+    ],
+    [
+      "the model skips the function",
+      () => answer([]),
+      "suggestion failed: the model did not answer for this function",
+    ],
+    [
+      "the description is empty",
+      () =>
+        answer([
+          {
+            function: "_read_note",
+            description: "  ",
+            parameters: {},
+            types: {},
+            risk: "",
+          },
+        ]),
+      "suggestion failed: the model gave no description",
+    ],
+  ];
+
+  test.each(failures)(
+    "test_M7_T6_the_import_stays_saved_when_%s",
+    async (_name, make, text) => {
+      const c = await newServer("m7-t6-a", true);
+      reply = make;
+      const report = await importWithSuggestions(
+        env.db,
+        c.caller,
+        c.server.id,
+        mixedAnalysis(),
+        { client },
+      );
+      expect(report.created.map((t) => t.name)).toEqual(["plain"]);
+      expect(report.suggested).toEqual([]);
+      expect(report.skipped[0]!.reason).toContain(
+        "private (name starts with an underscore); " + text,
+      );
+      const ordinary = await listTools(env.db, c.caller, c.server.id);
+      expect(ordinary.map((t) => t.definition.name)).toEqual(["plain"]);
+      expect(await all(c as never)).toHaveLength(1);
+    },
+  );
+
+  test("test_M7_T6_no_api_key_leaves_the_function_skipped", async () => {
+    const c = await newServer("m7-t6-b", true);
+    const saved = process.env["ANTHROPIC_API_KEY"];
+    delete process.env["ANTHROPIC_API_KEY"];
+    try {
+      const report = await importWithSuggestions(
+        env.db,
+        c.caller,
+        c.server.id,
+        mixedAnalysis(),
+      );
+      expect(report.created.map((t) => t.name)).toEqual(["plain"]);
+      expect(report.skipped[0]!.reason).toContain(
+        "suggestion failed: no model API key is configured",
+      );
+    } finally {
+      if (saved !== undefined) process.env["ANTHROPIC_API_KEY"] = saved;
+    }
+  });
+
+  test("test_M7_T6_a_name_already_on_the_server_is_reported_not_overwritten", async () => {
+    const c = await newServer("m7-t6-c", true);
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [
+        {
+          name: "read_note",
+          description: "Mine.",
+          inputSchema: { type: "object", properties: {} },
+          executionType: "python",
+          authRef: null,
+          source: { kind: "python", file: "notes.py", function: "other" },
+        },
+      ],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "notes.py", content: NOTES_SOURCE }],
+    });
+    reply = () =>
+      answer([
+        {
+          function: "_read_note",
+          description: "Reads.",
+          parameters: {},
+          types: {},
+          risk: "",
+        },
+      ]);
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(report.suggested).toEqual([]);
+    expect(report.skipped[0]!.reason).toContain(
+      "suggestion failed: a tool with this name already exists",
+    );
+    const only = await listTools(env.db, c.caller, c.server.id, {
+      includeSuggested: true,
+    });
+    expect(only.map((t) => t.definition.description)).toEqual(["Mine."]);
+  });
+
+  test("test_M7_T6_only_fifty_functions_are_suggested_and_the_rest_say_why", async () => {
+    const c = await newServer("m7-t6-d", true);
+    const base = privateAnalysis();
+    const template = base.candidates![0]!;
+    const candidates = Array.from({ length: 60 }, (_, i) => ({
+      ...template,
+      item: `notes.py::_f${i}`,
+      source: `def _f${i}(name: str) -> str:\n    return name\n`,
+      draft: {
+        ...template.draft,
+        name: `f${i}`,
+        source: { kind: "python", file: "notes.py", function: `_f${i}` },
+      },
+    }));
+    reply = ({ user }) =>
+      answer(
+        [...user.matchAll(/Function (_f\d+)/g)].map((m) => ({
+          function: m[1],
+          description: `Does ${m[1]}.`,
+          parameters: {},
+          types: {},
+          risk: "none",
+        })),
+      );
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      {
+        ...base,
+        skipped: candidates.map((x) => ({
+          item: x.item,
+          reason: "private (name starts with an underscore)",
+        })),
+        candidates,
+      },
+      { client },
+    );
+    expect(report.suggested).toHaveLength(50);
+    expect(requests[0]!.user.match(/Function _f\d+/g)).toHaveLength(50);
+    const left = report.skipped.filter((s) =>
+      s.reason.includes("over the suggestion limit"),
+    );
+    expect(left).toHaveLength(10);
+  });
+});

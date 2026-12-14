@@ -28,6 +28,8 @@ import {
 /** The cheap model that describes skipped functions. */
 export const SUGGESTION_MODEL = "claude-haiku-5-5";
 
+/** Skipped functions one import asks the model about; the rest stay skipped. */
+export const MAX_SUGGESTIONS_PER_IMPORT = 50;
 const MAX_DESCRIPTION = 1000;
 const MAX_PARAMETER_NOTE = 300;
 const MAX_RISK_NOTE = 300;
@@ -269,12 +271,17 @@ export async function importWithSuggestions(
     caller,
     server.workspaceId,
   );
-  const candidates = analysis.candidates ?? [];
-  if (!suggestionsEnabled || candidates.length === 0) {
+  const found = analysis.candidates ?? [];
+  if (!suggestionsEnabled || found.length === 0) {
     return { ...report, suggested: [] };
   }
 
   const failed = new Map<string, string>();
+  // One import asks about a bounded number of functions; the rest stay skipped.
+  const candidates = found.slice(0, MAX_SUGGESTIONS_PER_IMPORT);
+  for (const c of found.slice(MAX_SUGGESTIONS_PER_IMPORT)) {
+    failed.set(c.item, "over the suggestion limit");
+  }
   const definitions: ToolDefinition[] = [];
   const marks: SuggestionMarks = {};
   const itemOf = new Map<string, string>();
