@@ -77,6 +77,8 @@ def _child(
             'definitions': result.definitions,
             'skipped': [(s.item, s.reason) for s in result.skipped],
             'warnings': result.warnings,
+            'candidates': [
+                dataclasses.asdict(c) for c in result.candidates],
         }))
     except analyzer.SourceError as e:
         connection.send(Outcome('source_error', {

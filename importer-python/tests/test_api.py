@@ -145,3 +145,15 @@ def test_M2_D3_analyze_repo_rejects_non_github_urls(
         response = client.post('/v1/analyze-repo', json={'url': url})
         assert response.status_code == 400
         assert response.json()['error']['code'] == 'invalid_source'
+
+
+def test_M7_T1_analyze_returns_the_candidates(
+        client: testclient.TestClient) -> None:
+    response = client.post('/v1/analyze', json=body(**{
+        'm.py': 'def _hidden(x: int) -> int:\n    return x\n'}))
+    assert response.status_code == 200
+    [candidate] = response.json()['candidates']
+    assert candidate['item'] == 'm.py::_hidden'
+    assert candidate['kind'] == 'private'
+    assert candidate['draft']['name'] == 'hidden'
+    assert candidate['unknown'] == []

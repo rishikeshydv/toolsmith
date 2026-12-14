@@ -45,6 +45,34 @@ class Skipped:
     reason: str
 
 
+@dataclasses.dataclass(frozen=True)
+class Candidate:
+    """A skipped function a model may be asked to suggest as a tool.
+
+    Only two skip reasons produce one: a private name, and a parameter that
+    has no usable type hint. Everything the code itself can know (the tool
+    name, the file and function it calls, parameter names, defaults and
+    required flags) is already in `draft`; a model fills in only a
+    description, parameter descriptions and the types in `unknown`.
+
+    Attributes:
+        item: The function, as `file::function` (as in the skipped list).
+        kind: `private` or `unmapped`.
+        draft: A tool definition built from the signature. Parameters named
+          in `unknown` have an empty schema until a type is chosen.
+        unknown: Names of parameters whose type could not be read.
+        source: The function's source text.
+        imports: The file's top-level import statements.
+    """
+
+    item: str
+    kind: str
+    draft: dict[str, Any]
+    unknown: list[str]
+    source: str
+    imports: str
+
+
 # The most functions one analysis may describe (any kind, nested or not).
 MAX_FUNCTIONS = 25_000
 
@@ -74,11 +102,13 @@ class Analysis:
         definitions: Tool definitions, in the same shape the app stores.
         skipped: Every function that did not become a tool, with a reason.
         warnings: Things worth knowing that did not stop a tool.
+        candidates: Skipped functions a model may suggest as tools.
     """
 
     definitions: list[dict[str, Any]]
     skipped: list[Skipped]
     warnings: list[str]
+    candidates: list[Candidate] = dataclasses.field(default_factory=list)
 
 
 class SourceError(Exception):
@@ -286,8 +316,17 @@ def _build_definition(
         func: _FunctionNode,
         path: str,
         warnings: list[str],
+        unknown: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Builds one tool definition, or raises ValueError with the reason."""
+    """Builds one tool definition, or raises ValueError with the reason.
+
+    Args:
+        func: The function.
+        path: The file it is in.
+        warnings: Receives things worth knowing.
+        unknown: When given, a parameter without a usable type hint does not
+          raise: its name is appended here and its schema is left empty.
+    """
     args = func.args
     if args.vararg or args.kwarg:
         raise ValueError(
@@ -311,17 +350,27 @@ def _build_definition(
     required: list[str] = []
     for param in [*positional, *args.kwonlyargs]:
         if param.annotation is None:
-            raise ValueError(f"parameter '{param.arg}' has no type hint")
-        try:
-            schema = typehints.to_json_schema(param.annotation)
-        except typehints.UnsupportedTypeError as e:
-            raise ValueError(
-                f"parameter '{param.arg}' has an unsupported type "
-                f'({e})') from e
-        except RecursionError as e:
-            raise ValueError(
-                f"parameter '{param.arg}' has a type hint nested too deeply "
-                'to read') from e
+            if unknown is None:
+                raise ValueError(f"parameter '{param.arg}' has no type hint")
+            schema: dict[str, Any] = {}
+            unknown.append(param.arg)
+        else:
+            try:
+                schema = typehints.to_json_schema(param.annotation)
+            except typehints.UnsupportedTypeError as e:
+                if unknown is None:
+                    raise ValueError(
+                        f"parameter '{param.arg}' has an unsupported type "
+                        f'({e})') from e
+                schema = {}
+                unknown.append(param.arg)
+            except RecursionError as e:
+                if unknown is None:
+                    raise ValueError(
+                        f"parameter '{param.arg}' has a type hint nested "
+                        'too deeply to read') from e
+                schema = {}
+                unknown.append(param.arg)
 
         default = defaults.get(param.arg)
         if default is None:
@@ -360,6 +409,46 @@ def _build_definition(
         'authRef': None,
         'source': {'kind': 'python', 'file': path, 'function': func.name},
     }
+
+
+# A model is asked about at most this many characters of one function.
+_MAX_CANDIDATE_SOURCE = 20_000
+_MAX_CANDIDATE_IMPORTS = 4_000
+_MAX_CANDIDATES = 500
+
+
+def _import_lines(file: SourceFile, tree: ast.Module) -> str:
+    lines: list[str] = []
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            text = ast.get_source_segment(file.content, node)
+            if text:
+                lines.append(text)
+    return '\n'.join(lines)[:_MAX_CANDIDATE_IMPORTS]
+
+
+def _make_candidate(
+        file: SourceFile,
+        tree: ast.Module,
+        node: _FunctionNode,
+        kind: str,
+        name: str,
+) -> Candidate | None:
+    """Describes one rescuable function, or returns None if it is not one."""
+    unknown: list[str] = []
+    try:
+        draft = _build_definition(node, file.path, [], unknown)
+    except ValueError:
+        return None
+    source = ast.get_source_segment(file.content, node)
+    if not source or len(source) > _MAX_CANDIDATE_SOURCE:
+        return None
+    draft['name'] = name
+    imports = _import_lines(file, tree)
+    if _find_unstorable([draft, source, imports]):
+        return None
+    return Candidate(
+        f'{file.path}::{node.name}', kind, draft, unknown, source, imports)
 
 
 def _count_functions(tree: ast.Module) -> int:
@@ -423,6 +512,8 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     warnings: list[str] = []
     used_names: dict[str, str] = {}
     nul_issues: list[SourceIssue] = []
+    # Skipped functions a model may suggest: (file, tree, node, kind).
+    pending: list[tuple[SourceFile, ast.Module, _FunctionNode, str]] = []
 
     for file, tree in trees:
         exported = _exported_names(tree)
@@ -447,6 +538,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             elif exported is None and node.name.startswith('_'):
                 skipped.append(Skipped(
                     item, 'private (name starts with an underscore)'))
+                pending.append((file, tree, node, 'private'))
             elif not _TOOL_NAME.match(node.name):
                 skipped.append(Skipped(
                     item, 'name cannot be used as a tool name (letters, '
@@ -460,6 +552,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     definition = _build_definition(node, file.path, warnings)
                 except ValueError as e:
                     skipped.append(Skipped(item, str(e)))
+                    pending.append((file, tree, node, 'unmapped'))
                     continue
                 if _find_unstorable(definition):
                     # Such a character cannot be stored, so the source is
@@ -488,4 +581,18 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
 
     if nul_issues:
         raise SourceError(nul_issues)
-    return Analysis(definitions, skipped, warnings)
+
+    # Decided last, when every real tool name is known. Names are the
+    # function's own, without leading underscores, and never repeat.
+    candidates: list[Candidate] = []
+    taken = set(used_names)
+    for file, tree, node, kind in pending:
+        name = node.name.lstrip('_') if kind == 'private' else node.name
+        if (len(candidates) >= _MAX_CANDIDATES or name in taken
+                or not _TOOL_NAME.match(name)):
+            continue
+        candidate = _make_candidate(file, tree, node, kind, name)
+        if candidate is not None:
+            candidates.append(candidate)
+            taken.add(name)
+    return Analysis(definitions, skipped, warnings, candidates)

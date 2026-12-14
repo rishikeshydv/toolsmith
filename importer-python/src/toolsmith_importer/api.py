@@ -85,6 +85,7 @@ def _respond(
             {'item': item, 'reason': reason}
             for item, reason in result['skipped']],
         'warnings': [*result['warnings'], *(notes or [])],
+        'candidates': result['candidates'],
         'files': [{'path': f.path, 'content': f.content} for f in files],
     })
 
