@@ -14,7 +14,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M1 | Foundation | Verified for D1-D3 (attempt 3, commit f1e6b4e; see docs/verification/M1-3.md); D4 deferred by owner |
 | M2 | Import | Verified (attempt 27, commit f6f80a0; see docs/verification/M2-27.md) with the capacity limits recorded in docs/DECISIONS.md: the cold start of a flood, a fresh account per upload, and a busy host refusing a valid large spec near the parser's limit |
 | M3 | Shape and auth | Verified (attempt 13, commit 81b12fe; see docs/verification/M3-13.md and the capacity limit recorded in docs/DECISIONS.md) |
-| M4 | Playground (Try Chat) | Ready for verification (fixes for attempt 1; the real-model run and the Linux sandbox run are done) |
+| M4 | Playground (Try Chat) | Verified (attempt 6, commit before f59605a; every fix confirmed by docs/verification/M4-6.md; the two remaining findings F21 and F22 accepted by the owner as documented residuals, see docs/DECISIONS.md) |
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Not started |
@@ -206,10 +206,10 @@ Resolve with a human before the milestone that needs them. Record the answers in
 - M4-T4: Python tools run in the sandbox (OD-2) with the same isolation they will have after publishing.
 
 **Done when**
-- [ ] M4-D1: Every tool on a server can be called directly from the playground.
-- [ ] M4-D2: Try Chat works with at least two target models.
-- [ ] M4-D3: Every tool call in a chat appears in the trace with inputs, upstream request and response.
-- [ ] M4-D4: A Python tool cannot read files, reach the network or read environment variables beyond what it is allowed.
+- [x] M4-D1: Every tool on a server can be called directly from the playground.
+- [x] M4-D2: Try Chat works with at least two target models.
+- [x] M4-D3: Every tool call in a chat appears in the trace with inputs, upstream request and response.
+- [x] M4-D4: A Python tool cannot read files, reach the network or read environment variables beyond what it is allowed.
 
 **Verification**
 - Runs a multi-step task in Try Chat on each target model and checks the trace against the upstream API's own logs.
