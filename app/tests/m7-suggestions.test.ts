@@ -12,21 +12,26 @@ import {
   test,
   vi,
 } from "vitest";
+import * as schema from "../src/server/db/schema";
 import { AppError } from "../src/server/errors";
+import { callTool } from "../src/server/execution/call";
 import { analyzePython } from "../src/server/importers/python";
 import type { ParsedImport } from "../src/server/importers/report";
 import { publishServer } from "../src/server/publish-service";
 import { buildExport } from "../src/server/export/build-export";
 import { getSecurityScore } from "../src/server/security-service";
 import {
+  copyTool,
   createServer,
   importTools,
   listTools,
   listWorkspaceTools,
+  updateTool,
 } from "../src/server/services";
 import {
   acceptAllSuggestions,
   acceptSuggestion,
+  getWorkspaceSettings,
   importWithSuggestions,
   rejectSuggestion,
   updateWorkspaceSettings,
@@ -45,6 +50,8 @@ const requests: { model: string; system: string; user: string }[] = [];
 /** What the stand-in answers next; a function so a test can compute it. */
 /** Milliseconds the stand-in waits before answering. */
 let delay = 0;
+/** The stop reason the stand-in reports. */
+let stopReason = "end_turn";
 let reply: (body: { user: string }) => {
   status: number;
   text: string;
@@ -73,7 +80,7 @@ beforeAll(async () => {
                 role: "assistant",
                 model: body.model,
                 content: [{ type: "text", text }],
-                stop_reason: "end_turn",
+                stop_reason: stopReason,
                 stop_sequence: null,
                 usage: { input_tokens: 10, output_tokens: 10 },
               })
@@ -780,7 +787,11 @@ describe("M7-T6 a failing model never undoes the import", () => {
       { client },
     );
     expect(report.suggested).toHaveLength(50);
-    expect(requests[0]!.user.match(/Function _f\d+/g)).toHaveLength(50);
+    // Fifty functions, asked about in batches of at most ten.
+    expect(
+      requests.flatMap((r) => r.user.match(/Function _f\d+/g) ?? []),
+    ).toHaveLength(50);
+    expect(requests).toHaveLength(5);
     const left = report.skipped.filter((s) =>
       s.reason.includes("over the suggestion limit"),
     );
@@ -1343,5 +1354,183 @@ describe("M7 the model gets a total time budget", () => {
     } finally {
       delay = 0;
     }
+  });
+});
+
+describe("M7 code review: a waiting suggestion is not a tool yet", () => {
+  test("test_M7_review_a_waiting_suggestion_cannot_be_copied_to_another_server", async () => {
+    const c = await serverWithTwoSuggestions("m7-rev-copy");
+    const other = await createServer(env.db, c.caller, c.workspaceId, {
+      name: "B",
+    });
+    const error = await copyTool(env.db, c.caller, other.id, {
+      fromToolId: c.read_note.id,
+    }).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("suggested_tool");
+    expect(
+      await listTools(env.db, c.caller, other.id, { includeSuggested: true }),
+    ).toEqual([]);
+  });
+
+  test("test_M7_review_a_waiting_suggestion_cannot_be_run_until_accepted", async () => {
+    const c = await serverWithTwoSuggestions("m7-rev-call");
+    const error = await callTool(env.db, c.caller, c.read_note.id, {
+      arguments: { name: "x" },
+    }).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("suggested_tool");
+  });
+
+  test("test_M7_review_saving_a_waiting_suggestion_keeps_it_a_suggestion", async () => {
+    const c = await serverWithTwoSuggestions("m7-rev-save");
+    const saved = await updateTool(env.db, c.caller, c.read_note.id, {
+      ...c.read_note.definition,
+      description: "Edited by a person.",
+    });
+    expect(saved.suggestion).not.toBeNull();
+    const [still] = (await all(c as never)).filter(
+      (t) => t.id === c.read_note.id,
+    );
+    expect(still!.suggestion).not.toBeNull();
+  });
+});
+
+describe("M7 code review: the setting, batches, clashes and the report", () => {
+  test("test_M7_review_only_an_owner_or_admin_can_change_the_setting", async () => {
+    const c = await newServer("m7-rev-role", false);
+    const other = await env.signUpWithWorkspace("m7-rev-role-member");
+    await env.db.insert(schema.member).values({
+      id: `m-${other.caller.userId}`,
+      organizationId: c.workspaceId,
+      userId: other.caller.userId,
+      role: "member",
+    });
+    const error = await updateWorkspaceSettings(
+      env.db,
+      other.caller,
+      c.workspaceId,
+      {
+        suggestionsEnabled: true,
+      },
+    ).catch((e: unknown) => e);
+    expect((error as AppError).status).toBe(403);
+    // A plain member can still read it.
+    await expect(
+      getWorkspaceSettings(env.db, other.caller, c.workspaceId),
+    ).resolves.toEqual({ suggestionsEnabled: false });
+    await updateWorkspaceSettings(env.db, c.caller, c.workspaceId, {
+      suggestionsEnabled: true,
+    });
+  });
+
+  test("test_M7_review_a_big_file_is_asked_about_in_batches", async () => {
+    const c = await newServer("m7-rev-batch", true);
+    const base = privateAnalysis();
+    const template = base.candidates![0]!;
+    const candidates = Array.from({ length: 25 }, (_, i) => ({
+      ...template,
+      item: `notes.py::_g${i}`,
+      source: `def _g${i}(name: str) -> str:\n    return name\n`,
+      draft: {
+        ...template.draft,
+        name: `g${i}`,
+        source: { kind: "python", file: "notes.py", function: `_g${i}` },
+      },
+    }));
+    reply = ({ user }) =>
+      answer(
+        [...user.matchAll(/Function (_g\d+)/g)].map((m) => ({
+          function: m[1],
+          description: `Does ${m[1]}.`,
+          parameters: {},
+          types: {},
+          risk: "none",
+        })),
+      );
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      { ...base, skipped: [], candidates },
+      { client },
+    );
+    expect(requests).toHaveLength(3);
+    expect(report.suggested).toHaveLength(25);
+  });
+
+  test("test_M7_review_a_cut_off_answer_is_reported_as_cut_off", async () => {
+    const c = await newServer("m7-rev-cut", true);
+    reply = () => ({
+      status: 200,
+      text: '{"suggestions": [{"function": "_read_n',
+    });
+    stopReason = "max_tokens";
+    try {
+      const report = await importWithSuggestions(
+        env.db,
+        c.caller,
+        c.server.id,
+        privateAnalysis(),
+        { client },
+      );
+      expect(report.skipped[0]!.reason).toContain(
+        "suggestion failed: the answer was cut off",
+      );
+    } finally {
+      stopReason = "end_turn";
+    }
+  });
+
+  test("test_M7_review_a_name_already_on_the_server_costs_no_model_call", async () => {
+    const c = await newServer("m7-rev-clash", true);
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [
+        {
+          name: "read_note",
+          description: "Mine.",
+          inputSchema: { type: "object", properties: {} },
+          executionType: "python",
+          authRef: null,
+          source: { kind: "python", file: "notes.py", function: "other" },
+        },
+      ],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "notes.py", content: NOTES_SOURCE }],
+    });
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(requests).toHaveLength(0);
+    expect(report.skipped[0]!.reason).toContain(
+      "suggestion failed: a tool with this name already exists",
+    );
+  });
+
+  test("test_M7_review_the_report_says_which_skipped_function_became_a_suggestion", async () => {
+    const c = await newServer("m7-rev-report", true);
+    reply = () =>
+      answer([
+        {
+          function: "_read_note",
+          description: "Reads.",
+          parameters: {},
+          types: {},
+          risk: "ok",
+        },
+      ]);
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      privateAnalysis(),
+      { client },
+    );
+    expect(report.skipped[0]!.reason).toBe(
+      "private (name starts with an underscore); suggested as the tool read_note",
+    );
   });
 });

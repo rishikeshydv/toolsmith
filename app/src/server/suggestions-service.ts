@@ -8,7 +8,12 @@ import {
   type ToolDefinition,
 } from "../shared/tool-definition";
 import type { Db } from "./db";
-import { rejectedSuggestions, tools, workspaceSettings } from "./db/schema";
+import {
+  member,
+  rejectedSuggestions,
+  tools,
+  workspaceSettings,
+} from "./db/schema";
 import { AppError, clip } from "./errors";
 import type {
   Candidate,
@@ -31,6 +36,9 @@ export const SUGGESTION_MODEL = "claude-haiku-5-5";
 
 /** Skipped functions one import asks the model about; the rest stay skipped. */
 export const MAX_SUGGESTIONS_PER_IMPORT = 50;
+/** One model call covers at most this many functions and this much source. */
+const MAX_FUNCTIONS_PER_CALL = 10;
+const MAX_SOURCE_PER_CALL = 40_000;
 const MAX_DESCRIPTION = 1000;
 const MAX_PARAMETER_NOTE = 300;
 const MAX_RISK_NOTE = 300;
@@ -63,6 +71,25 @@ export async function updateWorkspaceSettings(
   input: unknown,
 ): Promise<WorkspaceSettings> {
   await assertMember(db, caller, workspaceId);
+  // Turning this on sends source code to a third party, so it is a decision
+  // for an owner or admin, not for any member.
+  const [who] = await db
+    .select({ role: member.role })
+    .from(member)
+    .where(
+      and(
+        eq(member.organizationId, workspaceId),
+        eq(member.userId, caller.userId),
+      ),
+    );
+  const roles = (who?.role ?? "").split(",").map((r) => r.trim());
+  if (!roles.includes("owner") && !roles.includes("admin")) {
+    throw new AppError(
+      403,
+      "forbidden",
+      "only a workspace owner or admin can change this setting",
+    );
+  }
   const parsed = settingsInput.safeParse(input);
   if (!parsed.success) {
     throw new AppError(
@@ -172,6 +199,12 @@ async function askAboutFile(
     },
     { timeout: timeoutMs, maxRetries: 0 },
   );
+  if (response.stop_reason === "max_tokens") {
+    throw new Error("the answer was cut off");
+  }
+  if (response.stop_reason === "refusal") {
+    throw new Error("the model declined to answer");
+  }
   const text = response.content
     .map((b) => (b.type === "text" ? b.text : ""))
     .join("");
@@ -319,6 +352,15 @@ export async function importWithSuggestions(
       .map((f) => f.path),
   );
   const earlier = await earlierDecisions(db, serverId);
+  const namesOnServer = new Set(
+    (
+      await db
+        .select({ name: tools.name })
+        .from(tools)
+        .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
+    ).map((t) => t.name),
+  );
+  const namesInThisImport = new Set<string>();
   // One import asks about a bounded number of functions; the rest stay skipped.
   const candidates: Candidate[] = [];
   for (const c of found) {
@@ -330,9 +372,15 @@ export async function importWithSuggestions(
       );
     } else if (before) {
       settled.set(c.item, before);
+    } else if (
+      namesOnServer.has(String(c.draft["name"])) ||
+      namesInThisImport.has(String(c.draft["name"]))
+    ) {
+      failed.set(c.item, "a tool with this name already exists on the server");
     } else if (candidates.length >= MAX_SUGGESTIONS_PER_IMPORT) {
       failed.set(c.item, "over the suggestion limit");
     } else {
+      namesInThisImport.add(String(c.draft["name"]));
       candidates.push(c);
     }
   }
@@ -341,14 +389,27 @@ export async function importWithSuggestions(
   const itemOf = new Map<string, string>();
   const client = modelClient(options);
 
-  const byFile = new Map<string, Candidate[]>();
+  // One call per file, split further when a file has many or long functions.
+  const batches: [string, Candidate[]][] = [];
   for (const c of candidates) {
     const file = fileOf(c);
-    byFile.set(file, [...(byFile.get(file) ?? []), c]);
+    const last = batches[batches.length - 1];
+    const size = (list: Candidate[]) =>
+      list.reduce((total, x) => total + x.source.length, 0);
+    if (
+      last &&
+      last[0] === file &&
+      last[1].length < MAX_FUNCTIONS_PER_CALL &&
+      size(last[1]) + c.source.length <= MAX_SOURCE_PER_CALL
+    ) {
+      last[1].push(c);
+    } else {
+      batches.push([file, [c]]);
+    }
   }
   const deadline = Date.now() + (options.budgetMs ?? DEFAULT_BUDGET_MS);
   const asked = await mapLimited(
-    [...byFile],
+    batches,
     PARALLEL_CALLS,
     async ([file, list]) => {
       try {
@@ -419,11 +480,21 @@ export async function importWithSuggestions(
     }
   }
 
+  const suggestedAs = new Map(
+    suggested.flatMap((t) => {
+      const item = itemOf.get(t.name);
+      return item ? [[item, t.name] as const] : [];
+    }),
+  );
   const skipped: SkippedItem[] = report.skipped.map((s) => {
     const why = failed.get(s.item);
     if (why) return { ...s, reason: `${s.reason}; suggestion failed: ${why}` };
     const note = settled.get(s.item);
-    return note ? { ...s, reason: `${s.reason}; ${note}` } : s;
+    if (note) return { ...s, reason: `${s.reason}; ${note}` };
+    const made = suggestedAs.get(s.item);
+    return made
+      ? { ...s, reason: `${s.reason}; suggested as the tool ${made}` }
+      : s;
   });
   return { ...report, skipped, suggested };
 }

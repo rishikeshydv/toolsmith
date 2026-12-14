@@ -331,7 +331,10 @@ export async function updateTool(
       definition,
       createdAt: row!.createdAt,
       removed: false,
-      suggestion: null,
+      suggestion:
+        tool.suggestionState === "suggested"
+          ? { note: tool.suggestionNote }
+          : null,
     };
   });
 }
@@ -796,6 +799,13 @@ export async function copyTool(
   );
   const target = await loadServer(db, caller, serverId);
   const sourceTool = await loadTool(db, caller, fromToolId);
+  if (sourceTool.suggestionState) {
+    throw new AppError(
+      409,
+      "suggested_tool",
+      "this tool is a suggestion waiting to be accepted; accept it before copying it",
+    );
+  }
   const sourceServer = await loadServer(db, caller, sourceTool.serverId);
   if (sourceServer.workspaceId !== target.workspaceId) {
     throw new AppError(

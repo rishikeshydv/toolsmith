@@ -433,8 +433,18 @@ def _make_candidate(
         node: _FunctionNode,
         kind: str,
         name: str,
+        imports: str,
 ) -> Candidate | None:
-    """Describes one rescuable function, or returns None if it is not one."""
+    """Describes one rescuable function, or returns None if it is not one.
+
+    Args:
+        file: The file the function is in.
+        tree: The file's parsed module (unused here, kept for symmetry).
+        node: The function.
+        kind: `private` or `unmapped`.
+        name: The tool name to give it.
+        imports: The file's import lines, worked out once per file.
+    """
     unknown: list[str] = []
     try:
         draft = _build_definition(node, file.path, [], unknown)
@@ -444,7 +454,6 @@ def _make_candidate(
     if not source or len(source) > _MAX_CANDIDATE_SOURCE:
         return None
     draft['name'] = name
-    imports = _import_lines(file, tree)
     if _find_unstorable([draft, source, imports]):
         return None
     return Candidate(
@@ -586,12 +595,16 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     # function's own, without leading underscores, and never repeat.
     candidates: list[Candidate] = []
     taken = set(used_names)
+    imports_of: dict[str, str] = {}
     for file, tree, node, kind in pending:
         name = node.name.lstrip('_') if kind == 'private' else node.name
         if (len(candidates) >= _MAX_CANDIDATES or name in taken
                 or not _TOOL_NAME.match(name)):
             continue
-        candidate = _make_candidate(file, tree, node, kind, name)
+        if file.path not in imports_of:
+            imports_of[file.path] = _import_lines(file, tree)
+        candidate = _make_candidate(
+            file, tree, node, kind, name, imports_of[file.path])
         if candidate is not None:
             candidates.append(candidate)
             taken.add(name)

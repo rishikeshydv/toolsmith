@@ -152,6 +152,13 @@ export async function runToolRecord(
       "this tool is removed; restore it before calling it",
     );
   }
+  if (tool.suggestion) {
+    throw new AppError(
+      409,
+      "suggested_tool",
+      "this tool is a suggestion waiting to be accepted; accept it before running it",
+    );
+  }
   return runDefinition(
     db,
     {
