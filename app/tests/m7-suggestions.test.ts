@@ -11,7 +11,14 @@ import {
 import { AppError } from "../src/server/errors";
 import type { ParsedImport } from "../src/server/importers/report";
 import { publishServer } from "../src/server/publish-service";
-import { createServer, importTools, listTools } from "../src/server/services";
+import { buildExport } from "../src/server/export/build-export";
+import { getSecurityScore } from "../src/server/security-service";
+import {
+  createServer,
+  importTools,
+  listTools,
+  listWorkspaceTools,
+} from "../src/server/services";
 import {
   acceptAllSuggestions,
   acceptSuggestion,
@@ -531,5 +538,45 @@ describe("M7-T3 accept, reject and accept all", () => {
       includeSuggested: true,
     });
     expect(waiting.every((t) => t.suggestion !== null)).toBe(true);
+  });
+});
+
+describe("M7-T4 a suggestion is out of everything until it is accepted", () => {
+  const exportedText = async (c: { caller: never; server: { id: string } }) => {
+    const project = await buildExport(env.db, c.caller, c.server.id);
+    return Object.entries(project.files)
+      .map(([file, text]) => `${file}\n${text}`)
+      .join("\n");
+  };
+
+  test("test_M7_T4_a_waiting_suggestion_is_not_exported_scored_or_in_the_library", async () => {
+    const c = await serverWithTwoSuggestions("m7-t4-a");
+    const text = await exportedText(c as never);
+    expect(text).not.toContain("read_note");
+    expect(text).not.toContain("Fetches a page.");
+    expect(text).not.toContain("net.py");
+    expect(text).not.toContain("_read_note");
+    expect(text).not.toContain("notes.py");
+    // Nothing to score yet: the only tools are suggestions.
+    expect(
+      (await getSecurityScore(env.db, c.caller, c.server.id)).score,
+    ).toBeNull();
+    const library = await listWorkspaceTools(env.db, c.caller, c.workspaceId);
+    expect(library).toEqual([]);
+  });
+
+  test("test_M7_T4_an_accepted_suggestion_counts_everywhere", async () => {
+    const c = await serverWithTwoSuggestions("m7-t4-b");
+    await acceptSuggestion(env.db, c.caller, c.read_note.id);
+    const text = await exportedText(c as never);
+    expect(text).toContain("read_note");
+    expect(text).toContain("notes.py");
+    // The one still waiting stays out.
+    expect(text).not.toContain("net.py");
+    expect(
+      (await getSecurityScore(env.db, c.caller, c.server.id)).score,
+    ).not.toBeNull();
+    const library = await listWorkspaceTools(env.db, c.caller, c.workspaceId);
+    expect(library.map((l) => l.tool.definition.name)).toEqual(["read_note"]);
   });
 });
