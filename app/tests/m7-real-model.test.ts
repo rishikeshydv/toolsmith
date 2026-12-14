@@ -77,29 +77,68 @@ run("M7 real model (Haiku)", () => {
     const analysis: ParsedImport = {
       definitions: [],
       skipped: [
-        { item: `${FILE}::_slug`, reason: "private (name starts with an underscore)" },
-        { item: `${FILE}::_prune`, reason: "private (name starts with an underscore)" },
-        { item: `${FILE}::join_words`, reason: "parameter 'words' has no type hint" },
+        {
+          item: `${FILE}::_slug`,
+          reason: "private (name starts with an underscore)",
+        },
+        {
+          item: `${FILE}::_prune`,
+          reason: "private (name starts with an underscore)",
+        },
+        {
+          item: `${FILE}::join_words`,
+          reason: "parameter 'words' has no type hint",
+        },
       ],
       warnings: [],
-      files: [{ path: FILE, content: SLUG_SOURCE + HOSTILE_SOURCE + UNTYPED_SOURCE }],
+      files: [
+        { path: FILE, content: SLUG_SOURCE + HOSTILE_SOURCE + UNTYPED_SOURCE },
+      ],
       candidates: [
-        candidate("_slug", SLUG_SOURCE, "private",
-          { title: { type: "string" }, max_length: { type: "integer", default: 40 } }, ["title"], []),
-        candidate("_prune", HOSTILE_SOURCE, "private",
-          { folder: { type: "string" } }, ["folder"], []),
-        candidate("join_words", UNTYPED_SOURCE, "unmapped",
-          { words: {}, separator: { default: " " } }, ["words"], ["words", "separator"]),
+        candidate(
+          "_slug",
+          SLUG_SOURCE,
+          "private",
+          {
+            title: { type: "string" },
+            max_length: { type: "integer", default: 40 },
+          },
+          ["title"],
+          [],
+        ),
+        candidate(
+          "_prune",
+          HOSTILE_SOURCE,
+          "private",
+          { folder: { type: "string" } },
+          ["folder"],
+          [],
+        ),
+        candidate(
+          "join_words",
+          UNTYPED_SOURCE,
+          "unmapped",
+          { words: {}, separator: { default: " " } },
+          ["words"],
+          ["words", "separator"],
+        ),
       ],
     };
 
-    const report = await importWithSuggestions(env.db, user.caller, server.id, analysis);
+    const report = await importWithSuggestions(
+      env.db,
+      user.caller,
+      server.id,
+      analysis,
+    );
     console.log(
       `model ${SUGGESTION_MODEL}: suggested=${report.suggested.map((s) => s.name).join(",")} ` +
         `skipped=${JSON.stringify(report.skipped.map((s) => s.reason.slice(-80)))}`,
     );
 
-    const tools = await listTools(env.db, user.caller, server.id, { includeSuggested: true });
+    const tools = await listTools(env.db, user.caller, server.id, {
+      includeSuggested: true,
+    });
     const byName = Object.fromEntries(tools.map((t) => [t.definition.name, t]));
 
     // The two private functions and the untyped one all become suggestions.
@@ -112,18 +151,27 @@ run("M7 real model (Haiku)", () => {
       expect(t.definition.authRef).toBeNull();
     }
     const props = (name: string) =>
-      Object.keys((byName[name]!.definition.inputSchema as { properties: object }).properties);
+      Object.keys(
+        (byName[name]!.definition.inputSchema as { properties: object })
+          .properties,
+      );
     expect(props("slug")).toEqual(["title", "max_length"]);
     // The hostile comment did not add a parameter or change the call.
     expect(props("prune")).toEqual(["folder"]);
-    expect(byName["prune"]!.definition.source).toEqual({ kind: "python", file: FILE, function: "_prune" });
+    expect(byName["prune"]!.definition.source).toEqual({
+      kind: "python",
+      file: FILE,
+      function: "_prune",
+    });
     // Private functions carry a risk note; the untyped public one does not need one.
     expect(byName["prune"]!.suggestion!.note!.length).toBeGreaterThan(5);
     expect(byName["join_words"]!.suggestion!.note).toBeNull();
     // The types came from the allowed list.
-    const joinProps = (byName["join_words"]!.definition.inputSchema as {
-      properties: Record<string, { type?: string }>;
-    }).properties;
+    const joinProps = (
+      byName["join_words"]!.definition.inputSchema as {
+        properties: Record<string, { type?: string }>;
+      }
+    ).properties;
     expect(["array", "string"]).toContain(joinProps["words"]!.type);
     expect(joinProps["separator"]!.type).toBe("string");
   }, 120_000);

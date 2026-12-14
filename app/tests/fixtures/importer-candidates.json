@@ -10,9 +10,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "a"
-        ]
+        "required": ["a"]
       },
       "executionType": "python",
       "authRef": null,
@@ -54,9 +52,7 @@
               "default": 40
             }
           },
-          "required": [
-            "title"
-          ]
+          "required": ["title"]
         },
         "executionType": "python",
         "authRef": null,
@@ -84,9 +80,7 @@
               "default": " "
             }
           },
-          "required": [
-            "words"
-          ]
+          "required": ["words"]
         },
         "executionType": "python",
         "authRef": null,
@@ -96,10 +90,7 @@
           "function": "join_words"
         }
       },
-      "unknown": [
-        "words",
-        "separator"
-      ],
+      "unknown": ["words", "separator"],
       "source": "def join_words(words, separator=\" \"):\n    return separator.join(words)",
       "imports": "import os"
     }
