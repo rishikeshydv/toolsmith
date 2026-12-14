@@ -170,3 +170,12 @@ REPO_URL=https://github.com/owner/repo scripts/test_M2_import_walkthrough.sh   #
 make test                                  # includes the M1 service tests
 scripts/test_M1_api_walkthrough.sh         # real HTTP against a running app (start `make dev` first)
 ```
+
+## Publishing, the security score and export (M5, M6)
+
+- **Publish** a server from its Publish page: each publish makes a numbered, unchangeable version (the newest 20 are kept), and **Make live** on an older version rolls back at once. Create an **access key** (shown once) and point an MCP client at the endpoint shown on the page (`http://localhost:8080/<server id>/mcp` in development) with `Authorization: Bearer <key>`. `gateway/cmd/mcpclient` is a small client for trying it.
+- **Python packages** a Python tool needs are listed as exact pins (`name==version`) on the Publish page; they are installed from wheels only.
+- **Security score:** every server shows a score with the problems that cost points, each linked to its SlowMist checklist item; how it is worked out is in `docs/security-score.md`, together with the size limits of one server (5,000 files, 20,000 tools, 12 MB of tool definitions, 10 MB of Python files) and the two known differences between live calls and exports.
+- **Export** gives a Node.js project of the server's current draft (not the live version): `npm install`, fill in `.env` with the secrets it names, then `npm run start:http` (or `node server.js` for stdio). A project with Python tools needs Python 3.10 or newer (`PYTHON=/path/to/python` if the default is older; `npm run setup:python` installs the pinned packages). The export README inside the zip has the details. The export sends the user agent `toolsmith-export/0.1`, a live call `toolsmith/0.1`.
+- `make dev` uses fixed ports (3000 app, 8080 gateway, 8081 importer, 8082 sandbox).
+

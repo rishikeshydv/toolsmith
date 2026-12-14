@@ -17,7 +17,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M4 | Playground (Try Chat) | Verified (attempt 6, commit before f59605a; every fix confirmed by docs/verification/M4-6.md; the two remaining findings F21 and F22 accepted by the owner as documented residuals, see docs/DECISIONS.md) |
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
-| GATE-MVP | MVP exit gate | Not started |
+| GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |
@@ -263,8 +263,8 @@ Resolve with a human before the milestone that needs them. Record the answers in
 
 Phase 2 starts only when the verifier passes this end-to-end run:
 
-- [ ] GATE-MVP-D1: Every M0–M6 item is still PASS on the current commit.
-- [ ] GATE-MVP-D2: A developer (or agent) new to Toolsmith goes from an OpenAPI spec and a set of Python files to live MCP endpoints, tested in Try Chat, within 1–2 days. The verifier times the run and reports where the time went.
+- [x] GATE-MVP-D1: Every M0–M6 item is still PASS on the current commit.
+- [x] GATE-MVP-D2: A developer (or agent) new to Toolsmith goes from an OpenAPI spec and a set of Python files to live MCP endpoints, tested in Try Chat, within 1–2 days. The verifier times the run and reports where the time went.
 
 ---
 
