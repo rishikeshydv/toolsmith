@@ -1,14 +1,19 @@
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
   expect,
   test,
+  vi,
 } from "vitest";
 import { AppError } from "../src/server/errors";
+import { analyzePython } from "../src/server/importers/python";
 import type { ParsedImport } from "../src/server/importers/report";
 import { publishServer } from "../src/server/publish-service";
 import { buildExport } from "../src/server/export/build-export";
@@ -38,6 +43,8 @@ let model: http.Server;
 let client: Anthropic;
 const requests: { model: string; system: string; user: string }[] = [];
 /** What the stand-in answers next; a function so a test can compute it. */
+/** Milliseconds the stand-in waits before answering. */
+let delay = 0;
 let reply: (body: { user: string }) => {
   status: number;
   text: string;
@@ -56,24 +63,28 @@ beforeAll(async () => {
       const user = body.messages[0].content as string;
       requests.push({ model: body.model, system: body.system, user });
       const { status, text } = reply({ user });
-      res.writeHead(status, { "content-type": "application/json" });
-      res.end(
-        status === 200
-          ? JSON.stringify({
-              id: "msg_fake",
-              type: "message",
-              role: "assistant",
-              model: body.model,
-              content: [{ type: "text", text }],
-              stop_reason: "end_turn",
-              stop_sequence: null,
-              usage: { input_tokens: 10, output_tokens: 10 },
-            })
-          : JSON.stringify({
-              type: "error",
-              error: { type: "api_error", message: text },
-            }),
-      );
+      const send = () => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(
+          status === 200
+            ? JSON.stringify({
+                id: "msg_fake",
+                type: "message",
+                role: "assistant",
+                model: body.model,
+                content: [{ type: "text", text }],
+                stop_reason: "end_turn",
+                stop_sequence: null,
+                usage: { input_tokens: 10, output_tokens: 10 },
+              })
+            : JSON.stringify({
+                type: "error",
+                error: { type: "api_error", message: text },
+              }),
+        );
+      };
+      if (delay > 0) setTimeout(send, delay);
+      else send();
     });
   });
   await new Promise<void>((r) => model.listen(0, "127.0.0.1", r));
@@ -1084,7 +1095,9 @@ describe("M7-T9 hostile source and hostile answers", () => {
     });
     const description = tool!.definition.description;
     expect(description.length).toBeLessThanOrEqual(1000);
-    expect(description).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u202e]/);
+    expect(
+      [...description].some((ch) => ch.codePointAt(0)! < 32 || ch === "\u202e"),
+    ).toBe(false);
     expect(description.startsWith("Reads? a note.")).toBe(true);
     const properties = (
       tool!.definition.inputSchema as {
@@ -1093,7 +1106,7 @@ describe("M7-T9 hostile source and hostile answers", () => {
     ).properties;
     expect(properties["name"]!.description!.length).toBeLessThanOrEqual(300);
     expect(tool!.suggestion!.note!.length).toBeLessThanOrEqual(300);
-    expect(tool!.suggestion!.note).not.toMatch(/[\u001b]/);
+    expect(tool!.suggestion!.note!.includes("\u001b")).toBe(false);
   });
 
   test("test_M7_T9_an_answer_for_a_function_that_was_not_asked_about_is_ignored", async () => {
@@ -1215,5 +1228,120 @@ describe("M7-T9 hostile source and hostile answers", () => {
     ]);
     expect(results.flatMap((r) => r.suggested)).toHaveLength(1);
     expect(await all(c as never)).toHaveLength(1);
+  });
+});
+
+describe("M7 the importer's real answer goes through the app", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test("test_M7_contract_the_importers_json_becomes_suggested_and_ordinary_tools", async () => {
+    // Written by the real importer (importer-python) for a three-function file.
+    const fixture = JSON.parse(
+      readFileSync(
+        path.join(__dirname, "fixtures", "importer-candidates.json"),
+        "utf8",
+      ),
+    );
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (url: string | URL, init?: RequestInit) =>
+      String(url).includes("/v1/analyze")
+        ? Promise.resolve(Response.json(fixture))
+        : realFetch(url, init),
+    );
+    const c = await newServer("m7-contract", true);
+    reply = () =>
+      answer([
+        {
+          function: "_slug",
+          description: "Makes a slug.",
+          parameters: { title: "The title." },
+          types: {},
+          risk: "Pure function.",
+        },
+        {
+          function: "join_words",
+          description: "Joins words.",
+          parameters: {},
+          types: { words: "array", separator: "string" },
+          risk: "",
+        },
+      ]);
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      c.caller.userId,
+    );
+    expect(analysis.candidates!.map((x) => x.item)).toEqual([
+      "notes.py::_slug",
+      "notes.py::join_words",
+    ]);
+    const report = await importWithSuggestions(
+      env.db,
+      c.caller,
+      c.server.id,
+      analysis,
+      { client },
+    );
+    expect(report.created.map((t) => t.name)).toEqual(["public"]);
+    expect(report.suggested.map((t) => t.name).sort()).toEqual([
+      "join_words",
+      "slug",
+    ]);
+    const tools = await all(c as never);
+    const join = tools.find((t) => t.definition.name === "join_words")!;
+    expect(join.definition.inputSchema).toMatchObject({
+      properties: {
+        words: { type: "array" },
+        separator: { type: "string", default: " " },
+      },
+      required: ["words"],
+    });
+  });
+});
+
+describe("M7 the model gets a total time budget", () => {
+  test("test_M7_budget_slow_answers_leave_functions_skipped_and_the_import_saved", async () => {
+    const c = await newServer("m7-budget", true);
+    const base = privateAnalysis();
+    const template = base.candidates![0]!;
+    const files = Array.from({ length: 6 }, (_, i) => `slow${i}.py`);
+    const candidates = files.map((file, i) => ({
+      ...template,
+      item: `${file}::_f${i}`,
+      draft: {
+        ...template.draft,
+        name: `f${i}`,
+        source: { kind: "python", file, function: `_f${i}` },
+      },
+    }));
+    delay = 600;
+    try {
+      const started = Date.now();
+      const report = await importWithSuggestions(
+        env.db,
+        c.caller,
+        c.server.id,
+        {
+          ...base,
+          skipped: candidates.map((x) => ({
+            item: x.item,
+            reason: "private (name starts with an underscore)",
+          })),
+          files: files.map((path) => ({ path, content: "x = 1\n" })),
+          candidates,
+        },
+        { client, budgetMs: 150 },
+      );
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(report.suggested).toEqual([]);
+      expect(report.skipped).toHaveLength(6);
+      expect(
+        report.skipped.every((s) => s.reason.includes("suggestion failed:")),
+      ).toBe(true);
+      expect(report.skipped.some((s) => s.reason.includes("time limit"))).toBe(
+        true,
+      );
+    } finally {
+      delay = 0;
+    }
   });
 });

@@ -18,7 +18,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
-| M7 | Suggested tools (model-assisted import) | Not started (plan: docs/plans/M7.md) |
+| M7 | Suggested tools (model-assisted import) | Ready for verification (attempt 1; plan: docs/plans/M7.md, handoff: docs/handoff/M7.md) |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |

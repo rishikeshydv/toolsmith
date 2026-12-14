@@ -179,3 +179,7 @@ scripts/test_M1_api_walkthrough.sh         # real HTTP against a running app (st
 - **Export** gives a Node.js project of the server's current draft (not the live version): `npm install`, fill in `.env` with the secrets it names, then `npm run start:http` (or `node server.js` for stdio). A project with Python tools needs Python 3.10 or newer (`PYTHON=/path/to/python` if the default is older; `npm run setup:python` installs the pinned packages). The export README inside the zip has the details. The export sends the user agent `toolsmith-export/0.1`, a live call `toolsmith/0.1`.
 - `make dev` uses fixed ports (3000 app, 8080 gateway, 8081 importer, 8082 sandbox).
 
+## Suggested tools (M7)
+
+Imports skip Python functions that start with an underscore or have parameters without a usable type. A workspace can turn on **Suggest tools from skipped Python functions** (dashboard checkbox, off by default): after an import is saved, a cheap model (Haiku 5.5, using `ANTHROPIC_API_KEY`) is shown the skipped functions and proposes tools. They appear in the server's tool list marked **Suggested** (with a risk note for private functions), cannot be published until accepted, and stay out of exports, the score and the library. **Accept**, **Reject** or **Accept all** (private-function suggestions are accepted one at a time). Source from a file that looks like it holds a credential is never sent, and a function that was suggested or rejected before is not sent again. `scripts/test_M7_real_model.sh` runs one check against the real model.
+

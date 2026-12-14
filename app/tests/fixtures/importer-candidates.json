@@ -1,0 +1,113 @@
+{
+  "definitions": [
+    {
+      "name": "public",
+      "description": "Calls public.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "a": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "a"
+        ]
+      },
+      "executionType": "python",
+      "authRef": null,
+      "source": {
+        "kind": "python",
+        "file": "notes.py",
+        "function": "public"
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "item": "notes.py::_slug",
+      "reason": "private (name starts with an underscore)"
+    },
+    {
+      "item": "notes.py::join_words",
+      "reason": "parameter 'words' has no type hint"
+    }
+  ],
+  "warnings": [
+    "notes.py::public: no docstring, so the tool description is generic"
+  ],
+  "candidates": [
+    {
+      "item": "notes.py::_slug",
+      "kind": "private",
+      "draft": {
+        "name": "slug",
+        "description": "Turns a title into a slug.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            },
+            "max_length": {
+              "type": "integer",
+              "default": 40
+            }
+          },
+          "required": [
+            "title"
+          ]
+        },
+        "executionType": "python",
+        "authRef": null,
+        "source": {
+          "kind": "python",
+          "file": "notes.py",
+          "function": "_slug"
+        }
+      },
+      "unknown": [],
+      "source": "def _slug(title: str, max_length: int = 40) -> str:\n    \"\"\"Turns a title into a slug.\"\"\"\n    return title.lower()[:max_length]",
+      "imports": "import os"
+    },
+    {
+      "item": "notes.py::join_words",
+      "kind": "unmapped",
+      "draft": {
+        "name": "join_words",
+        "description": "Calls join_words.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "words": {},
+            "separator": {
+              "default": " "
+            }
+          },
+          "required": [
+            "words"
+          ]
+        },
+        "executionType": "python",
+        "authRef": null,
+        "source": {
+          "kind": "python",
+          "file": "notes.py",
+          "function": "join_words"
+        }
+      },
+      "unknown": [
+        "words",
+        "separator"
+      ],
+      "source": "def join_words(words, separator=\" \"):\n    return separator.join(words)",
+      "imports": "import os"
+    }
+  ],
+  "files": [
+    {
+      "path": "notes.py",
+      "content": "import os\n\n\ndef _slug(title: str, max_length: int = 40) -> str:\n    \"\"\"Turns a title into a slug.\"\"\"\n    return title.lower()[:max_length]\n\n\ndef join_words(words, separator=\" \"):\n    return separator.join(words)\n\n\ndef public(a: int) -> int:\n    return a\n"
+    }
+  ]
+}

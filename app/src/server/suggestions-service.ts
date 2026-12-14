@@ -161,6 +161,7 @@ async function askAboutFile(
   client: Anthropic,
   file: string,
   candidates: Candidate[],
+  timeoutMs: number,
 ): Promise<Map<string, Suggestion>> {
   const response = await client.messages.create(
     {
@@ -169,7 +170,7 @@ async function askAboutFile(
       system: SYSTEM_PROMPT,
       messages: [{ role: "user", content: promptFor(file, candidates) }],
     },
-    { timeout: 30_000, maxRetries: 0 },
+    { timeout: timeoutMs, maxRetries: 0 },
   );
   const text = response.content
     .map((b) => (b.type === "text" ? b.text : ""))
@@ -246,9 +247,36 @@ export type ImportOutcome = ImportReport & {
   suggested: { name: string; toolId: string }[];
 };
 
+/** All the model calls of one import share this much time; the rest of the functions stay skipped. */
+const DEFAULT_BUDGET_MS = 60_000;
+const ONE_CALL_MS = 30_000;
+/** Files asked about at the same time. */
+const PARALLEL_CALLS = 4;
+
 interface ImportOptions {
   /** The model client; tests pass one that points at a stand-in. */
   client?: Anthropic;
+  /** Total time for the model calls of this import. */
+  budgetMs?: number;
+}
+
+/** Runs `work` over `items`, at most `limit` at a time, keeping the order of the results. */
+async function mapLimited<T, R>(
+  items: T[],
+  limit: number,
+  work: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (let i = next++; i < items.length; i = next++) {
+      results[i] = await work(items[i]!);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, worker),
+  );
+  return results;
 }
 
 function modelClient(options: ImportOptions): Anthropic | null {
@@ -318,13 +346,33 @@ export async function importWithSuggestions(
     const file = fileOf(c);
     byFile.set(file, [...(byFile.get(file) ?? []), c]);
   }
-  for (const [file, list] of byFile) {
-    let answers: Map<string, Suggestion>;
-    try {
-      if (!client) throw new Error("no model API key is configured");
-      answers = await askAboutFile(client, file, list);
-    } catch (e) {
-      for (const c of list) failed.set(c.item, errorText(e));
+  const deadline = Date.now() + (options.budgetMs ?? DEFAULT_BUDGET_MS);
+  const asked = await mapLimited(
+    [...byFile],
+    PARALLEL_CALLS,
+    async ([file, list]) => {
+      try {
+        if (!client) throw new Error("no model API key is configured");
+        const left = deadline - Date.now();
+        if (left <= 0)
+          throw new Error("the time limit for suggestions was reached");
+        return {
+          list,
+          answers: await askAboutFile(
+            client,
+            file,
+            list,
+            Math.min(ONE_CALL_MS, left),
+          ),
+        };
+      } catch (e) {
+        return { list, error: errorText(e) };
+      }
+    },
+  );
+  for (const { list, answers, error } of asked) {
+    if (!answers) {
+      for (const c of list) failed.set(c.item, error ?? "no answer");
       continue;
     }
     for (const c of list) {
