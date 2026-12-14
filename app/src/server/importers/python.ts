@@ -17,6 +17,18 @@ const analysisSchema = z.object({
   skipped: z.array(z.object({ item: z.string(), reason: z.string() })),
   warnings: z.array(z.string()),
   files: z.array(z.object({ path: z.string(), content: z.string() })),
+  candidates: z
+    .array(
+      z.object({
+        item: z.string(),
+        kind: z.enum(["private", "unmapped"]),
+        draft: z.record(z.string(), z.unknown()),
+        unknown: z.array(z.string()),
+        source: z.string(),
+        imports: z.string(),
+      }),
+    )
+    .default([]),
 });
 
 const errorSchema = z.object({

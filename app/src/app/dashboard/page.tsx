@@ -76,10 +76,45 @@ export default function Dashboard() {
           <p>
             <Link href={`/workspaces/${selected}/secrets`}>Manage secrets</Link>
           </p>
+          <SuggestionSwitch workspaceId={selected} />
           <Servers workspaceId={selected} />
         </>
       )}
     </>
+  );
+}
+
+function SuggestionSwitch({ workspaceId }: { workspaceId: string }) {
+  const utils = trpc.useUtils();
+  const settings = trpc.workspaceSettings.get.useQuery({ workspaceId });
+  const update = trpc.workspaceSettings.update.useMutation({
+    onSuccess: () => utils.workspaceSettings.get.invalidate({ workspaceId }),
+  });
+  return (
+    <p>
+      <label>
+        <input
+          type="checkbox"
+          checked={settings.data?.suggestionsEnabled ?? false}
+          disabled={settings.isLoading || update.isPending}
+          onChange={(e) =>
+            update.mutate({
+              workspaceId,
+              suggestionsEnabled: e.target.checked,
+            })
+          }
+        />{" "}
+        Suggest tools from skipped Python functions
+      </label>
+      <br />
+      <span className="muted">
+        When on, an import sends the source of skipped functions (private names
+        and untyped parameters) to an AI model, which proposes tools you can
+        accept or reject. Files that contain a credential are never sent. Off by
+        default.
+      </span>
+      {update.error && <span className="error"> {update.error.message}</span>}
+    </p>
   );
 }
 

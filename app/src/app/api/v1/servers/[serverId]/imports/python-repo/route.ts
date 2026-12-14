@@ -2,7 +2,8 @@ import { z } from "zod";
 import { AppError } from "@/server/errors";
 import { analyzePython } from "@/server/importers/python";
 import { handle } from "@/server/rest";
-import { getServer, importTools } from "@/server/services";
+import { getServer } from "@/server/services";
+import { importWithSuggestions } from "@/server/suggestions-service";
 
 const bodySchema = z.object({
   /** A public repository, for example https://github.com/owner/repo */
@@ -33,7 +34,7 @@ export async function POST(
         );
       }
       const analysis = await analyzePython(parsed.data, caller.userId);
-      return importTools(db, caller, serverId, analysis);
+      return importWithSuggestions(db, caller, serverId, analysis);
     },
     200,
     { importer: true },

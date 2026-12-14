@@ -6,7 +6,9 @@ type Params = { params: Promise<{ serverId: string }> };
 export async function GET(request: Request, { params }: Params) {
   const { serverId } = await params;
   return handle(request, async ({ db, caller }) =>
-    (await listTools(db, caller, serverId)).map(withWarnings),
+    (await listTools(db, caller, serverId, { includeSuggested: true })).map(
+      withWarnings,
+    ),
   );
 }
 

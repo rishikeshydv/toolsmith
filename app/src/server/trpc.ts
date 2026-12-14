@@ -6,6 +6,7 @@ import { mapDbError } from "./db-errors";
 import { AppError } from "./errors";
 import * as secretsService from "./secrets-service";
 import * as services from "./services";
+import * as suggestionsService from "./suggestions-service";
 
 export interface TrpcContext {
   db: Db;
@@ -106,6 +107,29 @@ export const appRouter = t.router({
         ),
       ),
   }),
+  workspaceSettings: t.router({
+    get: procedure
+      .input(z.object({ workspaceId: z.string() }))
+      .query(({ ctx, input }) =>
+        suggestionsService.getWorkspaceSettings(
+          ctx.db,
+          ctx.caller,
+          input.workspaceId,
+        ),
+      ),
+    update: procedure
+      .input(
+        z.object({ workspaceId: z.string(), suggestionsEnabled: z.boolean() }),
+      )
+      .mutation(({ ctx, input }) =>
+        suggestionsService.updateWorkspaceSettings(
+          ctx.db,
+          ctx.caller,
+          input.workspaceId,
+          { suggestionsEnabled: input.suggestionsEnabled },
+        ),
+      ),
+  }),
   server: t.router({
     list: procedure
       .input(z.object({ workspaceId: z.string() }))
@@ -129,7 +153,9 @@ export const appRouter = t.router({
     list: procedure
       .input(z.object({ serverId: z.string() }))
       .query(({ ctx, input }) =>
-        services.listTools(ctx.db, ctx.caller, input.serverId),
+        services.listTools(ctx.db, ctx.caller, input.serverId, {
+          includeSuggested: true,
+        }),
       ),
     get: procedure
       .input(z.object({ toolId: z.string(), version: z.number().optional() }))

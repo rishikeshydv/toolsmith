@@ -102,6 +102,16 @@ export const invitation = pgTable("invitation", {
 
 // --- Registry: workspace -> servers -> tools -> versions ---
 
+/** Settings of one workspace that are not part of sign-in. A missing row means every default. */
+export const workspaceSettings = pgTable("workspace_settings", {
+  workspaceId: text("workspace_id")
+    .primaryKey()
+    .references(() => organization.id, { onDelete: "cascade" }),
+  /** Whether imports may send skipped functions to a model for suggestions. Off by default. */
+  suggestionsEnabled: boolean("suggestions_enabled").notNull().default(false),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
 export const servers = pgTable(
   "servers",
   {
@@ -183,6 +193,12 @@ export const tools = pgTable(
     createdAt: timestamp("created_at").notNull().defaultNow(),
     /** Set when a tool is removed; it can be restored. Removed tools keep their history. */
     removedAt: timestamp("removed_at"),
+    /** `suggested` while a model-suggested tool waits to be accepted; null for every other tool. */
+    suggestionState: text("suggestion_state"),
+    /** What the suggestion step said about a suggested tool made from a private function. */
+    suggestionNote: text("suggestion_note"),
+    /** Hash of the source text the suggestion was made from. */
+    suggestionKey: text("suggestion_key"),
   },
   // The name rule covers only tools that are not removed, so a name can be reused.
   (t) => [

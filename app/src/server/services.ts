@@ -120,6 +120,8 @@ export interface ToolRecord {
   createdAt: Date;
   /** True while the tool is taken off its server (it can be restored). */
   removed: boolean;
+  /** Set while a model-suggested tool waits to be accepted; `note` is the risk note, if any. */
+  suggestion: { note: string | null } | null;
 }
 
 async function readVersion(
@@ -141,6 +143,10 @@ async function readVersion(
     definition: row.definition as ToolDefinition,
     createdAt: row.createdAt,
     removed: tool.removedAt !== null,
+    suggestion:
+      tool.suggestionState === "suggested"
+        ? { note: tool.suggestionNote }
+        : null,
   };
 }
 
@@ -238,6 +244,7 @@ async function insertNewTool(
     definition,
     createdAt: row!.createdAt,
     removed: false,
+    suggestion: null,
   };
 }
 
@@ -324,6 +331,7 @@ export async function updateTool(
       definition,
       createdAt: row!.createdAt,
       removed: false,
+      suggestion: null,
     };
   });
 }
@@ -342,12 +350,21 @@ export async function listTools(
   db: Db,
   caller: Caller,
   serverId: string,
+  options: { includeSuggested?: boolean } = {},
 ): Promise<ToolRecord[]> {
   await loadServer(db, caller, serverId);
+  // A suggested tool is not a tool of the server until it is accepted, so
+  // publishing, exporting, scoring and chatting never see it.
   const rows = await db
     .select()
     .from(tools)
-    .where(and(eq(tools.serverId, serverId), isNull(tools.removedAt)))
+    .where(
+      and(
+        eq(tools.serverId, serverId),
+        isNull(tools.removedAt),
+        options.includeSuggested ? undefined : isNull(tools.suggestionState),
+      ),
+    )
     .orderBy(asc(tools.createdAt));
   return Promise.all(rows.map((t) => readVersion(db, t, t.currentVersion)));
 }
@@ -501,11 +518,18 @@ async function assertServerWithinLimits(
   }
 }
 
+/** What `importTools` records for tools that are suggestions, by tool name. */
+export type SuggestionMarks = Record<
+  string,
+  { note: string | null; key: string }
+>;
+
 export async function importTools(
   db: Db,
   caller: Caller,
   serverId: string,
   parsed: ParsedImport,
+  suggestions: SuggestionMarks = {},
 ): Promise<ImportReport> {
   await loadServer(db, caller, serverId);
 
@@ -615,11 +639,19 @@ export async function importTools(
       }
       taken.add(definition.name);
       const toolId = randomUUID();
+      const mark = suggestions[definition.name];
       await tx.insert(tools).values({
         id: toolId,
         serverId,
         name: definition.name,
         currentVersion: 1,
+        ...(mark
+          ? {
+              suggestionState: "suggested",
+              suggestionNote: mark.note,
+              suggestionKey: mark.key,
+            }
+          : {}),
       });
       await tx.insert(toolVersions).values({
         id: randomUUID(),
@@ -713,7 +745,13 @@ export async function listWorkspaceTools(
     .select({ tool: tools, server: servers })
     .from(tools)
     .innerJoin(servers, eq(tools.serverId, servers.id))
-    .where(and(eq(servers.workspaceId, workspaceId), isNull(tools.removedAt)))
+    .where(
+      and(
+        eq(servers.workspaceId, workspaceId),
+        isNull(tools.removedAt),
+        isNull(tools.suggestionState),
+      ),
+    )
     .orderBy(asc(servers.name), asc(tools.name))
     // A workspace may hold any number of servers; the library shows the first
     // MAX_LIBRARY_TOOLS (by server and tool name) so one answer stays small.
@@ -827,9 +865,9 @@ function unusedFileCheck(tx: Db, caller: Caller, serverId: string) {
   let used: Promise<Set<string>> | null = null;
   return async (path: string): Promise<boolean> => {
     used ??= (async () => {
-      const defs = (await listTools(tx, caller, serverId)).map(
-        (t) => t.definition,
-      );
+      const defs = (
+        await listTools(tx, caller, serverId, { includeSuggested: true })
+      ).map((t) => t.definition);
       const files = await tx
         .select({ path: serverFiles.path, content: serverFiles.content })
         .from(serverFiles)
@@ -858,5 +896,9 @@ export async function listToolVersions(
     definition: r.definition as ToolDefinition,
     createdAt: r.createdAt,
     removed: tool.removedAt !== null,
+    suggestion:
+      tool.suggestionState === "suggested"
+        ? { note: tool.suggestionNote }
+        : null,
   }));
 }

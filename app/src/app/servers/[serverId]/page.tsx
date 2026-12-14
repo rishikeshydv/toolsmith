@@ -129,7 +129,19 @@ export default function ServerPage() {
                       {tips} tip{tips === 1 ? "" : "s"}
                     </span>
                   )}
+                  {t.suggestion && (
+                    <span
+                      className="badge"
+                      title="Suggested by a model; it cannot be published until it is accepted"
+                    >
+                      {" "}
+                      Suggested
+                    </span>
+                  )}
                   <div className="muted">{t.definition.description}</div>
+                  {t.suggestion?.note && (
+                    <div className="muted">Risk note: {t.suggestion.note}</div>
+                  )}
                   <div className="row">
                     <Link href={`/tools/${t.id}`}>Edit</Link>
                     <button

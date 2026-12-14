@@ -1,9 +1,15 @@
 import { credentialInUrl } from "../shared/tool-definition";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, desc, eq, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import type { ToolDefinition } from "../shared/tool-definition";
 import type { Db } from "./db";
-import { accessKeys, secrets, serverVersions, servers } from "./db/schema";
+import {
+  accessKeys,
+  secrets,
+  serverVersions,
+  servers,
+  tools,
+} from "./db/schema";
 import { AppError } from "./errors";
 import { buildDependencies, type PythonFile } from "./execution/python";
 import { getServer, getServerFiles, listTools, type Caller } from "./services";
@@ -139,6 +145,23 @@ export async function publishServer(
       .from(servers)
       .where(eq(servers.id, serverId))
       .for("update");
+    const waiting = await tx
+      .select({ id: tools.id })
+      .from(tools)
+      .where(
+        and(
+          eq(tools.serverId, serverId),
+          isNull(tools.removedAt),
+          isNotNull(tools.suggestionState),
+        ),
+      );
+    if (waiting.length > 0) {
+      throw new AppError(
+        409,
+        "suggestions_pending",
+        `${waiting.length} suggested tool${waiting.length === 1 ? " is" : "s are"} waiting; accept or reject ${waiting.length === 1 ? "it" : "them"} before publishing`,
+      );
+    }
     const records = await listTools(tx, caller, serverId);
     if (records.length === 0) {
       throw new AppError(
