@@ -167,6 +167,25 @@ export const appRouter = t.router({
       .query(({ ctx, input }) =>
         services.listRemovedTools(ctx.db, ctx.caller, input.serverId),
       ),
+    accept: procedure
+      .input(z.object({ toolId: z.string() }))
+      .mutation(({ ctx, input }) =>
+        suggestionsService.acceptSuggestion(ctx.db, ctx.caller, input.toolId),
+      ),
+    reject: procedure
+      .input(z.object({ toolId: z.string() }))
+      .mutation(({ ctx, input }) =>
+        suggestionsService.rejectSuggestion(ctx.db, ctx.caller, input.toolId),
+      ),
+    acceptAll: procedure
+      .input(z.object({ serverId: z.string() }))
+      .mutation(({ ctx, input }) =>
+        suggestionsService.acceptAllSuggestions(
+          ctx.db,
+          ctx.caller,
+          input.serverId,
+        ),
+      ),
     remove: procedure
       .input(z.object({ toolId: z.string() }))
       .mutation(({ ctx, input }) =>

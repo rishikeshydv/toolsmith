@@ -5,6 +5,7 @@ import {
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -112,6 +113,19 @@ export const workspaceSettings = pgTable("workspace_settings", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+/** Suggestions a person rejected: the same source on the same server is not suggested again. */
+export const rejectedSuggestions = pgTable(
+  "rejected_suggestions",
+  {
+    serverId: text("server_id")
+      .notNull()
+      .references(() => servers.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.serverId, t.key] })],
+);
+
 export const servers = pgTable(
   "servers",
   {
@@ -199,6 +213,8 @@ export const tools = pgTable(
     suggestionNote: text("suggestion_note"),
     /** Hash of the source text the suggestion was made from. */
     suggestionKey: text("suggestion_key"),
+    /** `private` when the suggestion came from a private function, else `unmapped`. */
+    suggestionKind: text("suggestion_kind"),
   },
   // The name rule covers only tools that are not removed, so a name can be reused.
   (t) => [

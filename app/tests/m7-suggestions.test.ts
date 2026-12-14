@@ -13,7 +13,10 @@ import type { ParsedImport } from "../src/server/importers/report";
 import { publishServer } from "../src/server/publish-service";
 import { createServer, importTools, listTools } from "../src/server/services";
 import {
+  acceptAllSuggestions,
+  acceptSuggestion,
   importWithSuggestions,
+  rejectSuggestion,
   updateWorkspaceSettings,
 } from "../src/server/suggestions-service";
 import { makeEnv } from "./helpers";
@@ -417,5 +420,116 @@ describe("M7-T5 an untyped parameter gets a type from the model", () => {
       },
     );
     expect(requests[0]!.user).toContain("needs a type: url");
+  });
+});
+
+/** One server holding a private suggestion (read_note) and an untyped one (fetch). */
+async function serverWithTwoSuggestions(label: string) {
+  const c = await newServer(label, true);
+  reply = ({ user }) =>
+    user.includes("File: notes.py")
+      ? answer([
+          {
+            function: "_read_note",
+            description: "Reads a note.",
+            parameters: {},
+            types: {},
+            risk: "Reads a note.",
+          },
+        ])
+      : answer([
+          {
+            function: "fetch",
+            description: "Fetches a page.",
+            parameters: {},
+            types: { url: "string" },
+            risk: "",
+          },
+        ]);
+  const first = privateAnalysis();
+  const second = untypedAnalysis();
+  await importWithSuggestions(
+    env.db,
+    c.caller,
+    c.server.id,
+    {
+      ...first,
+      files: [...first.files!, ...second.files!],
+      candidates: [...first.candidates!, ...second.candidates!],
+    },
+    { client },
+  );
+  const tools = await listTools(env.db, c.caller, c.server.id, {
+    includeSuggested: true,
+  });
+  const byName = Object.fromEntries(tools.map((t) => [t.definition.name, t]));
+  return { ...c, read_note: byName["read_note"]!, fetch: byName["fetch"]! };
+}
+
+describe("M7-T3 accept, reject and accept all", () => {
+  test("test_M7_T3_accepting_makes_it_an_ordinary_tool_that_can_be_published", async () => {
+    const c = await serverWithTwoSuggestions("m7-t3-a");
+    await acceptSuggestion(env.db, c.caller, c.read_note.id);
+    await acceptSuggestion(env.db, c.caller, c.fetch.id);
+    const ordinary = await listTools(env.db, c.caller, c.server.id);
+    expect(ordinary.map((t) => t.definition.name).sort()).toEqual([
+      "fetch",
+      "read_note",
+    ]);
+    expect(ordinary.every((t) => t.suggestion === null)).toBe(true);
+    const published = await publishServer(env.db, c.caller, c.server.id);
+    expect(published.toolCount).toBe(2);
+  });
+
+  test("test_M7_T3_accepting_a_tool_that_is_not_a_suggestion_is_refused", async () => {
+    const c = await serverWithTwoSuggestions("m7-t3-b");
+    await acceptSuggestion(env.db, c.caller, c.fetch.id);
+    const error = await acceptSuggestion(env.db, c.caller, c.fetch.id).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(AppError);
+    expect((error as AppError).code).toBe("not_suggested");
+  });
+
+  test("test_M7_T3_rejecting_removes_the_suggestion_and_frees_publishing", async () => {
+    const c = await serverWithTwoSuggestions("m7-t3-c");
+    await rejectSuggestion(env.db, c.caller, c.read_note.id);
+    await acceptSuggestion(env.db, c.caller, c.fetch.id);
+    const names = (
+      await listTools(env.db, c.caller, c.server.id, { includeSuggested: true })
+    ).map((t) => t.definition.name);
+    expect(names).toEqual(["fetch"]);
+    const published = await publishServer(env.db, c.caller, c.server.id);
+    expect(published.toolCount).toBe(1);
+  });
+
+  test("test_M7_T3_accept_all_leaves_private_suggestions_for_one_by_one", async () => {
+    const c = await serverWithTwoSuggestions("m7-t3-d");
+    const result = await acceptAllSuggestions(env.db, c.caller, c.server.id);
+    expect(result).toEqual({ accepted: 1, remaining: 1 });
+    const ordinary = await listTools(env.db, c.caller, c.server.id);
+    expect(ordinary.map((t) => t.definition.name)).toEqual(["fetch"]);
+    // The private one still waits, so publishing is still refused.
+    const error = await publishServer(env.db, c.caller, c.server.id).catch(
+      (e: unknown) => e,
+    );
+    expect((error as AppError).code).toBe("suggestions_pending");
+  });
+
+  test("test_M7_T3_a_stranger_cannot_accept_or_reject", async () => {
+    const c = await serverWithTwoSuggestions("m7-t3-e");
+    const stranger = await env.signUpWithWorkspace("m7-t3-e-stranger");
+    for (const act of [
+      () => acceptSuggestion(env.db, stranger.caller, c.fetch.id),
+      () => rejectSuggestion(env.db, stranger.caller, c.fetch.id),
+      () => acceptAllSuggestions(env.db, stranger.caller, c.server.id),
+    ]) {
+      const error = await act().catch((e: unknown) => e);
+      expect((error as AppError).status).toBe(404);
+    }
+    const waiting = await listTools(env.db, c.caller, c.server.id, {
+      includeSuggested: true,
+    });
+    expect(waiting.every((t) => t.suggestion !== null)).toBe(true);
   });
 });

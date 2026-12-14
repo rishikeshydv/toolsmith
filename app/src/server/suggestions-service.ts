@@ -1,13 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   toolDefinitionSchema,
   type ToolDefinition,
 } from "../shared/tool-definition";
 import type { Db } from "./db";
-import { workspaceSettings } from "./db/schema";
+import { rejectedSuggestions, tools, workspaceSettings } from "./db/schema";
 import { AppError, clip } from "./errors";
 import type {
   Candidate,
@@ -19,6 +19,8 @@ import {
   assertMember,
   getServer,
   importTools,
+  loadTool,
+  lockServer,
   type Caller,
   type SuggestionMarks,
 } from "./services";
@@ -304,6 +306,7 @@ export async function importWithSuggestions(
         itemOf.set(definition.name, c.item);
         marks[definition.name] = {
           key: sourceKey(c),
+          kind: c.kind,
           note:
             c.kind === "private"
               ? clean(suggestion.risk, MAX_RISK_NOTE) || NO_RISK_NOTE
@@ -350,4 +353,124 @@ function errorText(e: unknown): string {
         ? e.message
         : "unknown error";
   return clean(text, 200);
+}
+
+// --- Accept and reject ---
+
+async function loadSuggestion(db: Db, caller: Caller, toolId: string) {
+  const tool = await loadTool(db, caller, toolId);
+  if (tool.suggestionState !== "suggested" || tool.removedAt) {
+    throw new AppError(
+      409,
+      "not_suggested",
+      "this tool is not a suggestion waiting to be accepted",
+    );
+  }
+  return tool;
+}
+
+/** A person's decision that a suggested tool is an ordinary tool. */
+export async function acceptSuggestion(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+): Promise<{ id: string }> {
+  const tool = await loadSuggestion(db, caller, toolId);
+  await db.transaction(async (tx) => {
+    await lockServer(tx, tool.serverId);
+    const done = await tx
+      .update(tools)
+      .set({
+        suggestionState: null,
+        suggestionNote: null,
+        suggestionKind: null,
+      })
+      .where(and(eq(tools.id, toolId), eq(tools.suggestionState, "suggested")))
+      .returning({ id: tools.id });
+    if (done.length === 0) {
+      throw new AppError(
+        409,
+        "not_suggested",
+        "this tool is not a suggestion waiting to be accepted",
+      );
+    }
+  });
+  return { id: toolId };
+}
+
+/**
+ * Accepts every waiting suggestion except those made from private functions,
+ * which a person accepts one at a time.
+ */
+export async function acceptAllSuggestions(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+): Promise<{ accepted: number; remaining: number }> {
+  await getServer(db, caller, serverId);
+  return db.transaction(async (tx) => {
+    await lockServer(tx, serverId);
+    const done = await tx
+      .update(tools)
+      .set({
+        suggestionState: null,
+        suggestionNote: null,
+        suggestionKind: null,
+      })
+      .where(
+        and(
+          eq(tools.serverId, serverId),
+          isNull(tools.removedAt),
+          eq(tools.suggestionState, "suggested"),
+          ne(tools.suggestionKind, "private"),
+        ),
+      )
+      .returning({ id: tools.id });
+    const left = await tx
+      .select({ id: tools.id })
+      .from(tools)
+      .where(
+        and(
+          eq(tools.serverId, serverId),
+          isNull(tools.removedAt),
+          isNotNull(tools.suggestionState),
+        ),
+      );
+    return { accepted: done.length, remaining: left.length };
+  });
+}
+
+/**
+ * A person's decision to discard a suggestion. The tool was never live, so it
+ * is deleted, and its source is remembered so the same function on the same
+ * server is not suggested again.
+ */
+export async function rejectSuggestion(
+  db: Db,
+  caller: Caller,
+  toolId: string,
+): Promise<{ id: string }> {
+  const tool = await loadSuggestion(db, caller, toolId);
+  await db.transaction(async (tx) => {
+    await lockServer(tx, tool.serverId);
+    const gone = await tx
+      .delete(tools)
+      .where(and(eq(tools.id, toolId), eq(tools.suggestionState, "suggested")))
+      .returning({ key: tools.suggestionKey });
+    if (gone.length === 0) {
+      throw new AppError(
+        409,
+        "not_suggested",
+        "this tool is not a suggestion waiting to be accepted",
+      );
+    }
+    const key = gone[0]!.key;
+    if (key) {
+      await tx
+        .insert(rejectedSuggestions)
+        .values({ serverId: tool.serverId, key })
+        .onConflictDoNothing();
+    }
+  });
+  return { id: toolId };
 }

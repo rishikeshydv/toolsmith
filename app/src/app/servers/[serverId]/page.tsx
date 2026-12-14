@@ -35,6 +35,9 @@ export default function ServerPage() {
   const create = trpc.tool.create.useMutation({ onSuccess: refresh });
   const remove = trpc.tool.remove.useMutation({ onSuccess: refresh });
   const restore = trpc.tool.restore.useMutation({ onSuccess: refresh });
+  const accept = trpc.tool.accept.useMutation({ onSuccess: refresh });
+  const reject = trpc.tool.reject.useMutation({ onSuccess: refresh });
+  const acceptAll = trpc.tool.acceptAll.useMutation({ onSuccess: refresh });
   const copy = trpc.tool.copy.useMutation({ onSuccess: refresh });
 
   const [over, setOver] = useState(false);
@@ -106,6 +109,34 @@ export default function ServerPage() {
               if (id) copyFromLibrary(id);
             }}
           >
+            {(tools.data ?? []).some((t) => t.suggestion) && (
+              <div className="card">
+                <p>
+                  Suggested tools wait for your decision and cannot be published
+                  until you accept or reject each one.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => acceptAll.mutate({ serverId })}
+                  disabled={acceptAll.isPending}
+                >
+                  Accept all
+                </button>{" "}
+                <span className="muted">
+                  Suggestions made from private functions are left out; accept
+                  those one at a time.
+                </span>
+                {acceptAll.data && (
+                  <p className="muted">
+                    Accepted {acceptAll.data.accepted};{" "}
+                    {acceptAll.data.remaining} still waiting.
+                  </p>
+                )}
+                {acceptAll.error && (
+                  <p className="error">{acceptAll.error.message}</p>
+                )}
+              </div>
+            )}
             {tools.data?.length === 0 && (
               <p className="muted">
                 No tools yet. Drag one in from the library, import some, or add
@@ -143,6 +174,24 @@ export default function ServerPage() {
                     <div className="muted">Risk note: {t.suggestion.note}</div>
                   )}
                   <div className="row">
+                    {t.suggestion && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => accept.mutate({ toolId: t.id })}
+                          aria-label={`Accept ${t.definition.name}`}
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => reject.mutate({ toolId: t.id })}
+                          aria-label={`Reject ${t.definition.name}`}
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
                     <Link href={`/tools/${t.id}`}>Edit</Link>
                     <button
                       type="button"
@@ -189,6 +238,8 @@ export default function ServerPage() {
             </div>
           )}
           {remove.error && <p className="error">{remove.error.message}</p>}
+          {accept.error && <p className="error">{accept.error.message}</p>}
+          {reject.error && <p className="error">{reject.error.message}</p>}
         </section>
 
         <section>

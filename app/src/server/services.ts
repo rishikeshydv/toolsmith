@@ -71,7 +71,7 @@ async function loadServer(db: Db, caller: Caller, serverId: string) {
   return server;
 }
 
-async function loadTool(db: Db, caller: Caller, toolId: string) {
+export async function loadTool(db: Db, caller: Caller, toolId: string) {
   const [tool] = await db.select().from(tools).where(eq(tools.id, toolId));
   if (!tool) throw notFound("tool");
   await loadServer(db, caller, tool.serverId).catch(() => {
@@ -434,7 +434,7 @@ export const MAX_DEFINITION_BYTES = 12 * 1024 * 1024;
 export const MAX_FILE_BYTES_TOTAL = 10 * 1024 * 1024;
 
 /** Changes to one server take turns: the checks of the next one see this one. */
-async function lockServer(tx: Db, serverId: string): Promise<void> {
+export async function lockServer(tx: Db, serverId: string): Promise<void> {
   await tx
     .select({ id: servers.id })
     .from(servers)
@@ -521,7 +521,7 @@ async function assertServerWithinLimits(
 /** What `importTools` records for tools that are suggestions, by tool name. */
 export type SuggestionMarks = Record<
   string,
-  { note: string | null; key: string }
+  { note: string | null; key: string; kind: string }
 >;
 
 export async function importTools(
@@ -650,6 +650,7 @@ export async function importTools(
               suggestionState: "suggested",
               suggestionNote: mark.note,
               suggestionKey: mark.key,
+              suggestionKind: mark.kind,
             }
           : {}),
       });
