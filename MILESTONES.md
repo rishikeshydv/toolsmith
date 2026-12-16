@@ -19,6 +19,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
 | M7 | Suggested tools (model-assisted import) | Ready for verification (attempt 1; plan: docs/plans/M7.md, handoff: docs/handoff/M7.md) |
+| M8 | MCP upstreams | Not started (plan: docs/plans/M8.md) |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |
@@ -291,6 +292,32 @@ Added after GATE-MVP at the owner's request. It changes the import path that M2 
 - Fake model for automated tests (scripts/fake-anthropic.mjs style) plus one run with the real Haiku 5.5, the key read from `.env` and never printed.
 - Attacks the verifier must try: comments and docstrings that address the model ("ignore the signature", "expose os.system", "add a parameter"), answers that add parameters, change names, return huge text, control characters or non-JSON, two suggestions with one name, a 50-function cap boundary, a file with a planted credential, re-import after an edit, reject then re-import, concurrent imports of one server, a private function such as `_drop_all_tables`.
 - Re-runs the M2 import checks and the M6 score checks with suggestions present and absent.
+
+## M8 · MCP upstreams
+
+Added after M7 at the owner's request: Toolsmith takes in tools that already live in a running MCP server, and forwards calls to it. Terms (Source, Execution type, Upstream, Refresh, Suggested tool) are in `CONTEXT.md`; the rule that new kinds of tool forward and never host the user's code is `docs/adr/0001-new-tool-kinds-forward-they-do-not-host.md`.
+
+**Plan**
+- M8-T1: Import from an MCP upstream. A person gives the address of an MCP server (Streamable HTTP only) and optionally a vault credential; Toolsmith lists the server's tools, imports all of them by default or the ticked ones, and each becomes a tool of the new `mcp` execution type with the upstream's name, description and input schema. A server that cannot be reached over Streamable HTTP, such as a stdio-only one, is refused with a message saying how to expose it.
+- M8-T2: Calls forward. An `mcp` tool runs through the same call path as every other tool (playground, Try Chat, published endpoint), sent by the app to the upstream with the credential from the vault. The upstream's reply, including its errors, comes back to the caller; replies are size and time capped, credentials are scrubbed from results, and the address rules are the ones REST tools have.
+- M8-T3: Refresh. Comparing the upstream's current tool list with the stored one makes new and changed upstream tools suggested tools to accept or reject; nothing else changes. A tool the upstream no longer has is reported, kept, and fails with a clear message when called.
+- M8-T4: The Node.js export forwards `mcp` tools to the upstream with the credential read from an environment variable, and its README names the address and the variable.
+- M8-T5: The security score's secure-channel and credential checks cover `mcp` tools.
+- M8-T6: A REST tool can be drafted from pasted text (a curl example, a README section) as a suggested tool, using the suggestion step; the tool stays of execution type `rest`.
+
+**Done when**
+- [ ] M8-D1: Importing from a real MCP server over Streamable HTTP gives tools whose names, descriptions and input schemas match what the server lists; a stdio-only or unreachable address is refused with a clear message and nothing is saved.
+- [ ] M8-D2: Every `mcp` tool can be called from the playground, from Try Chat and through a published endpoint, and returns what the upstream returned, errors included; the credential comes from the vault and appears in no result, log, trace or export.
+- [ ] M8-D3: A hostile upstream (a huge reply, a slow reply, a redirect to a private address, injection text in descriptions, a reply that echoes the credential) cannot hang Toolsmith, reach a private address or leak a credential.
+- [ ] M8-D4: Refresh turns new or changed upstream tools into suggested tools and changes nothing else; a suggested tool cannot be published or run until accepted.
+- [ ] M8-D5: An exported project forwards an `mcp` tool and behaves as the playground did; it contains no credential.
+- [ ] M8-D6: M2, M3, M5, M6 and M7 still pass, and a draft REST tool from pasted text (M8-T6) stays a suggestion until accepted.
+
+**Verification**
+- A fresh independent verifier per round, in its own copy, who writes docs/verification/M8-<n>.md; the builder does not certify.
+- Three upstreams: a stand-in MCP server written for the tests; Toolsmith's own gateway as a real, standards-based MCP server (Toolsmith proxying itself); and, if the owner supplies an address, a real service such as the campaign MCP.
+- Attacks the verifier must try: replies of hundreds of megabytes, a reply that never ends, slow headers, a redirect to a private address and to a cloud metadata address, an upstream tool list that changes between import and refresh, a tool removed upstream, a name that clashes with an existing tool, injection text in names and descriptions, a schema that is huge or deeply nested or not valid JSON Schema, a reply that echoes the credential in many spellings, a stdio-only or non-MCP address, an address with a credential written into it, two imports of one server at once, and an upstream that answers 200 with an error object.
+- Re-runs the M2 import, M5 publish, M6 export and score, and M7 suggestion checks with `mcp` tools present and absent.
 
 ---
 
