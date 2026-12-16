@@ -58,3 +58,9 @@ _Avoid_: Backend, target
 Comparing an upstream's current tool list with the tools Toolsmith stored from it. New or changed upstream tools arrive as suggested tools; nothing changes on its own.
 _Avoid_: Sync, update, re-import
 
+
+## Agents
+
+**Coding agent**:
+An agent, running outside Toolsmith, that reads a codebase, makes plans and changes code. It connects to a Toolsmith endpoint to get the tools it may use; Toolsmith does not run it.
+_Avoid_: Orchestrator, builder agent, mcp-orchestrator
