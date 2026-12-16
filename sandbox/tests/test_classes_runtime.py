@@ -169,6 +169,49 @@ def run(order: Order) -> str:
 
 
 @needs_sandbox
+def test_M9_review_any_and_object_parameters_still_work() -> None:
+    result = call(
+        '''
+from typing import Any
+
+
+def run(x: Any, y: dict[str, Any] = None, z: list[Any] = None, w: object = 1):
+    return [x, y, z, w]
+''',
+        arguments={'x': 1, 'y': {'a': 2}, 'z': [3], 'w': 'q'})
+    assert result.ok, result.error
+    assert result.result == [1, {'a': 2}, [3], 'q']
+
+
+@needs_sandbox
+def test_M9_review_a_scalar_becomes_the_enum_member_in_a_union() -> None:
+    result = call(
+        CLASSES + '''
+def run(mode: str | Color, other: typing.Union[int, Color] = 1):
+    return [type(mode).__name__, type(other).__name__]
+''',
+        arguments={'mode': 'red', 'other': 'blue'})
+    assert result.ok, result.error
+    assert result.result == ['Color', 'Color']
+
+
+@needs_sandbox
+def test_M9_review_one_unresolvable_hint_does_not_switch_coercion_off() -> None:
+    result = call(
+        CLASSES + '''
+if typing.TYPE_CHECKING:
+    from missing_module import Gone
+
+
+def run(a: Gone, order: Order) -> str:
+    return order.region
+''',
+        arguments={'a': 1, 'order': {'region': 'eu'}})
+    assert result.ok, result.error
+    assert result.result == 'eu'
+
+
+@needs_sandbox
 def test_M9_D3_a_package_with_a_relative_import_and_a_dataclass_input() -> None:
     root = pathlib.Path(__file__).resolve().parents[2] / 'fixtures' / (
         'python-packages')

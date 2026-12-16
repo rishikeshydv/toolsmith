@@ -95,11 +95,32 @@ _MAX_COERCE_DEPTH = 32
 
 
 def _hints(target: object) -> dict[str, object]:
-    """Reads a function's or class's type hints; none if they cannot be."""
+    """Reads a function's or class's type hints, one by one if need be.
+
+    If a single hint cannot be resolved (a name imported only for type
+    checking), the others are still read, so they still count.
+    """
     try:
         return typing.get_type_hints(target)
     except Exception:  # noqa: BLE001 - a hint may name anything.
+        pass
+    raw = getattr(target, '__annotations__', None)
+    if not isinstance(raw, dict):
         return {}
+    scope: dict[str, object] = {}
+    module = sys.modules.get(getattr(target, '__module__', '') or '')
+    if module is not None:
+        scope.update(vars(module))
+    if isinstance(target, type):
+        scope.update(vars(target))
+    found: dict[str, object] = {}
+    for name, hint in raw.items():
+        try:
+            # The tool's own code runs in this process anyway.
+            found[name] = eval(hint, scope) if isinstance(hint, str) else hint  # noqa: S307
+        except Exception:  # noqa: BLE001 - leave this one hint out.
+            continue
+    return found
 
 
 def _structured(hint: object) -> bool:
@@ -115,6 +136,8 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
     """
     if depth > _MAX_COERCE_DEPTH or hint is None or value is None:
         return value
+    if hint is typing.Any or hint is object:
+        return value
     origin = typing.get_origin(hint)
     args = typing.get_args(hint)
     if origin is typing.Annotated:
@@ -123,6 +146,10 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
         members = [a for a in args if a is not type(None)]
         if isinstance(value, (dict, list)):
             members.sort(key=lambda a: not _structured(a))
+        else:
+            # A plain value that names an enum member becomes the member.
+            members.sort(key=lambda a: not (
+                isinstance(a, type) and issubclass(a, enum.Enum)))
         for member in members:
             try:
                 return _coerce(member, value, depth + 1)
@@ -148,8 +175,12 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
 
 
 def _coerce_class(hint: type, value: object, depth: int) -> object:
-    if not typing.is_typeddict(hint) and isinstance(value, hint):
-        return value
+    if not typing.is_typeddict(hint):
+        try:
+            if isinstance(value, hint):
+                return value
+        except TypeError:
+            return value  # Not a class that can be checked this way.
     validate = getattr(hint, 'model_validate', None)
     if callable(validate):
         return validate(value)

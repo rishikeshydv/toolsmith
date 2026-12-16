@@ -36,6 +36,8 @@ class _Import:
     level: int
     # The name taken from the module; None for a plain `import module`.
     name: str | None
+    # True for an import under `if` or `try`: it may never run.
+    guarded: bool = False
 
 
 # Import chains (a re-export of a re-export) are followed this far.
@@ -107,32 +109,36 @@ class SymbolTable:
             self._segments.update(module_path.split('/'))
         self._active: list[tuple[str, str]] = []
         self._fields_left = _MAX_TOTAL_FIELDS
+        self._missing: dict[str, list[str]] = {}
 
     @staticmethod
     def _collect_imports(tree: ast.Module) -> dict[str, _Import]:
         """Reads a file's imports, including those under `if` and `try`."""
         found: dict[str, _Import] = {}
-        pending: list[ast.stmt] = list(tree.body)
+        pending: list[tuple[ast.stmt, bool]] = [(n, False) for n in tree.body]
         while pending:
-            node = pending.pop(0)
+            node, guarded = pending.pop(0)
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.name != '*':
                         found[alias.asname or alias.name] = _Import(
-                            node.module or '', node.level, alias.name)
+                            node.module or '', node.level, alias.name,
+                            guarded)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.asname:
-                        found[alias.asname] = _Import(alias.name, 0, None)
+                        found[alias.asname] = _Import(
+                            alias.name, 0, None, guarded)
                     else:
                         root = alias.name.split('.')[0]
-                        found[root] = _Import(root, 0, None)
+                        found[root] = _Import(root, 0, None, guarded)
             elif isinstance(node, ast.If):
-                pending.extend(node.body + node.orelse)
+                pending.extend((n, True) for n in node.body + node.orelse)
             elif isinstance(node, ast.Try):
-                pending.extend(node.body + node.orelse + node.finalbody)
+                inner = node.body + node.orelse + node.finalbody
                 for handler in node.handlers:
-                    pending.extend(handler.body)
+                    inner = inner + handler.body
+                pending.extend((n, True) for n in inner)
         return found
 
     def resolver_for(self, path: str) -> typehints.Resolver:
@@ -169,9 +175,18 @@ class SymbolTable:
         return any(('/' + p + '/').find('/' + wanted + '/') >= 0
                    for p in paths)
 
+    def _relative_base(self, importer: str, level: int) -> str | None:
+        """The folder a relative import starts from, as a module path."""
+        directory = importer.split('/')[:-1]
+        if level - 1 > len(directory):
+            return None
+        return '/'.join(directory[:len(directory) - (level - 1)])
+
     def missing_local_imports(self, path: str) -> list[str]:
         """Lists imports that point into the upload at a missing file.
 
+        Only imports that always run are judged: one under `if` or `try`
+        (`TYPE_CHECKING`, an optional dependency) may never execute.
         A relative import always points into the upload; an absolute import
         does when its first name is a folder or file of the upload. Libraries
         and the standard library are not judged.
@@ -182,9 +197,12 @@ class SymbolTable:
         Returns:
             The modules as written, for example `..models`.
         """
+        cached = self._missing.get(path)
+        if cached is not None:
+            return cached
         missing: list[str] = []
         for ref in self._imports.get(path, {}).values():
-            if ref.name is None:
+            if ref.name is None or ref.guarded:
                 continue
             first = ref.module.split('.')[0]
             if ref.level == 0 and first not in self._segments:
@@ -196,9 +214,15 @@ class SymbolTable:
                 written = '.' * ref.level + ref.module
             else:
                 present = self._module_known(path, ref.name, ref.level)
+                if not present and ref.level > 0:
+                    # `from . import name`: the name may be defined in the
+                    # package's own `__init__`, which cannot be checked here.
+                    base = self._relative_base(path, ref.level)
+                    present = base is not None and base in self._module_paths
                 written = '.' * ref.level + ref.name
             if not present and written not in missing:
                 missing.append(written)
+        self._missing[path] = missing
         return missing
 
     # --- Finding files and classes ---
@@ -251,6 +275,16 @@ class SymbolTable:
         if target is None:
             return None
         return self._find(target, ref.name, _hops + 1)
+
+    def _find_base(
+            self, path: str,
+            base: ast.expr) -> tuple[str, ast.ClassDef] | None:
+        """Finds the class a base-class expression names."""
+        if isinstance(base, ast.Name):
+            return self._find(path, base.id)
+        if isinstance(base, ast.Attribute):
+            return self._find_attribute(path, base)
+        return None
 
     def _find_attribute(
             self, path: str,
@@ -327,12 +361,11 @@ class SymbolTable:
                 return 'namedtuple'
             if name == 'BaseModel':
                 return 'pydantic'
-            if isinstance(base, ast.Name):
-                parent = self._find(path, base.id)
-                if parent is not None:
-                    kind = self._kind(*parent, _seen | {key})
-                    if kind is not None:
-                        return kind
+            parent = self._find_base(path, base)
+            if parent is not None:
+                kind = self._kind(*parent, _seen | {key})
+                if kind is not None:
+                    return kind
         return None
 
     # --- Schemas ---
@@ -380,24 +413,39 @@ class SymbolTable:
             raise typehints.UnsupportedTypeError(f'{cls.name}: no values')
         return {'enum': values}
 
+    @staticmethod
+    def _total(cls: ast.ClassDef) -> bool:
+        """The `total` flag of a TypedDict class (true unless set false)."""
+        for keyword in cls.keywords:
+            if keyword.arg == 'total' and isinstance(
+                    keyword.value, ast.Constant):
+                return bool(keyword.value.value)
+        return True
+
     def _fields(
             self, path: str, cls: ast.ClassDef,
             _seen: frozenset[tuple[str, str]] = frozenset(),
-    ) -> list[tuple[str, ast.expr, ast.expr | None, str]]:
-        """Lists (name, annotation, value, file) of a class and its bases."""
+    ) -> dict[str, tuple[ast.expr, ast.expr | None, str, bool]]:
+        """Fields of a class and its bases, by name.
+
+        Each is (annotation, value, file, total of the class that defines
+        it). A field a child class declares again replaces the parent's and
+        keeps the parent's place in the order.
+        """
         key = (path, cls.name)
         if key in _seen:
-            return []
-        out: list[tuple[str, ast.expr, ast.expr | None, str]] = []
+            return {}
+        out: dict[str, tuple[ast.expr, ast.expr | None, str, bool]] = {}
         for base in cls.bases:
-            if isinstance(base, ast.Name):
-                parent = self._find(path, base.id)
-                if parent is not None:
-                    out.extend(self._fields(*parent, _seen | {key}))
+            parent = self._find_base(path, base)
+            if parent is not None:
+                out.update(self._fields(*parent, _seen | {key}))
+        total = self._total(cls)
         for node in cls.body:
             if isinstance(node, ast.AnnAssign) and isinstance(
                     node.target, ast.Name):
-                out.append((node.target.id, node.annotation, node.value, path))
+                out[node.target.id] = (
+                    node.annotation, node.value, path, total)
         return out
 
     def _object(
@@ -412,14 +460,9 @@ class SymbolTable:
                 f'{cls.name}: the model is too large (more than '
                 f'{_MAX_TOTAL_FIELDS} fields once nested classes are '
                 'expanded)')
-        total = True
-        for keyword in cls.keywords:
-            if keyword.arg == 'total' and isinstance(
-                    keyword.value, ast.Constant):
-                total = bool(keyword.value.value)
         properties: dict[str, Any] = {}
         required: list[str] = []
-        for name, annotation, value, field_path in fields:
+        for name, (annotation, value, field_path, total) in fields.items():
             if kind == 'pydantic' and name.startswith('_'):
                 continue
             if _last_name(annotation) == 'ClassVar':

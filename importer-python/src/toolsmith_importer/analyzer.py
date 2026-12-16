@@ -7,6 +7,7 @@ that maps to JSON Schema. Everything else is listed as skipped, with a reason.
 
 import ast
 import dataclasses
+import functools
 import os
 import re
 from collections.abc import Sequence
@@ -340,10 +341,14 @@ def _describe(
 _INJECTED_DEFAULT = frozenset({'ToolContext'})
 
 
-def _injected_types() -> frozenset[str]:
-    extra = os.environ.get('IMPORTER_INJECTED_TYPES', '')
+@functools.lru_cache(maxsize=8)
+def _injected_types_for(extra: str) -> frozenset[str]:
     names = {n.strip() for n in extra.split(',') if n.strip()}
     return _INJECTED_DEFAULT | names
+
+
+def _injected_types() -> frozenset[str]:
+    return _injected_types_for(os.environ.get('IMPORTER_INJECTED_TYPES', ''))
 
 
 def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:

@@ -65,6 +65,9 @@ const MAX_TOOL_BYTES = 1024 * 1024;
 // One skip per function at most, and an upload may define 25,000 functions.
 const MAX_SKIPPED = 30_000;
 const MAX_WARNINGS = 1000;
+/** The runtime-bound functions shown in a report: at most this many, and this many bytes of schemas. */
+const MAX_RUNTIME_BOUND = 500;
+const MAX_RUNTIME_BOUND_BYTES = 2 * 1024 * 1024;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */
 function cap<T>(list: T[], max: number, more: (n: number) => T): T[] {
@@ -214,7 +217,20 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       definitions.push(def);
     }
   }
-  const { runtime_bound: runtimeBound, ...rest } = analysis.data;
+  const { runtime_bound: allRuntimeBound, ...rest } = analysis.data;
+  const runtimeBound: typeof allRuntimeBound = [];
+  let runtimeBoundBytes = 0;
+  for (const bound of allRuntimeBound) {
+    runtimeBoundBytes += Buffer.byteLength(JSON.stringify(bound));
+    if (
+      runtimeBound.length >= MAX_RUNTIME_BOUND ||
+      runtimeBoundBytes > MAX_RUNTIME_BOUND_BYTES
+    ) {
+      break;
+    }
+    runtimeBound.push(bound);
+  }
+  const leftOut = allRuntimeBound.length - runtimeBound.length;
   return {
     ...rest,
     runtimeBound: runtimeBound.map((b) => ({
@@ -228,10 +244,17 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       item: "more",
       reason: `and ${n} more skipped items`,
     })),
-    warnings: cap(
-      analysis.data.warnings,
-      MAX_WARNINGS,
-      (n) => `and ${n} more warnings`,
-    ),
+    warnings: [
+      ...cap(
+        analysis.data.warnings,
+        MAX_WARNINGS,
+        (n) => `and ${n} more warnings`,
+      ),
+      ...(leftOut > 0
+        ? [
+            `and ${leftOut} more functions that need a runtime (their reasons are in the skipped list)`,
+          ]
+        : []),
+    ],
   };
 }

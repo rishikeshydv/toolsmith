@@ -71,6 +71,35 @@ describe("M9 the importer's verdicts reach the import report", () => {
     ]);
   });
 
+  test("test_M9_review_the_runtime_bound_list_in_the_report_is_bounded", async () => {
+    const many = {
+      ...fixture,
+      runtime_bound: Array.from({ length: 3000 }, (_, i) => ({
+        item: `t.py::f${i}`,
+        reasons: ["takes the injected context"],
+        input_schema: {
+          type: "object",
+          properties: {
+            text: { type: "string", description: "x".repeat(2000) },
+          },
+        },
+        description: `Function ${i}.`,
+      })),
+    };
+    vi.stubGlobal("fetch", () => Promise.resolve(Response.json(many)));
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      "m9-cap-user",
+    );
+    expect(analysis.runtimeBound!.length).toBeLessThan(3000);
+    expect(JSON.stringify(analysis.runtimeBound).length).toBeLessThanOrEqual(
+      3 * 1024 * 1024,
+    );
+    expect(analysis.warnings.at(-1)).toMatch(
+      /more functions that need a runtime/,
+    );
+  });
+
   test("test_M9_D3_the_model_input_of_the_created_tool_is_a_real_schema", async () => {
     stubImporter();
     const user = await env.signUpWithWorkspace("m9-b");
