@@ -20,11 +20,13 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
 | M7 | Suggested tools (model-assisted import) | Ready for verification (attempt 1; plan: docs/plans/M7.md, handoff: docs/handoff/M7.md) |
 | M8 | MCP upstreams | Not started (plan: docs/plans/M8.md) |
+| M9 | Importer readiness | Not started (plan: docs/plans/M9.md; two small decisions still open) |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |
 | P4 | Scale features | Not started |
 | P5 | Launch readiness | Not started |
+| P6 | Coding-agent tools | Not started (starts after P1 and P2; plan: docs/plans/P6.md) |
 | GATE-PROD | Production gate | Not started |
 
 Allowed statuses: `Not started` · `In progress` · `Ready for verification` · `Verified`. Only the verifier's passing report moves a milestone to `Verified`.
@@ -319,6 +321,27 @@ Added after M7 at the owner's request: Toolsmith takes in tools that already liv
 - Attacks the verifier must try: replies of hundreds of megabytes, a reply that never ends, slow headers, a redirect to a private address and to a cloud metadata address, an upstream tool list that changes between import and refresh, a tool removed upstream, a name that clashes with an existing tool, injection text in names and descriptions, a schema that is huge or deeply nested or not valid JSON Schema, a reply that echoes the credential in many spellings, a stdio-only or non-MCP address, an address with a credential written into it, two imports of one server at once, and an upstream that answers 200 with an error object.
 - Re-runs the M2 import, M5 publish, M6 export and score, and M7 suggestion checks with `mcp` tools present and absent.
 
+## M9 · Importer readiness
+
+Added after M8 at the owner's request. The campaign agent's 22 `@tool` functions all fail to import for the same reasons: a Pydantic model as the parameter type, a framework context parameter (`ctx: ToolContext`), and a body that needs the agent's own runtime. This milestone makes the importer say the truth about each function and read what it can read. Design: `docs/plans/M9.md`.
+
+**Plan**
+- M9-T1: Readiness. For each function the import report says whether it can run in the sandbox or needs a runtime, with a plain reason: it takes an injected context, imports a module that was not uploaded or a package the sandbox lacks, or reaches a database or the network. A function that cannot run here is never presented as a working tool, and the report names the upstream route (M8) as the way to use it.
+- M9-T2: Injected parameters. Framework context parameters (`ToolContext` and a configurable list of names) are left out of the input schema and recorded as injected.
+- M9-T3: Class parameter types. Pydantic models, dataclasses, TypedDicts, NamedTuples and Enums used as parameter types are read from the uploaded files, including nested ones, relative imports and string annotations, and become the input schema with their fields, defaults and required flags. A class that is not in the upload leaves the function skipped with a reason that names the missing file.
+
+**Done when**
+- [ ] M9-D1: For every function the import report states whether it can run in the sandbox and why; a function that uses an injected context or imports something the sandbox lacks is never saved as a tool that looks runnable.
+- [ ] M9-D2: Run over the campaign agent's tools folder with its models uploaded, each of the 22 `@tool` functions gets its real input schema and is reported as needing a runtime, with the upstream route named; no function is run.
+- [ ] M9-D3: A self-contained function whose parameter is a Pydantic model, dataclass, TypedDict, NamedTuple or Enum, in the same file or another uploaded file, imports with the right fields, types, defaults and required flags and runs correctly in the sandbox.
+- [ ] M9-D4: Hostile classes (huge, recursive, with dynamic bases or side effects in the class body) never run code and never hang the importer.
+- [ ] M9-D5: M2 and M7 still pass, and the 0-of-22 starting point is recorded in the verification report.
+
+**Verification**
+- A fresh independent verifier per round, who writes docs/verification/M9-<n>.md; the builder does not certify.
+- Runs the importer over the real campaign agent folder (the owner supplies the path) and over small hand-made cases for every class kind.
+- Attacks the verifier must try: self-referential and mutually recursive models, nesting thousands deep, a model with tens of thousands of fields, metaclass and `__class_getitem__` tricks, a class defined under `if` or `try`, two classes with one name in two files, a relative import above the upload, `from __future__ import annotations` and `TYPE_CHECKING` imports, `Annotated` with constraints, a default that is a call, and a class body that would run code if it were executed.
+
 ---
 
 # Phase 2 — Production
@@ -421,6 +444,29 @@ Added after M7 at the owner's request: Toolsmith takes in tools that already liv
 **Verification**
 - Follows every quickstart word for word on a fresh account and reports each place it breaks.
 - Re-tests each fixed security finding.
+
+## P6 · Coding-agent tools
+
+Added at the owner's request; **starts after P1 and P2**, because tiers 2 and 3 need approvals, an audit trail and scoped credentials. Design: `docs/plans/P6.md`; decisions: `docs/adr/0001-new-tool-kinds-forward-they-do-not-host.md` and `docs/adr/0002-coding-agents-run-outside-toolsmith.md`.
+
+**Plan**
+- P6-T1: Fixed parameters for REST tools: a value set when the tool is configured, sent on every call and hidden from the agent, which cannot override it.
+- P6-T2: Per-workspace API tokens, scoped and revocable (shared with the service accounts of P2; built once).
+- P6-T3: Tier 1, read-only coding tools as a curated template: read a file, list a tree and search code on GitHub, with the repository fixed by whoever sets it up. Secret-bearing paths are refused and credential-looking text is redacted by default, with a count of redactions; results are marked as untrusted data.
+- P6-T4: Toolsmith's own analysis as tools for an agent: the importer's reading, the readiness check (M9) and the security score, through Toolsmith's REST API with an API token.
+- P6-T5: Tier 2: create a branch and open a pull request on the one fixed repository, with a vault credential scoped to that repository and to branches and pull requests. No merge, no delete, no force-push, no write to the default branch; every call is audit-logged.
+- P6-T6: A coding agent connects to the published endpoint of a coding-tools server like any MCP client; the docs show Claude Code and an Agent SDK agent.
+
+**Done when**
+- [ ] P6-D1: With the repository fixed, a coding agent cannot read or write any other repository or reach any operation outside the template, however it words its inputs.
+- [ ] P6-D2: By default a read never returns a secret-bearing file or an unredacted credential-looking string, and its results are marked as untrusted.
+- [ ] P6-D3: An agent can open a pull request from a new branch and cannot merge, delete, force-push or write to the default branch; every call appears in the audit trail with who, what and when.
+- [ ] P6-D4: The story works end to end: a coding agent changes the campaign agent's repository to expose its tools over MCP and opens a pull request; a person merges it; Toolsmith imports the MCP upstream (M8), scores it and publishes it. The verifier times the run and reports where the time went.
+- [ ] P6-D5: Fixed parameters and API tokens cannot be bypassed, appear in results or traces, or be used after revocation.
+
+**Verification**
+- A fresh independent verifier per round, who writes docs/verification/P6-<n>.md; the builder does not certify.
+- Attacks the verifier must try: a hostile repository with injection text in file contents, file names, branch names and pull request templates; credentials in many spellings (plain, base64, split across lines); path traversal and encoded slashes in inputs; attempts to override the fixed owner and repo; huge, binary and symlinked files; an agent that loops calls or opens many pull requests; a pull request title or body written to steer a reviewer; a token used after revocation; two agents at once.
 
 ## GATE-PROD · Production gate
 
