@@ -11,6 +11,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from toolsmith_importer import classes
 from toolsmith_importer import docstrings
 from toolsmith_importer import typehints
 
@@ -516,6 +517,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             f'the files define more than {MAX_FUNCTIONS} functions; '
             'import them in parts')])
 
+    table = classes.SymbolTable([(f.path, t) for f, t in trees])
     definitions: list[dict[str, Any]] = []
     skipped: list[Skipped] = []
     warnings: list[str] = []
@@ -558,7 +560,10 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     f'{used_names[node.name]}'))
             else:
                 try:
-                    definition = _build_definition(node, file.path, warnings)
+                    with typehints.use_resolver(
+                            table.resolver_for(file.path)):
+                        definition = _build_definition(
+                            node, file.path, warnings)
                 except ValueError as e:
                     skipped.append(Skipped(item, str(e)))
                     pending.append((file, tree, node, 'unmapped'))
@@ -603,9 +608,11 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             continue
         if file.path not in imports_of:
             imports_of[file.path] = _import_lines(file, tree)
-        candidate = _make_candidate(
-            file, tree, node, kind, name, imports_of[file.path])
+        with typehints.use_resolver(table.resolver_for(file.path)):
+            candidate = _make_candidate(
+                file, tree, node, kind, name, imports_of[file.path])
         if candidate is not None:
             candidates.append(candidate)
             taken.add(name)
+    warnings.extend(dict.fromkeys(table.notes))
     return Analysis(definitions, skipped, warnings, candidates)

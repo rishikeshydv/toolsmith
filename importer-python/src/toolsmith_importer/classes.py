@@ -1,0 +1,307 @@
+"""Reads class definitions so they can be used as parameter types.
+
+A function may take a model class (a Pydantic model, a dataclass, a
+TypedDict, a NamedTuple or an Enum) instead of plain values. The classes are
+found in the uploaded files and read as syntax with `ast`: nothing is
+imported or run, so a class body that would raise or open a file does
+nothing. Each class becomes a JSON Schema from its annotated fields.
+"""
+
+import ast
+import dataclasses
+from collections.abc import Sequence
+from typing import Any
+
+from toolsmith_importer import typehints
+
+# Classes nested inside one another are followed this deep; past that, or on
+# a class that contains itself, the field is described as a plain object.
+_MAX_DEPTH = 8
+_MAX_FIELDS = 500
+_MAX_DOC = 300
+
+_ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
+_FIELD_CALLS = frozenset({'Field', 'field'})
+
+
+@dataclasses.dataclass
+class _Value:
+    """What the right-hand side of a field says about it."""
+
+    required: bool
+    default: Any = None
+    has_default: bool = False
+    description: str | None = None
+    alias: str | None = None
+
+
+def _last_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Subscript):
+        return _last_name(node.value)
+    if isinstance(node, ast.Call):
+        return _last_name(node.func)
+    return None
+
+
+def _first_paragraph(cls: ast.ClassDef) -> str | None:
+    doc = ast.get_docstring(cls, clean=True)
+    if not doc:
+        return None
+    paragraph = ' '.join(doc.split('\n\n', 1)[0].split())
+    return paragraph[:_MAX_DOC] or None
+
+
+class SymbolTable:
+    """The classes of a set of uploaded files, and what they say.
+
+    Attributes:
+        notes: Things worth telling the person, such as a class that was cut
+          short because it contains itself.
+    """
+
+    def __init__(
+            self, modules: Sequence[tuple[str, ast.Module]]) -> None:
+        """Collects each file's top-level classes.
+
+        Args:
+            modules: Pairs of file path and parsed module.
+        """
+        self.notes: list[str] = []
+        self._classes: dict[str, dict[str, ast.ClassDef]] = {}
+        for path, tree in modules:
+            found: dict[str, ast.ClassDef] = {}
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    found[node.name] = node  # The last definition wins.
+            self._classes[path] = found
+        self._active: list[tuple[str, str]] = []
+
+    def resolver_for(self, path: str) -> typehints.Resolver:
+        """Returns a resolver for names used in one file.
+
+        Args:
+            path: The file whose names the resolver reads.
+
+        Returns:
+            A function that turns a class name used as a type hint into a
+            JSON Schema, or None when the name is not a class it can read.
+        """
+        def resolve(node: ast.expr) -> dict[str, Any] | None:
+            return self._resolve(path, node)
+        return resolve
+
+    # --- Finding classes ---
+
+    def _find(
+            self, path: str, name: str) -> tuple[str, ast.ClassDef] | None:
+        cls = self._classes.get(path, {}).get(name)
+        return (path, cls) if cls is not None else None
+
+    def _resolve(
+            self, path: str, node: ast.expr) -> dict[str, Any] | None:
+        if not isinstance(node, ast.Name):
+            return None
+        located = self._find(path, node.id)
+        if located is None:
+            return None
+        return self._schema(*located)
+
+    # --- Kinds ---
+
+    def _kind(
+            self, path: str, cls: ast.ClassDef,
+            _seen: frozenset[tuple[str, str]] = frozenset()) -> str | None:
+        key = (path, cls.name)
+        if key in _seen:
+            return None
+        for decorator in cls.decorator_list:
+            if _last_name(decorator) == 'dataclass':
+                return 'dataclass'
+        for base in cls.bases:
+            name = _last_name(base)
+            if name is None:
+                continue
+            if name in _ENUM_BASES:
+                return 'enum'
+            if name == 'TypedDict':
+                return 'typeddict'
+            if name == 'NamedTuple':
+                return 'namedtuple'
+            if name == 'BaseModel':
+                return 'pydantic'
+            if isinstance(base, ast.Name):
+                parent = self._find(path, base.id)
+                if parent is not None:
+                    kind = self._kind(*parent, _seen | {key})
+                    if kind is not None:
+                        return kind
+        return None
+
+    # --- Schemas ---
+
+    def _schema(
+            self, path: str, cls: ast.ClassDef) -> dict[str, Any] | None:
+        key = (path, cls.name)
+        kind = self._kind(path, cls)
+        if kind is None:
+            return None
+        if key in self._active or len(self._active) >= _MAX_DEPTH:
+            self.notes.append(
+                f'{cls.name} is nested too deeply or contains itself, so '
+                'it is described as a plain object there')
+            return {'type': 'object'}
+        self._active.append(key)
+        try:
+            with typehints.use_resolver(self.resolver_for(path)):
+                if kind == 'enum':
+                    return self._enum(cls)
+                return self._object(path, cls, kind)
+        finally:
+            self._active.pop()
+
+    def _enum(self, cls: ast.ClassDef) -> dict[str, Any]:
+        values: list[Any] = []
+        for node in cls.body:
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            if not isinstance(target, ast.Name) or target.id.startswith('_'):
+                continue
+            found, value = typehints.literal_default(node.value)
+            if not found:
+                raise typehints.UnsupportedTypeError(
+                    f'{cls.name}: the value of {target.id} is not a plain '
+                    'literal')
+            values.append(value)
+        if not values:
+            raise typehints.UnsupportedTypeError(f'{cls.name}: no values')
+        return {'enum': values}
+
+    def _fields(
+            self, path: str, cls: ast.ClassDef,
+            _seen: frozenset[tuple[str, str]] = frozenset(),
+    ) -> list[tuple[str, ast.expr, ast.expr | None, str]]:
+        """Lists (name, annotation, value, file) of a class and its bases."""
+        key = (path, cls.name)
+        if key in _seen:
+            return []
+        out: list[tuple[str, ast.expr, ast.expr | None, str]] = []
+        for base in cls.bases:
+            if isinstance(base, ast.Name):
+                parent = self._find(path, base.id)
+                if parent is not None:
+                    out.extend(self._fields(*parent, _seen | {key}))
+        for node in cls.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(
+                    node.target, ast.Name):
+                out.append((node.target.id, node.annotation, node.value, path))
+        return out
+
+    def _object(
+            self, path: str, cls: ast.ClassDef, kind: str) -> dict[str, Any]:
+        fields = self._fields(path, cls)
+        if len(fields) > _MAX_FIELDS:
+            raise typehints.UnsupportedTypeError(
+                f'{cls.name}: more than {_MAX_FIELDS} fields')
+        total = True
+        for keyword in cls.keywords:
+            if keyword.arg == 'total' and isinstance(
+                    keyword.value, ast.Constant):
+                total = bool(keyword.value.value)
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for name, annotation, value, field_path in fields:
+            if kind == 'pydantic' and name.startswith('_'):
+                continue
+            if _last_name(annotation) == 'ClassVar':
+                continue
+            is_required_hint: bool | None = None
+            wrapper = _last_name(annotation)
+            if kind == 'typeddict' and wrapper in ('Required', 'NotRequired'):
+                is_required_hint = wrapper == 'Required'
+                if isinstance(annotation, ast.Subscript):
+                    annotation = annotation.slice
+            read = self._read_value(value)
+            try:
+                with typehints.use_resolver(self.resolver_for(field_path)):
+                    schema = typehints.to_json_schema(annotation)
+            except typehints.UnsupportedTypeError as e:
+                raise typehints.UnsupportedTypeError(
+                    f'{cls.name}.{name}: {e}') from e
+            if read.has_default and read.default is None and not any(
+                    o.get('type') == 'null'
+                    for o in schema.get('anyOf', [schema])):
+                schema = {'anyOf': [schema, {'type': 'null'}]}
+            if read.has_default:
+                schema = {**schema, 'default': read.default}
+            if read.description:
+                schema = {**schema, 'description': read.description}
+            key = read.alias if kind == 'pydantic' and read.alias else name
+            properties[key] = schema
+            if kind == 'typeddict':
+                needed = total if is_required_hint is None else (
+                    is_required_hint)
+            else:
+                needed = read.required
+            if needed:
+                required.append(key)
+        result: dict[str, Any] = {'type': 'object', 'properties': properties}
+        doc = _first_paragraph(cls)
+        if doc:
+            result['description'] = doc
+        if required:
+            result['required'] = required
+        return result
+
+    @staticmethod
+    def _read_value(value: ast.expr | None) -> _Value:
+        """Reads a field's right-hand side (a literal or a field call)."""
+        if value is None:
+            return _Value(required=True)
+        if isinstance(value, ast.Call) and _last_name(value.func) in (
+                _FIELD_CALLS):
+            default: ast.expr | None = None
+            factory = False
+            read = _Value(required=True)
+            if value.args:
+                first = value.args[0]
+                if isinstance(first, ast.Constant) and (
+                        first.value is Ellipsis):
+                    default = None
+                else:
+                    default = first
+            for keyword in value.keywords:
+                if keyword.arg == 'default':
+                    if isinstance(keyword.value, ast.Constant) and (
+                            keyword.value.value is Ellipsis):
+                        default = None
+                    else:
+                        default = keyword.value
+                elif keyword.arg in ('default_factory', 'factory'):
+                    factory = True
+                elif keyword.arg == 'description' and isinstance(
+                        keyword.value, ast.Constant) and isinstance(
+                        keyword.value.value, str):
+                    read.description = ' '.join(
+                        keyword.value.value.split())[:_MAX_DOC]
+                elif keyword.arg == 'alias' and isinstance(
+                        keyword.value, ast.Constant) and isinstance(
+                        keyword.value.value, str):
+                    read.alias = keyword.value.value
+            if default is not None:
+                read.required = False
+                found, literal = typehints.literal_default(default)
+                if found:
+                    read.has_default = True
+                    read.default = literal
+            elif factory:
+                read.required = False
+            return read
+        found, literal = typehints.literal_default(value)
+        return _Value(
+            required=False, default=literal if found else None,
+            has_default=found)

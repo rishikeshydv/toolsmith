@@ -7,8 +7,12 @@ happens to be called `List` would be misread, which is an accepted limit.
 """
 
 import ast
+import contextlib
+import contextvars
 import math
 import re
+from collections.abc import Callable
+from collections.abc import Iterator
 from typing import Any
 
 _SCALARS: dict[str, dict[str, Any]] = {
@@ -32,6 +36,30 @@ _SEQUENCES = frozenset({
 })
 _MAPPINGS = frozenset({'dict', 'Dict', 'Mapping', 'MutableMapping'})
 _NULL: dict[str, Any] = {'type': 'null'}
+
+
+# Turns a class name used as a type hint into a JSON Schema, or None if the
+# name is not a class that can be read. Set per file while a file is read.
+Resolver = Callable[[ast.expr], dict[str, Any] | None]
+_RESOLVER: contextvars.ContextVar[Resolver | None] = contextvars.ContextVar(
+    'typehints_resolver', default=None)
+
+
+@contextlib.contextmanager
+def use_resolver(resolver: Resolver | None) -> Iterator[None]:
+    """Makes class names resolvable while type hints are converted.
+
+    Args:
+        resolver: Reads a class name used as a type hint, or None for none.
+
+    Yields:
+        Nothing; the previous resolver is restored on exit.
+    """
+    token = _RESOLVER.set(resolver)
+    try:
+        yield
+    finally:
+        _RESOLVER.reset(token)
 
 
 _MAX_SAFE_INT = 2 ** 53
@@ -160,6 +188,11 @@ def to_json_schema(
             return {'type': 'array'}
         if name in _MAPPINGS:
             return {'type': 'object'}
+        resolver = _RESOLVER.get()
+        if resolver is not None:
+            resolved = resolver(node)
+            if resolved is not None:
+                return resolved
         raise UnsupportedTypeError(ast.unparse(node))
 
     if isinstance(node, ast.Subscript) and name is None:
