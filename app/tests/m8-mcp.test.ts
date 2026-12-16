@@ -1,4 +1,16 @@
+import Anthropic from "@anthropic-ai/sdk";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { createFakeAnthropic } from "../../scripts/fake-anthropic.mjs";
+import { sendChatMessage } from "../src/server/chat/service";
+import {
+  callForGateway,
+  resolveForGateway,
+} from "../src/server/internal-gateway";
+import {
+  createAccessKey,
+  publishServer,
+  rollbackServer,
+} from "../src/server/publish-service";
 import { AppError } from "../src/server/errors";
 import { callTool } from "../src/server/execution/call";
 import { importFromUpstream, previewUpstream } from "../src/server/mcp-service";
@@ -873,4 +885,192 @@ describe("M8-T4 choosing which tools come in", () => {
       await many.close();
     }
   }, 180_000);
+});
+
+describe("M8-T5 the published endpoint and Try Chat", () => {
+  const TOKEN = "tok_gatewaycheck0123456789ABCDEFG";
+
+  /** The gateway path reaches a local stand-in only where private addresses are allowed. */
+  beforeAll(() => {
+    process.env["ALLOW_PRIVATE_UPSTREAMS"] = "1";
+  });
+  afterAll(() => {
+    delete process.env["ALLOW_PRIVATE_UPSTREAMS"];
+  });
+
+  async function publishedServer(label: string, url: string, secret?: string) {
+    const c = await newServer(label);
+    if (secret) {
+      await createSecret(env.db, c.caller, c.workspaceId, {
+        name: "upstream",
+        secret: { type: "bearer", token: secret },
+      });
+    }
+    await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url, ...(secret ? { secret: "upstream" } : {}) },
+      local,
+    );
+    await publishServer(env.db, c.caller, c.server.id);
+    const key = (
+      await createAccessKey(env.db, c.caller, c.server.id, { name: "k" })
+    ).key;
+    return { ...c, key };
+  }
+
+  test("test_M8_T5_a_published_server_lists_and_calls_mcp_tools_through_the_gateway_path", async () => {
+    const guarded = await startMcpUpstream({
+      tools: SAMPLE_TOOLS,
+      call: (name, args, headers) => ({
+        content: [
+          {
+            type: "text",
+            text: `${name} ${JSON.stringify(args)} auth=${headers["authorization"]}`,
+          },
+        ],
+      }),
+    });
+    try {
+      const s = await publishedServer("m8-t5-a", guarded.url, TOKEN);
+      const listing = await resolveForGateway(env.db, {
+        serverId: s.server.id,
+        accessKey: s.key,
+      });
+      expect(listing.tools.map((t) => t.name)).toEqual(["add", "echo"]);
+      expect(listing.tools[0]!.inputSchema).toEqual(
+        SAMPLE_TOOLS[0]!.inputSchema,
+      );
+      const answer = await callForGateway(env.db, {
+        serverId: s.server.id,
+        accessKey: s.key,
+        tool: "add",
+        arguments: { a: 4, b: 5 },
+      });
+      expect(answer.isError).toBe(false);
+      expect(answer.text).toContain('add {"a":4,"b":5}');
+      // The credential reached the upstream, and not the agent.
+      expect(guarded.seen.at(-1)!.headers["authorization"]).toBe(
+        `Bearer ${TOKEN}`,
+      );
+      expect(answer.text).not.toContain(TOKEN);
+      expect(JSON.stringify(listing)).not.toContain(TOKEN);
+    } finally {
+      await guarded.close();
+    }
+  });
+
+  test("test_M8_T5_the_gateway_passes_the_upstreams_error_and_bad_arguments_to_the_agent", async () => {
+    const failing = await startMcpUpstream({
+      tools: SAMPLE_TOOLS,
+      call: () => ({
+        content: [{ type: "text", text: "the quota is used up" }],
+        isError: true,
+      }),
+    });
+    try {
+      const s = await publishedServer("m8-t5-b", failing.url);
+      const upstreamError = await callForGateway(env.db, {
+        serverId: s.server.id,
+        accessKey: s.key,
+        tool: "echo",
+        arguments: { message: "x" },
+      });
+      expect(upstreamError).toEqual({
+        isError: true,
+        text: "the quota is used up",
+      });
+      const bad = await callForGateway(env.db, {
+        serverId: s.server.id,
+        accessKey: s.key,
+        tool: "add",
+        arguments: { a: 1 },
+      });
+      expect(bad.isError).toBe(true);
+    } finally {
+      await failing.close();
+    }
+  });
+
+  test("test_M8_T5_rollback_serves_the_earlier_version_of_an_mcp_server", async () => {
+    const c = await newServer("m8-t5-c");
+    await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, tools: ["echo"] },
+      local,
+    );
+    await publishServer(env.db, c.caller, c.server.id);
+    await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, tools: ["add"] },
+      local,
+    );
+    await publishServer(env.db, c.caller, c.server.id);
+    const key = (
+      await createAccessKey(env.db, c.caller, c.server.id, { name: "k" })
+    ).key;
+    const now = await resolveForGateway(env.db, {
+      serverId: c.server.id,
+      accessKey: key,
+    });
+    expect(now.tools.map((t) => t.name)).toEqual(["echo", "add"]);
+    await rollbackServer(env.db, c.caller, c.server.id, { version: 1 });
+    const before = await resolveForGateway(env.db, {
+      serverId: c.server.id,
+      accessKey: key,
+    });
+    expect(before.tools.map((t) => t.name)).toEqual(["echo"]);
+  });
+
+  test("test_M8_T5_try_chat_calls_an_mcp_tool_and_the_trace_shows_the_call", async () => {
+    const fake = createFakeAnthropic();
+    await new Promise<void>((r) => fake.server.listen(0, "127.0.0.1", r));
+    const client = new Anthropic({
+      apiKey: "test-key-not-real",
+      baseURL: `http://127.0.0.1:${(fake.server.address() as { port: number }).port}`,
+      maxRetries: 0,
+    });
+    try {
+      const c = await newServer("m8-t5-d");
+      await createSecret(env.db, c.caller, c.workspaceId, {
+        name: "upstream",
+        secret: { type: "bearer", token: TOKEN },
+      });
+      const guarded = await startMcpUpstream({ tools: SAMPLE_TOOLS });
+      try {
+        await importFromUpstream(
+          env.db,
+          c.caller,
+          c.server.id,
+          { url: guarded.url, secret: "upstream" },
+          local,
+        );
+        const reply = await sendChatMessage(
+          env.db,
+          c.caller,
+          c.server.id,
+          { model: "claude-haiku-5-5", message: 'CALL add {"a":2,"b":3}' },
+          { client, callOptions: local },
+        );
+        const entry = reply.trace[0]!;
+        expect(entry.kind).toBe("mcp");
+        expect(entry.tool).toBe("add");
+        expect(entry.ok).toBe(true);
+        expect(entry.input).toEqual({ a: 2, b: 3 });
+        expect(entry.request!.method).toBe("MCP");
+        expect(entry.request!.headers["authorization"]).toBe("[redacted]");
+        expect(entry.response!.body).toBe('called add {"a":2,"b":3}');
+        expect(JSON.stringify(reply)).not.toContain(TOKEN);
+      } finally {
+        await guarded.close();
+      }
+    } finally {
+      fake.server.close();
+    }
+  });
 });
