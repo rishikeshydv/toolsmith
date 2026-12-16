@@ -3,7 +3,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 
 /** A stand-in MCP server over Streamable HTTP, for tests (stateless, JSON replies). */
@@ -56,6 +58,15 @@ export async function startMcpUpstream(options: McpUpstreamOptions) {
           args,
           req.headers,
         )) as never;
+      }
+      // A real server answers an unknown tool with a protocol error.
+      const offered =
+        typeof options.tools === "function" ? options.tools() : options.tools;
+      if (!offered.some((t) => t.name === request.params.name)) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Tool ${request.params.name} not found`,
+        );
       }
       return {
         content: [

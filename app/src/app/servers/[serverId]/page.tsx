@@ -8,6 +8,7 @@ import { ToolEditor } from "@/components/tool-editor";
 import { lintTool } from "@/shared/tool-lint";
 import { trpc } from "@/lib/trpc";
 import { ImportPanel } from "./import-panel";
+import { UpstreamRefresh } from "./upstream-refresh";
 
 const DRAG_TYPE = "application/x-toolsmith-tool";
 
@@ -109,7 +110,9 @@ export default function ServerPage() {
               if (id) copyFromLibrary(id);
             }}
           >
-            {(tools.data ?? []).some((t) => t.suggestion) && (
+            {(tools.data ?? []).some(
+              (t) => t.suggestion || t.pendingUpdate,
+            ) && (
               <div className="card">
                 <p>
                   Suggested tools wait for your decision and cannot be published
@@ -170,10 +173,34 @@ export default function ServerPage() {
                     </span>
                   )}
                   <div className="muted">{t.definition.description}</div>
+                  {t.pendingUpdate && (
+                    <div className="muted">
+                      The upstream changed this tool. Proposed description:{" "}
+                      {t.pendingUpdate.definition.description}
+                    </div>
+                  )}
                   {t.suggestion?.note && (
                     <div className="muted">Risk note: {t.suggestion.note}</div>
                   )}
                   <div className="row">
+                    {t.pendingUpdate && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => accept.mutate({ toolId: t.id })}
+                          aria-label={`Accept the update to ${t.definition.name}`}
+                        >
+                          Accept update
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => reject.mutate({ toolId: t.id })}
+                          aria-label={`Reject the update to ${t.definition.name}`}
+                        >
+                          Reject update
+                        </button>
+                      </>
+                    )}
                     {t.suggestion && (
                       <>
                         <button
@@ -321,6 +348,19 @@ export default function ServerPage() {
         </>
       )}
 
+      <UpstreamRefresh
+        serverId={serverId}
+        urls={[
+          ...new Set(
+            (tools.data ?? []).flatMap((t) =>
+              t.definition.source?.kind === "mcp"
+                ? [t.definition.source.upstreamUrl]
+                : [],
+            ),
+          ),
+        ]}
+        onDone={refresh}
+      />
       <ImportPanel
         serverId={serverId}
         onImported={refresh}

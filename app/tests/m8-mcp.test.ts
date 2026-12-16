@@ -13,9 +13,23 @@ import {
 } from "../src/server/publish-service";
 import { AppError } from "../src/server/errors";
 import { callTool } from "../src/server/execution/call";
-import { importFromUpstream, previewUpstream } from "../src/server/mcp-service";
+import {
+  importFromUpstream,
+  previewUpstream,
+  refreshUpstream,
+} from "../src/server/mcp-service";
+import {
+  acceptAllSuggestions,
+  acceptSuggestion,
+  rejectSuggestion,
+} from "../src/server/suggestions-service";
 import { createSecret } from "../src/server/secrets-service";
-import { createServer, importTools, listTools } from "../src/server/services";
+import {
+  createServer,
+  importTools,
+  listToolVersions,
+  listTools,
+} from "../src/server/services";
 import {
   SAMPLE_TOOLS,
   startMcpUpstream,
@@ -1071,6 +1085,286 @@ describe("M8-T5 the published endpoint and Try Chat", () => {
       }
     } finally {
       fake.server.close();
+    }
+  });
+});
+
+describe("M8-T6 refresh", () => {
+  const tool = (name: string, description: string, extra = {}) => ({
+    name,
+    description,
+    inputSchema: {
+      type: "object",
+      properties: { v: { type: "string" } },
+      ...extra,
+    },
+  });
+
+  /** An upstream whose tool list a test can change. */
+  async function changing() {
+    const state = {
+      tools: [tool("alpha", "Alpha does a."), tool("beta", "Beta does b.")],
+    };
+    const up = await startMcpUpstream({ tools: () => state.tools });
+    return { state, up };
+  }
+
+  async function importedFrom(label: string, url: string) {
+    const c = await newServer(label);
+    await importFromUpstream(env.db, c.caller, c.server.id, { url }, local);
+    return c;
+  }
+
+  const all = (c: Awaited<ReturnType<typeof newServer>>) =>
+    listTools(env.db, c.caller, c.server.id, { includeSuggested: true });
+
+  test("test_M8_T6_nothing_changed_means_nothing_to_decide", async () => {
+    const { up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-a", up.url);
+      const report = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(report).toMatchObject({
+        added: [],
+        changed: [],
+        removed: [],
+        unchanged: 2,
+      });
+      expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_a_new_upstream_tool_arrives_as_a_suggestion", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-b", up.url);
+      state.tools.push(tool("gamma", "Gamma does c."));
+      const report = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(report.added).toEqual(["gamma"]);
+      const gamma = (await all(c)).find((t) => t.definition.name === "gamma")!;
+      expect(gamma.suggestion).not.toBeNull();
+      expect(
+        (await listTools(env.db, c.caller, c.server.id)).map(
+          (t) => t.definition.name,
+        ),
+      ).toEqual(["alpha", "beta"]);
+      const refused = await publishServer(env.db, c.caller, c.server.id).catch(
+        (e: unknown) => e,
+      );
+      expect((refused as AppError).code).toBe("suggestions_pending");
+      await acceptSuggestion(env.db, c.caller, gamma.id);
+      expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_a_changed_tool_waits_beside_the_live_one_and_accepting_makes_a_new_version", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-c", up.url);
+      state.tools[0] = tool("alpha", "Alpha now does a better thing.");
+      const report = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(report.changed).toEqual(["alpha"]);
+      const alpha = (await all(c)).find((t) => t.definition.name === "alpha")!;
+      // The live tool is untouched; the proposal is next to it.
+      expect(alpha.definition.description).toBe("Alpha does a.");
+      expect(alpha.pendingUpdate!.definition.description).toBe(
+        "Alpha now does a better thing.",
+      );
+      expect(alpha.version).toBe(1);
+      const refused = await publishServer(env.db, c.caller, c.server.id).catch(
+        (e: unknown) => e,
+      );
+      expect((refused as AppError).code).toBe("suggestions_pending");
+      // Calls still work on the live definition while the proposal waits.
+      const during = await callTool(
+        env.db,
+        c.caller,
+        alpha.id,
+        { arguments: {} },
+        local,
+      );
+      expect(during.ok).toBe(true);
+
+      await acceptSuggestion(env.db, c.caller, alpha.id);
+      const after = (await all(c)).find((t) => t.definition.name === "alpha")!;
+      expect(after.version).toBe(2);
+      expect(after.definition.description).toBe(
+        "Alpha now does a better thing.",
+      );
+      expect(after.pendingUpdate).toBeNull();
+      const versions = await listToolVersions(env.db, c.caller, alpha.id);
+      expect(versions.map((v) => v.version).sort()).toEqual([1, 2]);
+      expect(
+        versions.find((v) => v.version === 1)!.definition.description,
+      ).toBe("Alpha does a.");
+      expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_a_rejected_change_is_not_proposed_again_until_the_upstream_changes_again", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-d", up.url);
+      state.tools[1] = tool("beta", "Beta v2.");
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const beta = (await all(c)).find((t) => t.definition.name === "beta")!;
+      await rejectSuggestion(env.db, c.caller, beta.id);
+      const cleared = (await all(c)).find((t) => t.definition.name === "beta")!;
+      expect(cleared.pendingUpdate).toBeNull();
+      expect(cleared.definition.description).toBe("Beta does b.");
+      const again = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(again.changed).toEqual([]);
+      state.tools[1] = tool("beta", "Beta v3.");
+      const third = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(third.changed).toEqual(["beta"]);
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_refreshing_twice_proposes_once", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-e", up.url);
+      state.tools.push(tool("delta", "Delta."));
+      state.tools[0] = tool("alpha", "Alpha v2.");
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const second = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(second).toMatchObject({ added: [], changed: [], waiting: 2 });
+      expect(
+        (await all(c)).filter((t) => t.definition.name === "delta"),
+      ).toHaveLength(1);
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_a_tool_the_upstream_dropped_is_reported_and_kept_and_its_call_fails_clearly", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-f", up.url);
+      state.tools = [state.tools[1]!];
+      const report = await refreshUpstream(env.db, c.caller, c.server.id, { url: up.url }, local);
+      expect(report.removed).toEqual(["alpha"]);
+      const alpha = (await listTools(env.db, c.caller, c.server.id)).find((t) => t.definition.name === "alpha")!;
+      expect(alpha).toBeTruthy();
+      // The tool is still on the server; calling it says what the upstream said.
+      const result = await callTool(env.db, c.caller, alpha.id, { arguments: {} }, local);
+      expect(result.ok).toBe(false);
+      expect(result.body).toContain("the upstream reported an error");
+      expect(result.body).toContain("Tool alpha not found");
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_accept_all_takes_new_tools_and_changes_together", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-g", up.url);
+      state.tools.push(tool("gamma", "Gamma."));
+      state.tools[0] = tool("alpha", "Alpha v2.");
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const done = await acceptAllSuggestions(env.db, c.caller, c.server.id);
+      expect(done).toEqual({ accepted: 2, remaining: 0 });
+      const names = await listTools(env.db, c.caller, c.server.id);
+      expect(names.map((t) => t.definition.name).sort()).toEqual([
+        "alpha",
+        "beta",
+        "gamma",
+      ]);
+      expect(
+        names.find((t) => t.definition.name === "alpha")!.definition
+          .description,
+      ).toBe("Alpha v2.");
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_T6_only_a_member_can_refresh_and_a_server_with_nothing_from_the_address_is_refused", async () => {
+    const { up } = await changing();
+    try {
+      const c = await importedFrom("m8-t6-h", up.url);
+      const stranger = await env.signUpWithWorkspace("m8-t6-h-stranger");
+      const denied = await refreshUpstream(
+        env.db,
+        stranger.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      ).catch((e: unknown) => e);
+      expect((denied as AppError).status).toBe(404);
+      const empty = await newServer("m8-t6-h2");
+      const none = await refreshUpstream(
+        env.db,
+        empty.caller,
+        empty.server.id,
+        { url: up.url },
+        local,
+      ).catch((e: unknown) => e);
+      expect((none as AppError).code).toBe("nothing_to_refresh");
+    } finally {
+      await up.close();
     }
   });
 });

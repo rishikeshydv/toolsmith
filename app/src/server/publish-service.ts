@@ -1,6 +1,6 @@
 import { credentialInUrl } from "../shared/tool-definition";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, desc, eq, isNotNull, isNull, lte, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { ToolDefinition } from "../shared/tool-definition";
 import type { Db } from "./db";
 import {
@@ -152,7 +152,10 @@ export async function publishServer(
         and(
           eq(tools.serverId, serverId),
           isNull(tools.removedAt),
-          isNotNull(tools.suggestionState),
+          or(
+            isNotNull(tools.suggestionState),
+            isNotNull(tools.pendingDefinition),
+          ),
         ),
       );
     if (waiting.length > 0) {

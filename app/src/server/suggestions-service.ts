@@ -27,6 +27,7 @@ import {
   importTools,
   loadTool,
   lockServer,
+  updateTool,
   type Caller,
   type SuggestionMarks,
 } from "./services";
@@ -538,7 +539,9 @@ function errorText(e: unknown): string {
 
 async function loadSuggestion(db: Db, caller: Caller, toolId: string) {
   const tool = await loadTool(db, caller, toolId);
-  if (tool.suggestionState !== "suggested" || tool.removedAt) {
+  const waiting =
+    tool.suggestionState === "suggested" || tool.pendingDefinition !== null;
+  if (!waiting || tool.removedAt) {
     throw new AppError(
       409,
       "not_suggested",
@@ -555,6 +558,13 @@ export async function acceptSuggestion(
   toolId: string,
 ): Promise<{ id: string }> {
   const tool = await loadSuggestion(db, caller, toolId);
+  if (tool.suggestionState !== "suggested") {
+    // A change proposed for a live tool becomes its next version.
+    await updateTool(db, caller, toolId, tool.pendingDefinition, {
+      clearPending: true,
+    });
+    return { id: toolId };
+  }
   await db.transaction(async (tx) => {
     await lockServer(tx, tool.serverId);
     const done = await tx
@@ -587,6 +597,32 @@ export async function acceptAllSuggestions(
   serverId: string,
 ): Promise<{ accepted: number; remaining: number }> {
   await getServer(db, caller, serverId);
+  // Changes proposed for live tools are applied first, one new version each.
+  const changed = await db
+    .select({ id: tools.id, pending: tools.pendingDefinition })
+    .from(tools)
+    .where(
+      and(
+        eq(tools.serverId, serverId),
+        isNull(tools.removedAt),
+        isNotNull(tools.pendingDefinition),
+      ),
+    );
+  for (const row of changed) {
+    await updateTool(db, caller, row.id, row.pending, { clearPending: true });
+  }
+  const result = await acceptNewSuggestions(db, serverId);
+  return {
+    accepted: result.accepted + changed.length,
+    remaining: result.remaining,
+  };
+}
+
+/** Accepts the waiting new tools that are not private-function suggestions. */
+async function acceptNewSuggestions(
+  db: Db,
+  serverId: string,
+): Promise<{ accepted: number; remaining: number }> {
   return db.transaction(async (tx) => {
     await lockServer(tx, serverId);
     const done = await tx
@@ -630,6 +666,23 @@ export async function rejectSuggestion(
   toolId: string,
 ): Promise<{ id: string }> {
   const tool = await loadSuggestion(db, caller, toolId);
+  if (tool.suggestionState !== "suggested") {
+    // Throw the proposed change away, and remember it so it is not proposed again.
+    await db.transaction(async (tx) => {
+      await lockServer(tx, tool.serverId);
+      await tx
+        .update(tools)
+        .set({ pendingDefinition: null, pendingKey: null })
+        .where(eq(tools.id, toolId));
+      if (tool.pendingKey) {
+        await tx
+          .insert(rejectedSuggestions)
+          .values({ serverId: tool.serverId, key: tool.pendingKey })
+          .onConflictDoNothing();
+      }
+    });
+    return { id: toolId };
+  }
   await db.transaction(async (tx) => {
     await lockServer(tx, tool.serverId);
     const gone = await tx

@@ -122,6 +122,8 @@ export interface ToolRecord {
   removed: boolean;
   /** Set while a model-suggested tool waits to be accepted; `note` is the risk note, if any. */
   suggestion: { note: string | null } | null;
+  /** A change proposed for this live tool (a refresh from its upstream); it waits to be accepted. */
+  pendingUpdate: { definition: ToolDefinition } | null;
 }
 
 async function readVersion(
@@ -147,6 +149,9 @@ async function readVersion(
       tool.suggestionState === "suggested"
         ? { note: tool.suggestionNote }
         : null,
+    pendingUpdate: tool.pendingDefinition
+      ? { definition: tool.pendingDefinition as ToolDefinition }
+      : null,
   };
 }
 
@@ -245,6 +250,7 @@ async function insertNewTool(
     createdAt: row!.createdAt,
     removed: false,
     suggestion: null,
+    pendingUpdate: null,
   };
 }
 
@@ -273,6 +279,7 @@ export async function updateTool(
   caller: Caller,
   toolId: string,
   input: unknown,
+  options: { clearPending?: boolean } = {},
 ): Promise<ToolRecord> {
   const existing = await loadTool(db, caller, toolId);
   const server = await loadServer(db, caller, existing.serverId);
@@ -288,6 +295,13 @@ export async function updateTool(
       .for("update");
     if (!tool) throw notFound("tool");
     if (tool.removedAt) throw toolIsRemoved();
+    if (options.clearPending && !tool.pendingDefinition) {
+      throw new AppError(
+        409,
+        "not_suggested",
+        "this tool has no proposed change waiting to be accepted",
+      );
+    }
 
     await assertAuthRefExists(tx, server.workspaceId, definition.authRef);
     if (definition.name !== tool.name) {
@@ -317,7 +331,13 @@ export async function updateTool(
       .returning();
     await tx
       .update(tools)
-      .set({ name: definition.name, currentVersion: version })
+      .set({
+        name: definition.name,
+        currentVersion: version,
+        ...(options.clearPending
+          ? { pendingDefinition: null, pendingKey: null }
+          : {}),
+      })
       .where(eq(tools.id, toolId));
     // History counts toward the server's size, so a new version can go over.
     await assertServerWithinLimits(tx, tool.serverId, {
@@ -334,6 +354,10 @@ export async function updateTool(
       suggestion:
         tool.suggestionState === "suggested"
           ? { note: tool.suggestionNote }
+          : null,
+      pendingUpdate:
+        tool.pendingDefinition && !options.clearPending
+          ? { definition: tool.pendingDefinition as ToolDefinition }
           : null,
     };
   });
@@ -926,5 +950,6 @@ export async function listToolVersions(
       tool.suggestionState === "suggested"
         ? { note: tool.suggestionNote }
         : null,
+    pendingUpdate: null,
   }));
 }

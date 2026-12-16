@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import {
   toolDefinitionSchema,
   type ToolDefinition,
 } from "../shared/tool-definition";
 import type { Db } from "./db";
-import { tools } from "./db/schema";
+import { rejectedSuggestions, tools } from "./db/schema";
 import { AppError, clip } from "./errors";
 import { listUpstreamTools } from "./execution/mcp";
 import type { RestOptions } from "./execution/rest";
@@ -13,6 +14,8 @@ import { resolveSecret } from "./secrets-service";
 import {
   getServer,
   importTools,
+  listTools,
+  lockServer,
   MAX_SERVER_TOOLS,
   serverToolRoom,
   type Caller,
@@ -210,4 +213,196 @@ export async function importFromUpstream(
     skipped,
     warnings,
   });
+}
+
+// --- Refresh ---
+
+/** JSON with sorted keys, so two schemas that mean the same compare equal. */
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, v]) => `${JSON.stringify(k)}:${stable(v)}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** The part of a tool an upstream controls: what a change to it would be. */
+const shapeOf = (d: { description: string; inputSchema: unknown }) =>
+  stable({ description: d.description, inputSchema: d.inputSchema });
+
+const keyOf = (
+  name: string,
+  d: { description: string; inputSchema: unknown },
+) =>
+  createHash("sha256")
+    .update(`${name}\0${shapeOf(d)}`)
+    .digest("hex");
+
+export interface RefreshReport {
+  /** New upstream tools, now waiting as suggested tools. */
+  added: string[];
+  /** Stored tools the upstream changed; the change waits beside the live tool. */
+  changed: string[];
+  /** Stored tools the upstream no longer offers. They are kept. */
+  removed: string[];
+  unchanged: number;
+  /** Differences found earlier that still wait for a decision. */
+  waiting: number;
+  skipped: SkippedItem[];
+  warnings: string[];
+}
+
+/**
+ * Compares an upstream's current tools with the ones stored from it. New and
+ * changed tools wait for a decision (as suggested tools, and as a proposed
+ * change beside the live tool); nothing else is touched. A tool the upstream
+ * dropped is reported and kept.
+ */
+export async function refreshUpstream(
+  db: Db,
+  caller: Caller,
+  serverId: string,
+  input: { url: string; secret?: string },
+  options: RestOptions = {},
+): Promise<RefreshReport> {
+  await getServer(db, caller, serverId);
+  const url = typeof input?.url === "string" ? input.url.trim() : "";
+  const stored = (
+    await listTools(db, caller, serverId, { includeSuggested: true })
+  ).filter(
+    (t) =>
+      t.definition.source?.kind === "mcp" &&
+      t.definition.source.upstreamUrl === url,
+  );
+  if (stored.length === 0) {
+    throw new AppError(
+      400,
+      "nothing_to_refresh",
+      "this server has no tools imported from that address",
+    );
+  }
+  // The credential the stored tools use, unless another is named.
+  const authRef = stored.find((t) => t.definition.authRef)?.definition.authRef;
+  const secret =
+    input.secret ?? (authRef ? authRef.slice("secret:".length) : undefined);
+  const { listed, definitions, invalid } = await readUpstream(
+    db,
+    caller,
+    serverId,
+    { url, ...(secret ? { secret } : {}) },
+    options,
+  );
+
+  const byUpstreamName = new Map(
+    stored.map((t) => [
+      (t.definition.source as { upstreamTool: string }).upstreamTool,
+      t,
+    ]),
+  );
+  const rejected = new Set(
+    (
+      await db
+        .select({ key: rejectedSuggestions.key })
+        .from(rejectedSuggestions)
+        .where(eq(rejectedSuggestions.serverId, serverId))
+    ).map((r) => r.key),
+  );
+  const taken = await namesOnServer(db, serverId);
+
+  const report: RefreshReport = {
+    added: [],
+    changed: [],
+    removed: [],
+    unchanged: 0,
+    waiting: 0,
+    skipped: [],
+    warnings: listed.more
+      ? ["the upstream lists more tools than Toolsmith reads at once"]
+      : [],
+  };
+  const fresh: ToolDefinition[] = [];
+  const marks: Record<
+    string,
+    { note: string | null; key: string; kind: string }
+  > = {};
+  const offered = new Set(listed.tools.map((t) => t.name));
+
+  for (const tool of listed.tools) {
+    const definition = definitions.get(tool.name);
+    if (!definition) {
+      report.skipped.push({
+        item: tool.name,
+        reason: invalid.get(tool.name) ?? "the tool is not valid",
+      });
+      continue;
+    }
+    const key = keyOf(definition.name, definition);
+    const existing = byUpstreamName.get(tool.name);
+    if (!existing) {
+      if (taken.has(definition.name)) {
+        report.skipped.push({
+          item: tool.name,
+          reason: "a tool with this name already exists on the server",
+        });
+      } else if (!rejected.has(key)) {
+        fresh.push(definition);
+        marks[definition.name] = { note: null, key, kind: "upstream" };
+      }
+      continue;
+    }
+    if (existing.suggestion) {
+      // A new tool from an earlier refresh that nobody has decided on yet.
+      report.waiting += 1;
+      continue;
+    }
+    if (shapeOf(existing.definition) === shapeOf(definition)) {
+      report.unchanged += 1;
+      continue;
+    }
+    const [row] = await db
+      .select({ pendingKey: tools.pendingKey })
+      .from(tools)
+      .where(eq(tools.id, existing.id));
+    if (row?.pendingKey === key) {
+      report.waiting += 1;
+    } else if (rejected.has(key)) {
+      continue;
+    } else {
+      await db.transaction(async (tx) => {
+        await lockServer(tx, serverId);
+        await tx
+          .update(tools)
+          .set({ pendingDefinition: definition, pendingKey: key })
+          .where(eq(tools.id, existing.id));
+      });
+      report.changed.push(tool.name);
+    }
+  }
+  for (const [name] of byUpstreamName) {
+    if (!offered.has(name)) report.removed.push(name);
+  }
+
+  if (fresh.length > 0) {
+    const room = await serverToolRoom(db, serverId);
+    const take = fresh.slice(0, room);
+    for (const left of fresh.slice(room)) {
+      report.skipped.push({
+        item: left.name,
+        reason: `a server may hold at most ${MAX_SERVER_TOOLS.toLocaleString("en-US")} tools, and this one is full`,
+      });
+    }
+    const saved = await importTools(
+      db,
+      caller,
+      serverId,
+      { definitions: take, skipped: [], warnings: [] },
+      marks,
+    );
+    report.added = saved.created.map((t) => t.name);
+    report.skipped.push(...saved.skipped);
+  }
+  return report;
 }

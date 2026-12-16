@@ -215,6 +215,10 @@ export const tools = pgTable(
     suggestionKey: text("suggestion_key"),
     /** `private` when the suggestion came from a private function, else `unmapped`. */
     suggestionKind: text("suggestion_kind"),
+    /** A change proposed for a live tool (for example by a refresh); it waits to be accepted. */
+    pendingDefinition: jsonb("pending_definition"),
+    /** Hash of the proposed change, so a rejected change is not proposed again. */
+    pendingKey: text("pending_key"),
   },
   // The name rule covers only tools that are not removed, so a name can be reused.
   (t) => [

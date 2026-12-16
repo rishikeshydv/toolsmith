@@ -410,7 +410,17 @@ export async function executeMcp(
   } catch (e) {
     if (e instanceof McpError) {
       // The upstream answered with a protocol error: its words, scrubbed.
-      const message = scrubAndCut(e.message, needles, REDACTED, 4000, false, 0);
+      // The SDK writes "MCP error <code>: " in front of the upstream's words,
+      // sometimes twice; the code is kept out of what an agent reads.
+      const said = e.message.replace(/^(MCP error -?\d+:\s*)+/, "");
+      const message = scrubAndCut(
+        `the upstream reported an error: ${said}`,
+        needles,
+        REDACTED,
+        4000,
+        false,
+        0,
+      );
       return {
         status: 500,
         headers: {},
