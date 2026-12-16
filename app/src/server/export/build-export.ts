@@ -177,6 +177,41 @@ function readme(
     );
   }
   clean.push("");
+  const upstreams = new Map<
+    string,
+    { tools: string[]; secret: string | null }
+  >();
+  for (const d of defs) {
+    if (d.source?.kind !== "mcp") continue;
+    const entry = upstreams.get(d.source.upstreamUrl) ?? {
+      tools: [],
+      secret: null,
+    };
+    entry.tools.push(d.name);
+    if (d.authRef) entry.secret = d.authRef.slice("secret:".length);
+    upstreams.set(d.source.upstreamUrl, entry);
+  }
+  if (upstreams.size > 0) {
+    clean.push(
+      "## Upstream MCP servers",
+      "",
+      "These tools do not run here: each call is forwarded to the MCP server that owns the tool, which must be running and reachable from this machine. Nothing of it is hosted in this project.",
+      "",
+      "| Address | Tools | Credential variables |",
+      "| --- | --- | --- |",
+    );
+    for (const [address, entry] of upstreams) {
+      const variables = entry.secret
+        ? Object.values(config[entry.secret]?.env ?? {})
+            .map((v) => `\`${v}\``)
+            .join(", ") || "not configured"
+        : "none";
+      clean.push(
+        `| \`${address}\` | ${entry.tools.map((t) => `\`${t}\``).join(", ")} | ${variables} |`,
+      );
+    }
+    clean.push("");
+  }
   if (hasPython) {
     clean.push(
       "## About the Python tools",

@@ -28,12 +28,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import Ajv2020 from "ajv/dist/2020.js";
 import { needlesFor, scrubAndCut } from "./scrub.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -282,6 +285,159 @@ async function runRest(def, args) {
   }
 }
 
+// --- Tools that live in an upstream MCP server ---
+
+/** The credential as headers; only header-based secrets fit an MCP upstream. */
+function mcpHeaders(secret) {
+  if (!secret) return {};
+  if (secret.type === "bearer") {
+    return { authorization: `Bearer ${secret.token}` };
+  }
+  if (secret.type === "basic") {
+    return {
+      authorization:
+        "Basic " +
+        Buffer.from(`${secret.username}:${secret.password}`).toString("base64"),
+    };
+  }
+  if (secret.type === "apiKey" && secret.in === "header") {
+    return { [secret.name.toLowerCase()]: secret.value };
+  }
+  throw new Error(
+    "an MCP upstream takes its credential in a header: use a bearer, basic or header API-key secret",
+  );
+}
+
+/** A fetch that never follows a redirect and cuts a reply that is far too long. */
+function mcpFetch(input, init) {
+  const signals = [AbortSignal.timeout(TIMEOUT_MS)];
+  if (init?.signal) signals.push(init.signal);
+  return fetch(input, {
+    ...init,
+    redirect: "manual",
+    signal: AbortSignal.any(signals),
+  }).then((response) => {
+    if (response.status >= 300 && response.status < 400) {
+      throw new Error("the upstream answered with a redirect");
+    }
+    if (!response.body) return response;
+    let size = 0;
+    const capped = response.body.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          size += chunk.length;
+          if (size > 8 * MAX_RESPONSE_BYTES) {
+            controller.error(new Error("the upstream's reply is too large"));
+            return;
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return new Response(capped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  });
+}
+
+async function runMcp(def, args) {
+  const source = def.source;
+  let secret = null;
+  if (def.authRef) {
+    const read = readSecret(def.authRef);
+    if (read.error) return { isError: true, text: read.error };
+    secret = read.secret;
+  }
+  const needles = secret ? needlesFor(secret) : [];
+  let headers;
+  let url;
+  try {
+    headers = mcpHeaders(secret);
+    url = new URL(source.upstreamUrl);
+  } catch (e) {
+    return {
+      isError: true,
+      text:
+        e instanceof TypeError
+          ? "this tool has no valid upstream address"
+          : e.message,
+    };
+  }
+  if (url.username || url.password) {
+    return {
+      isError: true,
+      text: "put credentials in the environment, not in the upstream address",
+    };
+  }
+  const client = new Client({
+    name: String(manifest.name),
+    version: String(manifest.version),
+  });
+  const margin = needles.reduce((m, n) => Math.max(m, n.length * 24), 0) + 16;
+  const cut = (text, limit) =>
+    scrubAndCut(text, needles, REDACTED, limit, false, margin);
+  try {
+    await client.connect(
+      new StreamableHTTPClientTransport(url, {
+        requestInit: { headers },
+        fetch: mcpFetch,
+      }),
+    );
+    const reply = await client.callTool(
+      { name: source.upstreamTool, arguments: args },
+      undefined,
+      { timeout: TIMEOUT_MS },
+    );
+    const parts = [];
+    for (const item of reply.content ?? []) {
+      parts.push(
+        item.type === "text" && typeof item.text === "string"
+          ? item.text
+          : `[${item.type} content omitted]`,
+      );
+    }
+    let text = parts.join("\n");
+    if (!text && reply.structuredContent) {
+      text = JSON.stringify(reply.structuredContent);
+    }
+    const body = cut(text, MAX_RESPONSE_BYTES);
+    return {
+      isError: reply.isError === true,
+      text: `${body.text}${body.truncated ? "\n[output was cut short]" : ""}`,
+    };
+  } catch (e) {
+    if (e instanceof McpError) {
+      const said = String(e.message).replace(/^(MCP error -?\d+:\s*)+/, "");
+      return {
+        isError: true,
+        text: cut(`the upstream reported an error: ${said}`, 4000).text,
+      };
+    }
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") {
+      return {
+        isError: true,
+        text: "the upstream did not answer within 30 seconds",
+      };
+    }
+    if (e?.code === 401 || e?.code === 403) {
+      return {
+        isError: true,
+        text: `the upstream refused the credential (HTTP ${e.code})`,
+      };
+    }
+    const code = e?.cause?.code;
+    // Never include the address or the message: either could carry a credential.
+    return {
+      isError: true,
+      text: `could not reach the upstream${code ? ` (${code})` : ""}`,
+    };
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 // --- Python tools ---
 
 const pythonDir = path.join(root, "python");
@@ -408,9 +564,9 @@ async function callTool(name, args) {
   }
   const problem = validateArguments(def, args);
   if (problem) return { isError: true, text: problem };
-  return def.executionType === "python"
-    ? runPython(def, args)
-    : runRest(def, args);
+  if (def.executionType === "python") return runPython(def, args);
+  if (def.executionType === "mcp") return runMcp(def, args);
+  return runRest(def, args);
 }
 
 function makeServer() {
