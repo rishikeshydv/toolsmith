@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/mascot.png" alt="Toolsmith mascot: a beaver in a teal apron holding a wrench" width="220">
+</p>
+
 # Toolsmith
 
 Build MCP servers faster, then scale with them: import an OpenAPI spec or Python files, shape tools visually, test them with a real model, and publish a live MCP endpoint or export a Node.js project.
