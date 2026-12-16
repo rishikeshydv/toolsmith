@@ -78,6 +78,15 @@ function invalid(message: string): never {
   );
 }
 
+/** Every string in a value, so each is read as written (not as escaped JSON). */
+function stringsIn(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsIn);
+  if (value && typeof value === "object")
+    return Object.values(value).flatMap(stringsIn);
+  return [];
+}
+
 /** Builds the tool from what the model described, checking every part. */
 function buildDefinition(raw: Draft): ToolDefinition {
   const method = raw.method.trim().toLowerCase();
@@ -88,7 +97,7 @@ function buildDefinition(raw: Draft): ToolDefinition {
       "the tool name must start with a letter and use letters, digits, '_' or '-'",
     );
   // Whatever the model wrote is data too: a credential in it is never saved.
-  if (requestHoldsCredential(JSON.stringify(raw)))
+  if (stringsIn(raw).some(requestHoldsCredential))
     invalid("the answer holds something that looks like a credential");
   const description = clean(raw.description, 1024);
   if (!description) invalid("the description is empty");

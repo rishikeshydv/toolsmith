@@ -18,9 +18,9 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | M5 | Publish to a live endpoint | Verified (attempt 1, commit c383a9e; see docs/verification/M5-1.md; gateway hardening of its F1-F3 came after, see docs/DECISIONS.md) |
 | M6 | Export and security score | Verified (attempt 17, commit 5674443; see docs/verification/M6-17.md) with the limits and known differences recorded in docs/DECISIONS.md and docs/security-score.md: server size limits (5,000 files, 20,000 tools, 12 MB definitions, 10 MB files, 20 kept versions), score/export taking about 3 s on a server at the limits, and two intended differences between live calls and exports |
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
-| M7 | Suggested tools (model-assisted import) | Ready for verification (attempt 1; plan: docs/plans/M7.md, handoff: docs/handoff/M7.md) |
-| M8 | MCP upstreams | Ready for verification (attempt 1; plan: docs/plans/M8.md, spec: docs/specs/M8-mcp-upstreams.md, handoff: docs/handoff/M8.md) |
-| M9 | Importer readiness | Ready for verification (attempt 1; plan: docs/plans/M9.md, handoff: docs/handoff/M9.md) |
+| M7 | Suggested tools (model-assisted import) | Verified by an independent verifier (attempt 1, docs/verification/M7-verification-attempt1.md; three minor findings left, see handoff) |
+| M8 | MCP upstreams | Verified by an independent verifier (attempt 3, docs/verification/M8-verification-attempt3.md: D1-D6 pass). Three small credential-guard fixes were made after that verdict (B9, B7, B2) and have tests but no second look. |
+| M9 | Importer readiness | Verified by an independent verifier (attempt 3, docs/verification/M9-verification-attempt3.md: D1 passes as a static, conservative check; D2-D5 pass). The leftovers it listed were fixed after that verdict, with tests but no second look. |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |

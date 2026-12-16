@@ -148,8 +148,8 @@ const SENSITIVE_NAME =
 const STEERING_NAME =
   /^(path|file|filename|filepath|dir|directory|url|uri|host|hostname|endpoint|command|cmd|shell|script|code|expression|sql)$/i;
 
-/** Text that looks like a credential written into a definition or a file. */
-const SECRET_PATTERNS: RegExp[] = [
+/** Token shapes that are a credential wherever they appear. */
+const TOKEN_SHAPES: RegExp[] = [
   /AKIA[0-9A-Z]{16}/,
   /gh[pousr]_[A-Za-z0-9]{30,}/,
   /github_pat_[A-Za-z0-9_]{30,}/,
@@ -159,6 +159,11 @@ const SECRET_PATTERNS: RegExp[] = [
   /AIza[0-9A-Za-z_-]{35}/,
   /-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/,
   /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
+];
+
+/** Looser patterns for source files and definitions (no placeholder check). */
+const SECRET_PATTERNS: RegExp[] = [
+  ...TOKEN_SHAPES,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/,
   /\b(password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*["'][^"'\s]{8,}["']/i,
 ];
@@ -210,7 +215,12 @@ const REQUEST_CREDENTIALS: RegExp[] = [
   // user:password in the address.
   /https?:\/\/[^\s/:@]+:([^\s/@<>{}$]+)@/g,
   // A secret in a JSON body.
-  /"(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)"\s*:\s*"([^"]{4,})"/gi,
+  /["'](?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)["']\s*:\s*["']([^"']{4,})["']/gi,
+  // A YAML or properties line: `api_key: value`.
+  new RegExp(
+    String.raw`^[ \t-]*(?:api[_-]?key|apikey|token|secret|password|access[_-]?token|client[_-]?secret)[ \t]*:[ \t]*${VALUE}{8,})`,
+    "gim",
+  ),
   // password = value, access_token: value.
   new RegExp(
     String.raw`\b(?:password|passwd|pwd|access[_-]?token|aws_secret_access_key|client_secret)\s*[:=]\s*${VALUE}{6,})`,
@@ -218,7 +228,7 @@ const REQUEST_CREDENTIALS: RegExp[] = [
   ),
   // MY_SERVICE_TOKEN=value, as in an exported environment variable.
   new RegExp(
-    String.raw`\b[A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD)\s*=\s*${VALUE}{6,})`,
+    String.raw`\b(?:[A-Z][A-Z0-9_]*_)?(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD)\s*=\s*${VALUE}{6,})`,
     "g",
   ),
   // A .netrc entry.
@@ -226,7 +236,7 @@ const REQUEST_CREDENTIALS: RegExp[] = [
 ];
 
 const PLACEHOLDER =
-  /^(?:your|my[_-]|xxx|\*+$|\.{3}|example|sample|changeme|change[_-]me|replace|insert|redacted|placeholder|token$|key$|secret$|pass(?:word)?$|user(?:name)?$|string$|integer$|number$|boolean$|object$|array$)/i;
+  /^(?:[<{$%[(]|your|my[_-]|xxx|required$|optional$|true$|false$|null$|none$|undefined$|\*+$|\.{3}|example|sample|changeme|change[_-]me|replace|insert|redacted|placeholder|token$|key$|secret$|pass(?:word)?$|user(?:name)?$|string$|integer$|number$|boolean$|object$|array$)/i;
 
 /**
  * True when pasted request text holds something that looks like a credential,
@@ -236,7 +246,7 @@ const PLACEHOLDER =
  * (a bare random string), so the vault stays the place for credentials.
  */
 export const requestHoldsCredential = (text: string): boolean =>
-  containsCredential(text) ||
+  TOKEN_SHAPES.some((p) => p.test(text)) ||
   REQUEST_CREDENTIALS.some((pattern) =>
     [...text.matchAll(pattern)].some(
       (found) => !PLACEHOLDER.test(found[1] ?? ""),

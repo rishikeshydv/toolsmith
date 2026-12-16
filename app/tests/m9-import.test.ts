@@ -141,6 +141,45 @@ describe("M9 the importer's verdicts reach the import report", () => {
     expect(bodies[2]).toMatchObject({ requirements: [] });
   });
 
+  test("test_M9_X5_include_lines_are_not_followed_and_the_report_says_so", async () => {
+    const bodies: { requirements: string[] }[] = [];
+    vi.stubGlobal("fetch", (_url: string | URL, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Promise.resolve(Response.json(fixture));
+    });
+    const analysis = await analyzePython({ files: fixture.files }, "m9-x5a", [
+      "-r base.txt",
+      "numpy==1.26.0",
+      "--requirement=more.txt",
+    ]);
+    expect(bodies[0]!.requirements).toEqual(["numpy==1.26.0"]);
+    const line = analysis.warnings.find((w) => w.includes("(-r)"))!;
+    expect(line).toContain("a requirements file include (-r) was not followed");
+    expect(line).toContain("-r base.txt");
+  });
+
+  test("test_M9_X5_pins_that_do_not_fit_are_reported_not_dropped_silently", async () => {
+    const bodies: { requirements: string[] }[] = [];
+    vi.stubGlobal("fetch", (_url: string | URL, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Promise.resolve(Response.json(fixture));
+    });
+    const pins = Array.from({ length: 130 }, (_, i) => `lib${i}==1.0`);
+    pins[3] = `x${"y".repeat(400)}==1`;
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      "m9-x5b",
+      pins,
+    );
+    expect(bodies[0]!.requirements).toHaveLength(100);
+    expect(bodies[0]!.requirements).not.toContain(pins[3]);
+    const line = analysis.warnings.find((w) => w.includes("not read"))!;
+    // One line over 300 characters, and the 30 lines past the 100th that were
+    // left over after it was dropped (130 - 1 = 129 usable, 29 left out).
+    expect(line).toContain("1 requirement line is longer than 300 characters");
+    expect(line).toContain("29 requirement lines past the first 100");
+  });
+
   test("test_M9_V1_a_long_runnable_list_is_cut_with_a_count", async () => {
     const definitions = Array.from({ length: 300 }, (_, i) => ({
       ...fixture.definitions[0],

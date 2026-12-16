@@ -495,4 +495,44 @@ describe("M8-T9 a REST tool drafted from pasted text", () => {
       );
     }
   });
+
+  test("test_M8_verify3_a_json_credential_in_the_models_answer_is_not_saved", async () => {
+    const c = await newServer("m8-ver3-json");
+    model.answer(() =>
+      answer(
+        draft({
+          description: 'Fetch a pet. Body: {"password":"hunter2hunter2"}',
+        }),
+      ),
+    );
+    const error = await drafted(c).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("draft_invalid");
+  });
+
+  test("test_M8_verify3_symbol_placeholders_are_not_credentials", () => {
+    const ordinary = [
+      `{"password": "<password>"}`,
+      `{"password": "$PASSWORD"}`,
+      `curl -H "Authorization: Bearer YOUR_API_KEY_HERE_PLEASE" https://a.example.com`,
+      `password: required`,
+      `{"token": "{{token}}"}`,
+      `api_key: <your key>`,
+    ];
+    for (const text of ordinary) {
+      expect(requestHoldsCredential(text), text).toBe(false);
+    }
+  });
+
+  test("test_M8_verify3_yaml_single_quoted_json_and_plain_exports_are_caught", () => {
+    const pasted = [
+      `headers:\n  api_key: 9f8e7d6c5b4a3921\n`,
+      `token: 9f8e7d6c5b4a3921abcd`,
+      `{'password': 'hunter2hunter2'}`,
+      `export TOKEN=9f8e7d6c5b4a3921`,
+      `export API_KEY=9f8e7d6c5b4a3921`,
+    ];
+    for (const text of pasted) {
+      expect(requestHoldsCredential(text), text).toBe(true);
+    }
+  });
 });

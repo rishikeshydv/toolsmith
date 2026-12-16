@@ -160,12 +160,59 @@ export async function analyzePython(
   }
 }
 
+/** The importer accepts at most this many pin lines, each at most this long. */
+const MAX_PIN_LINES = 100;
+const MAX_PIN_CHARS = 300;
+/** Pin lines that pull in another file (`-r base.txt`); the app cannot read that file. */
+const INCLUDE_LINE = /^\s*(?:-r|-c|--requirement|--constraint)(?:\s|=|$)/;
+
+/**
+ * Picks the pin lines the importer can take and says in the report which it
+ * left out: includes (`-r`), lines over the length limit, and lines past the
+ * line limit. Nothing is dropped without a note.
+ */
+function prepareRequirements(requirements: string[]): {
+  sent: string[];
+  notes: string[];
+} {
+  const notes: string[] = [];
+  const includes = requirements.filter((r) => INCLUDE_LINE.test(r));
+  const rest = requirements.filter((r) => !INCLUDE_LINE.test(r));
+  const fitting = rest.filter((r) => r.length <= MAX_PIN_CHARS);
+  const tooLong = rest.length - fitting.length;
+  const sent = fitting.slice(0, MAX_PIN_LINES);
+  const pastLimit = fitting.length - sent.length;
+  if (includes.length > 0) {
+    const shown = includes.slice(0, 5).map((r) => r.trim().slice(0, 80));
+    notes.push(
+      `a requirements file include (-r) was not followed, so the libraries in it are not counted as pinned: ${shown.join(", ")}${includes.length > 5 ? `, and ${includes.length - 5} more` : ""}`,
+    );
+  }
+  const skipped: string[] = [];
+  if (tooLong > 0) {
+    skipped.push(
+      `${tooLong} requirement ${tooLong === 1 ? "line is" : "lines are"} longer than ${MAX_PIN_CHARS} characters`,
+    );
+  }
+  if (pastLimit > 0) {
+    skipped.push(
+      `${pastLimit} requirement ${pastLimit === 1 ? "line" : "lines"} past the first ${MAX_PIN_LINES}`,
+    );
+  }
+  if (skipped.length > 0) {
+    notes.push(
+      `some of the server's requirements were not read, so their libraries may show as "must be pinned": ${skipped.join("; ")}`,
+    );
+  }
+  return { sent, notes };
+}
+
 async function analyzePythonNow(
   source: PythonSource,
   requirements: string[],
 ): Promise<ParsedImport> {
-  // The importer accepts at most 100 pins of 300 characters; more is not worth a refusal.
-  requirements = requirements.filter((r) => r.length <= 300).slice(0, 100);
+  const { sent, notes: requirementNotes } = prepareRequirements(requirements);
+  requirements = sent;
   const base = process.env["IMPORTER_URL"] ?? "http://localhost:8081";
   const token = process.env["IMPORTER_TOKEN"];
   const [endpoint, payload] =
@@ -263,6 +310,7 @@ async function analyzePythonNow(
       reason: `and ${n} more skipped items`,
     })),
     warnings: [
+      ...requirementNotes,
       ...(canRun.length > 0
         ? [
             `no missing imports found (not a guarantee that they run: imports inside functions, under try or if, or made with __import__ or importlib are not checked, see the warnings of each tool): ${cap(

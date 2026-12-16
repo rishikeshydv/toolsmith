@@ -79,9 +79,9 @@ def test_M9_W1_an_agent_framework_stays_runtime_bound(library):
 
 
 def test_M9_W1_a_first_party_module_missing_from_the_upload_is_bound():
-    result = run(('pkg/t.py', func('from ..services import s')))
+    result = run(('pkg/t.py', func('from .services import s')))
     [bound] = result.runtime_bound
-    assert "imports '..services', which is not in the upload" in (
+    assert "imports '.services', which is not in the upload" in (
         bound.reasons[0])
 
 

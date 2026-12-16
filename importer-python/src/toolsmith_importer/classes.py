@@ -41,6 +41,8 @@ class _Import:
     guard: str = ''
     # For `import a.b`, the whole dotted module (`module` holds `a`).
     target: str = ''
+    # True for `from module import *` (it binds no single name).
+    star: bool = False
 
     @property
     def guarded(self) -> bool:
@@ -64,6 +66,14 @@ class _Facts:
         default_factory=list)
     # (module as written, the uploaded file that holds it).
     misplaced: list[tuple[str, str]] = dataclasses.field(
+        default_factory=list)
+    # (module as written, the uploaded file that imports it or None): a
+    # relative import that climbs above the top package.
+    beyond: list[tuple[str, str | None]] = dataclasses.field(
+        default_factory=list)
+    # (module as written, the uploaded file that imports it or None): the
+    # project's own package, which the upload does not hold.
+    own: list[tuple[str, str | None]] = dataclasses.field(
         default_factory=list)
 
 
@@ -127,7 +137,14 @@ class SymbolTable:
         # Module path (the file path without `.py` or `/__init__`) -> file.
         self._module_paths: dict[str, str] = {}
         self._segments: set[str] = set()
+        # Folder names of the upload, and those that hold a deeper folder
+        # (a package that holds subpackages, such as `src/app/tools/`).
+        self._folders: set[str] = set()
+        self._parent_folders: set[str] = set()
         for path, tree in modules:
+            folders = path.split('/')[:-1]
+            self._folders.update(folders)
+            self._parent_folders.update(folders[:-1])
             found: dict[str, ast.ClassDef] = {}
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
@@ -137,7 +154,8 @@ class SymbolTable:
             self._import_list[path] = [ref for _, ref in listed]
             # By bound name; the last import of a name is the one that counts
             # for reading classes.
-            self._imports[path] = dict(listed)
+            self._imports[path] = {
+                name: ref for name, ref in listed if not ref.star}
             module_path = path.removesuffix('.py').removesuffix('/__init__')
             if module_path and module_path != '__init__':
                 self._module_paths[module_path] = path
@@ -272,7 +290,11 @@ class SymbolTable:
             node, guard = pending.pop(0)
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
-                    if alias.name != '*':
+                    if alias.name == '*':
+                        found.append(('*', _Import(
+                            node.module or '', node.level, None, guard,
+                            star=True)))
+                    else:
                         found.append((alias.asname or alias.name, _Import(
                             node.module or '', node.level, alias.name,
                             guard)))
@@ -374,6 +396,32 @@ class SymbolTable:
         """
         return self._facts(path).misplaced
 
+    def beyond_top_imports(
+            self, path: str) -> list[tuple[str, str | None]]:
+        """Lists relative imports that climb above the top package.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            Pairs of the module as written (`..b`) and the uploaded helper
+            that imports it (None for the file itself).
+        """
+        return self._facts(path).beyond
+
+    def own_package_imports(
+            self, path: str) -> list[tuple[str, str | None]]:
+        """Lists imports of the project's own package that is not uploaded.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            Pairs of the module as written and the uploaded helper that
+            imports it (None for the file itself).
+        """
+        return self._facts(path).own
+
     def _facts(self, path: str) -> '_Facts':
         """Follows a file's always-running imports through the upload.
 
@@ -394,9 +442,16 @@ class SymbolTable:
                 if ref.guarded:
                     continue
                 if ref.level > 0:
-                    present = self._relative_present(current, ref)
                     written = '.' * ref.level + (
                         ref.module or ref.name or '')
+                    folders = current.count('/')
+                    if folders and ref.level > folders:
+                        # Above the top package: the import system refuses.
+                        entry = (written, where)
+                        if entry not in facts.beyond:
+                            facts.beyond.append(entry)
+                        continue
+                    present = self._relative_present(current, ref)
                     targets = {self._module_file(
                         current, ref.module, ref.level)}
                     if ref.name is not None:
@@ -409,7 +464,12 @@ class SymbolTable:
                     if kind == _LIBRARY:
                         root = module.split('.')[0]
                         if root and root not in sys.stdlib_module_names:
-                            facts.libraries.add(root)
+                            if self._is_own_package(root, module):
+                                entry = (module, where)
+                                if entry not in facts.own:
+                                    facts.own.append(entry)
+                            else:
+                                facts.libraries.add(root)
                         continue
                     if kind == _NESTED:
                         entry = (module, found or '')
@@ -430,6 +490,18 @@ class SymbolTable:
         self._facts_cache[path] = facts
         return facts
 
+    def _is_own_package(self, root: str, module: str) -> bool:
+        """Tells whether a missing module looks like the project's own.
+
+        A name is the project's own when the upload has a folder of that name
+        and the import goes into it (`pkg.c`, where `pkg/` is uploaded), or
+        when that folder holds further folders (`src/my_agent/tools/`). A
+        folder that only shares a library's name (`tools/yaml/x.py`) is not.
+        """
+        if root not in self._folders:
+            return False
+        return '.' in module or root in self._parent_folders
+
     def _absolute_kind(
             self, importer: str, ref: _Import) -> tuple[str, str | None]:
         """Tells what an absolute import points at, as the sandbox sees it.
@@ -449,7 +521,7 @@ class SymbolTable:
             return _LOCAL, None
         # A folder without `__init__` is a namespace package. A bare
         # `import name` of one stays a library (the pinned package wins).
-        if (ref.name is not None or '.' in module) and any(
+        if (ref.name is not None or ref.star or '.' in module) and any(
                 p.startswith(wanted + '/') for p in paths):
             return _LOCAL, None
         for path in paths.values():
@@ -815,6 +887,9 @@ class SymbolTable:
                 else:
                     default = first
             for keyword in value.keywords:
+                if keyword.arg is None:
+                    raise typehints.UnsupportedTypeError(
+                        'a field built with ** arguments cannot be read')
                 if keyword.arg == 'default':
                     if isinstance(keyword.value, ast.Constant) and (
                             keyword.value.value is Ellipsis):

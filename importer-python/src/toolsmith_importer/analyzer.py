@@ -456,6 +456,16 @@ def _runtime_reasons(
         inside = f" (in '{where}')" if where else ''
         reasons.append(
             f"imports '{module}'{inside}, which is not in the upload")
+    for module, where in table.beyond_top_imports(path):
+        inside = f" (in '{where}')" if where else ''
+        reasons.append(
+            f"imports '{module}'{inside}: attempted relative import beyond "
+            'top-level package')
+    for module, where in table.own_package_imports(path):
+        inside = f" (in '{where}')" if where else ''
+        reasons.append(
+            f"imports '{module}'{inside}, a module of your own project that "
+            'is not in the upload')
     reasons.extend(
         f"imports '{module}', which the upload keeps in '{file}', but the "
         'sandbox finds modules only at the top of the upload; import the '
