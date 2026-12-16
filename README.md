@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/mascot.png" alt="Toolsmith mascot: a smiling border collie holding a checklist" width="200">
+  <img src="docs/assets/mascot.png" alt="Toolsmith mascot: a beaver in a teal apron holding a wrench" width="220">
 </p>
 
 # Toolsmith
