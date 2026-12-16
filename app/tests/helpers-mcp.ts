@@ -1,0 +1,113 @@
+import http from "node:http";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+
+/** A stand-in MCP server over Streamable HTTP, for tests (stateless, JSON replies). */
+
+export interface UpstreamTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface UpstreamReply {
+  content: { type: string; text?: string }[];
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+}
+
+export interface McpUpstreamOptions {
+  /** What `tools/list` answers. A function lets a test change it between calls. */
+  tools: UpstreamTool[] | (() => UpstreamTool[]);
+  /** What `tools/call` answers; by default a line that echoes the call. */
+  call?: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => UpstreamReply | Promise<UpstreamReply>;
+}
+
+export async function startMcpUpstream(options: McpUpstreamOptions) {
+  /** Every request the stand-in received: headers and the JSON-RPC body. */
+  const seen: { headers: http.IncomingHttpHeaders; body: unknown }[] = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const parsed = raw ? JSON.parse(raw) : undefined;
+    seen.push({ headers: req.headers, body: parsed });
+    const mcp = new Server(
+      { name: "stand-in", version: "1.0.0" },
+      { capabilities: { tools: {} } },
+    );
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools:
+        typeof options.tools === "function" ? options.tools() : options.tools,
+    }));
+    mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
+      const args = (request.params.arguments ?? {}) as Record<string, unknown>;
+      if (options.call) {
+        return (await options.call(request.params.name, args)) as never;
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `called ${request.params.name} ${JSON.stringify(args)}`,
+          },
+        ],
+      };
+    });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    res.on("close", () => {
+      void transport.close();
+      void mcp.close();
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res, parsed);
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    seen,
+    /** The JSON-RPC methods received, in order. */
+    methods: () =>
+      seen.map((s) => (s.body as { method?: string } | undefined)?.method),
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** Two small tools most tests use. */
+export const SAMPLE_TOOLS: UpstreamTool[] = [
+  {
+    name: "add",
+    description: "Adds two numbers.",
+    inputSchema: {
+      type: "object",
+      properties: { a: { type: "number" }, b: { type: "number" } },
+      required: ["a", "b"],
+    },
+  },
+  {
+    name: "echo",
+    description: "Echoes a message.",
+    inputSchema: {
+      type: "object",
+      properties: { message: { type: "string" } },
+      required: ["message"],
+    },
+  },
+];

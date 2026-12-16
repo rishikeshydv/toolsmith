@@ -38,7 +38,7 @@ export interface InputRow {
 export interface ToolForm {
   name: string;
   description: string;
-  executionType: "rest" | "python";
+  executionType: "rest" | "python" | "mcp";
   /** `secret:<name>` or null. */
   authRef: string | null;
   method: Method;

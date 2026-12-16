@@ -9,9 +9,9 @@ import { scrubAndCut, scrubText } from "../scrub";
 import { scrubNeedles, type SecretPayload } from "../vault";
 import { validateInWorker } from "./validation-worker";
 
-const TIMEOUT_MS = 30_000;
-const MAX_RESPONSE_BYTES = 1024 * 1024;
-const REDACTED = "[redacted]";
+export const TIMEOUT_MS = 30_000;
+export const MAX_RESPONSE_BYTES = 1024 * 1024;
+export const REDACTED = "[redacted]";
 
 export interface RestResult {
   status: number;
@@ -69,7 +69,7 @@ for (const [net6, bits] of [
   blocked.addSubnet(net6, bits, "ipv6");
 }
 
-function isBlockedAddress(address: string): boolean {
+export function isBlockedAddress(address: string): boolean {
   const family = net.isIP(address);
   if (family === 0) return true; // not an address: refuse
   if (family === 6) {
@@ -81,7 +81,7 @@ function isBlockedAddress(address: string): boolean {
   return blocked.check(address, "ipv4");
 }
 
-const blockedError = () =>
+export const blockedError = () =>
   new AppError(
     400,
     "blocked_address",
@@ -92,7 +92,7 @@ const blockedError = () =>
  * Checks every address when the connection is made, so an attacker cannot
  * pass a name check and then switch the name to an internal address.
  */
-function makeAgent(allowPrivate: boolean) {
+export function makeAgent(allowPrivate: boolean) {
   // Set when the address check refuses a connection. A flag is more reliable
   // than reading the error afterwards, because Node wraps connect errors
   // differently when a name has several addresses.

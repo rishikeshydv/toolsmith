@@ -12,6 +12,7 @@ import {
   type ToolRecord,
 } from "../services";
 import { executePython, type PythonFile } from "./python";
+import { executeMcp } from "./mcp";
 import { executeRest, type RestOptions } from "./rest";
 
 const MAX_ARGUMENT_DEPTH = 500;
@@ -24,7 +25,7 @@ const inputSchema = z.object({
 export interface CallResult {
   tool: string;
   version: number;
-  kind: "rest" | "python";
+  kind: "rest" | "python" | "mcp";
   /** True if the call succeeded: an HTTP status below 400, or the function returned. */
   ok: boolean;
   durationMs: number;
@@ -115,6 +116,25 @@ export async function runDefinition(
   const secret = def.authRef
     ? await resolveSecret(db, await target.workspaceId(), def.authRef)
     : null;
+  if (def.executionType === "mcp") {
+    const result = await executeMcp(def, args, secret, {
+      ...options,
+      owner: target.owner,
+    });
+    return {
+      ...base,
+      kind: "mcp",
+      ok: !result.isError,
+      durationMs: result.durationMs,
+      status: result.status,
+      method: result.method,
+      requestUrl: result.requestUrl,
+      headers: result.headers,
+      body: result.body,
+      truncated: result.truncated,
+      request: { headers: result.requestHeaders, body: result.requestBody },
+    };
+  }
   const result = await executeRest(def, args, secret, {
     ...options,
     owner: target.owner,

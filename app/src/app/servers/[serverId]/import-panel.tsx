@@ -3,7 +3,7 @@
 import { useState, type ChangeEvent } from "react";
 import type { ImportReport } from "@/server/importers/report";
 
-type Kind = "openapi" | "python" | "python-repo";
+type Kind = "openapi" | "python" | "python-repo" | "mcp";
 
 interface ApiError {
   message: string;
@@ -35,6 +35,7 @@ export function ImportPanel({
   );
   const [repoUrl, setRepoUrl] = useState("");
   const [repoPath, setRepoPath] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
@@ -63,7 +64,9 @@ export function ImportPanel({
           ? { content: spec }
           : kind === "python"
             ? { files: pyFiles }
-            : { url: repoUrl, path: repoPath };
+            : kind === "mcp"
+              ? { url: mcpUrl }
+              : { url: repoUrl, path: repoPath };
       setReport(await send(serverId, kind, body));
       onImported();
     } catch (e) {
@@ -87,6 +90,7 @@ export function ImportPanel({
         <option value="openapi">OpenAPI spec (JSON or YAML)</option>
         <option value="python">Python files</option>
         <option value="python-repo">Public GitHub repository</option>
+        <option value="mcp">MCP server (Streamable HTTP address)</option>
       </select>
 
       {kind === "openapi" && (
@@ -117,6 +121,20 @@ export function ImportPanel({
             value={repoPath}
             onChange={(e) => setRepoPath(e.target.value)}
           />
+        </form>
+      )}
+      {kind === "mcp" && (
+        <form onSubmit={(e) => e.preventDefault()}>
+          <input
+            placeholder="https://host/mcp"
+            value={mcpUrl}
+            onChange={(e) => setMcpUrl(e.target.value)}
+            aria-label="MCP server address"
+          />
+          <p className="muted">
+            Toolsmith lists the server&apos;s tools and imports them all. Calls
+            are forwarded to that server; its code is not hosted here.
+          </p>
         </form>
       )}
       <button onClick={run} disabled={busy}>

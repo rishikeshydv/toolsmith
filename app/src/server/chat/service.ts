@@ -61,7 +61,7 @@ export interface TraceEntry {
   input: unknown;
   ok: boolean;
   durationMs: number;
-  kind: "rest" | "python" | null;
+  kind: "rest" | "python" | "mcp" | null;
   /** REST: the request sent upstream, with credentials removed. */
   request?: {
     method: string;
@@ -108,7 +108,9 @@ export interface ChatOptions {
 /** What the model is told about a tool's outcome. Long output is cut. */
 function modelText(result: CallResult): string {
   let text: string;
-  if (result.kind === "python") {
+  if (result.kind === "mcp") {
+    text = result.ok ? result.body : `Error: ${result.body}`;
+  } else if (result.kind === "python") {
     const printed = result.python?.stdout.trim()
       ? `\n[printed]\n${result.python.stdout.trim()}`
       : "";
@@ -135,7 +137,7 @@ function traceFromResult(
     ok: result.ok,
     durationMs: result.durationMs,
     kind: result.kind,
-    ...(result.kind === "rest"
+    ...(result.kind === "rest" || result.kind === "mcp"
       ? {
           request: {
             method: result.method,

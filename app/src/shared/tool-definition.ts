@@ -3,7 +3,7 @@ import { z } from "zod";
 import { exceedsDepth } from "./depth";
 
 /** Execution types a tool can have. More arrive in later milestones. */
-export const EXECUTION_TYPES = ["rest", "python"] as const;
+export const EXECUTION_TYPES = ["rest", "python", "mcp"] as const;
 
 /**
  * Credentials never live in a tool definition. `authRef` points at an entry
@@ -335,6 +335,13 @@ const sourceSchema = z.discriminatedUnion("kind", [
       .nullable(),
   }),
   z.object({
+    kind: z.literal("mcp"),
+    /** Address of the upstream MCP server (Streamable HTTP). No credentials in it. */
+    upstreamUrl: z.string().min(1).max(2000),
+    /** The upstream's own name for the tool, which is what a call is forwarded as. */
+    upstreamTool: z.string().min(1).max(200),
+  }),
+  z.object({
     kind: z.literal("python"),
     /** Path of the uploaded file inside the server, for example `utils.py`. */
     file: z.string().min(1),
@@ -439,6 +446,27 @@ export const toolDefinitionSchema = z
         message: "the tool definition is larger than 1 MB",
       });
       return;
+    }
+    if (def.executionType === "mcp" && def.source?.kind !== "mcp") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["source"],
+        message:
+          "an mcp tool needs a source with the upstream address and tool",
+      });
+      return;
+    }
+    if (def.source?.kind === "mcp") {
+      const field = credentialInUrl(def.source.upstreamUrl, "");
+      if (field !== null) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["source", "upstreamUrl"],
+          message:
+            "put credentials in the vault, not in the upstream address (no user:password@ and no api_key=value in it)",
+        });
+        return;
+      }
     }
     if (def.source?.kind === "rest" || def.source?.kind === "openapi") {
       const field = credentialInUrl(def.source.serverUrl, def.source.path);
