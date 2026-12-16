@@ -12,6 +12,8 @@ sandbox around the whole process.
 """
 
 import asyncio
+import dataclasses
+import enum
 import importlib.util
 import inspect
 import json
@@ -19,6 +21,8 @@ import os
 import resource
 import sys
 import traceback
+import types
+import typing
 
 _REQUEST = 'request.json'
 _RESULT = 'result.json'
@@ -48,8 +52,28 @@ def _apply_limits(limits: dict[str, int]) -> None:
         _limit('RLIMIT_AS', limits['memory_bytes'])
 
 
+def _json_default(obj: object) -> object:
+    """Turns values that JSON has no form for into plain JSON values.
+
+    Used for what a tool returns: a model, a dataclass or an enum member.
+    Anything else (a set, a date) is still an error, as before.
+    """
+    dump = getattr(obj, 'model_dump', None)
+    if callable(dump) and not isinstance(obj, type):
+        try:
+            return dump(mode='json')
+        except TypeError:
+            return dump()
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    raise TypeError(
+        f'Object of type {type(obj).__name__} is not JSON serializable')
+
+
 def _write(payload: dict[str, object]) -> None:
-    text = json.dumps(payload, allow_nan=False)
+    text = json.dumps(payload, allow_nan=False, default=_json_default)
     with open(_RESULT, 'w', encoding='utf-8') as f:
         f.write(text)
 
@@ -67,9 +91,99 @@ def _failure(error: BaseException, workdir: str) -> dict[str, object]:
     }
 
 
+_MAX_COERCE_DEPTH = 32
+
+
+def _hints(target: object) -> dict[str, object]:
+    """Reads a function's or class's type hints; none if they cannot be."""
+    try:
+        return typing.get_type_hints(target)
+    except Exception:  # noqa: BLE001 - a hint may name anything.
+        return {}
+
+
+def _structured(hint: object) -> bool:
+    return isinstance(hint, type) or typing.get_origin(hint) is not None
+
+
+def _coerce(hint: object, value: object, depth: int = 0) -> object:
+    """Builds the object a type hint asks for from a JSON value.
+
+    A parameter typed with a model, dataclass, NamedTuple, TypedDict or Enum
+    arrives as plain JSON; the function expects the real thing. Values with
+    no structured hint are returned as they are.
+    """
+    if depth > _MAX_COERCE_DEPTH or hint is None or value is None:
+        return value
+    origin = typing.get_origin(hint)
+    args = typing.get_args(hint)
+    if origin is typing.Annotated:
+        return _coerce(args[0], value, depth + 1)
+    if origin is typing.Union or origin is types.UnionType:
+        members = [a for a in args if a is not type(None)]
+        if isinstance(value, (dict, list)):
+            members.sort(key=lambda a: not _structured(a))
+        for member in members:
+            try:
+                return _coerce(member, value, depth + 1)
+            except Exception:  # noqa: BLE001 - try the next member.
+                continue
+        return value
+    if origin in (list, set, frozenset) and isinstance(value, list):
+        items = [_coerce(args[0], v, depth + 1) for v in value] if args else (
+            list(value))
+        return items if origin is list else origin(items)
+    if origin is tuple and isinstance(value, list):
+        if args and len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce(args[0], v, depth + 1) for v in value)
+        if args:
+            pairs = zip(args, value, strict=False)
+            return tuple(_coerce(a, v, depth + 1) for a, v in pairs)
+        return tuple(value)
+    if origin is dict and isinstance(value, dict) and len(args) == 2:
+        return {k: _coerce(args[1], v, depth + 1) for k, v in value.items()}
+    if not isinstance(hint, type):
+        return value
+    return _coerce_class(hint, value, depth)
+
+
+def _coerce_class(hint: type, value: object, depth: int) -> object:
+    if not typing.is_typeddict(hint) and isinstance(value, hint):
+        return value
+    validate = getattr(hint, 'model_validate', None)
+    if callable(validate):
+        return validate(value)
+    parse = getattr(hint, 'parse_obj', None)
+    if callable(parse):
+        return parse(value)
+    if issubclass(hint, enum.Enum):
+        return hint(value)
+    if typing.is_typeddict(hint):
+        if not isinstance(value, dict):
+            raise TypeError(f'expected an object for {hint.__name__}')
+        fields = _hints(hint)
+        return {
+            k: _coerce(fields.get(k), v, depth + 1) for k, v in value.items()}
+    is_tuple = issubclass(hint, tuple) and hasattr(hint, '_fields')
+    if dataclasses.is_dataclass(hint) or is_tuple:
+        fields = _hints(hint)
+        if isinstance(value, list) and is_tuple:
+            return hint(*value)
+        if not isinstance(value, dict):
+            raise TypeError(f'expected an object for {hint.__name__}')
+        return hint(**{
+            k: _coerce(fields.get(k), v, depth + 1)
+            for k, v in value.items()})
+    return value
+
+
 def _call(function: object, arguments: dict[str, object]) -> object:
     """Calls the function, passing positional-only parameters by position."""
     assert callable(function)
+    hints = _hints(function)
+    arguments = {
+        name: _coerce(hints.get(name), value)
+        for name, value in arguments.items()}
     signature = inspect.signature(function)
     positional: list[object] = []
     keywords: dict[str, object] = {}
