@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/mascot.png" alt="Toolsmith mascot: a smiling border collie holding a checklist" width="140">
+</p>
+
 # Security score v1
 
 A 0–100 score and an A–F grade for each server, from the checks of the [SlowMist MCP Security Checklist](https://github.com/slowmist/MCP-Security-Checklist) that can be tested automatically from what a server contains. It is shown on the server page while building (`GET /api/v1/servers/<id>/security-score`) and every lost point names its checklist item, links to its section and says how to fix it.
