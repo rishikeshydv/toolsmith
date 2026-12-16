@@ -3,7 +3,7 @@
 import { useState, type ChangeEvent } from "react";
 import type { ImportReport } from "@/server/importers/report";
 
-type Kind = "openapi" | "python" | "python-repo" | "mcp";
+type Kind = "openapi" | "python" | "python-repo" | "mcp" | "text";
 
 interface ApiError {
   message: string;
@@ -40,6 +40,7 @@ export function ImportPanel({
   const [repoPath, setRepoPath] = useState("");
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpSecret, setMcpSecret] = useState("");
+  const [pasted, setPasted] = useState("");
   const [listing, setListing] = useState<
     | {
         name: string;
@@ -115,13 +116,15 @@ export function ImportPanel({
           ? { content: spec }
           : kind === "python"
             ? { files: pyFiles }
-            : kind === "mcp"
-              ? {
-                  url: mcpUrl,
-                  ...(mcpSecret ? { secret: mcpSecret } : {}),
-                  ...(listing ? { tools: [...ticked] } : {}),
-                }
-              : { url: repoUrl, path: repoPath };
+            : kind === "text"
+              ? { text: pasted }
+              : kind === "mcp"
+                ? {
+                    url: mcpUrl,
+                    ...(mcpSecret ? { secret: mcpSecret } : {}),
+                    ...(listing ? { tools: [...ticked] } : {}),
+                  }
+                : { url: repoUrl, path: repoPath };
       setReport(await send(serverId, kind, body));
       onImported();
     } catch (e) {
@@ -146,6 +149,7 @@ export function ImportPanel({
         <option value="python">Python files</option>
         <option value="python-repo">Public GitHub repository</option>
         <option value="mcp">MCP server (Streamable HTTP address)</option>
+        <option value="text">Describe an endpoint (paste curl or docs)</option>
       </select>
 
       {kind === "openapi" && (
@@ -177,6 +181,22 @@ export function ImportPanel({
             onChange={(e) => setRepoPath(e.target.value)}
           />
         </form>
+      )}
+      {kind === "text" && (
+        <>
+          <textarea
+            placeholder="Paste a curl example or a section of the API documentation"
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+            aria-label="Text describing one endpoint"
+          />
+          <p className="muted">
+            A model drafts one REST tool from the text. It waits as a suggested
+            tool until you accept it. Needs &quot;Suggest tools&quot; turned on
+            for the workspace; text that looks like it holds a credential is
+            never sent.
+          </p>
+        </>
       )}
       {kind === "mcp" && (
         <form onSubmit={(e) => e.preventDefault()}>
@@ -247,7 +267,7 @@ export function ImportPanel({
       )}
       <button onClick={run} disabled={busy}>
         {busy
-          ? "Importing…"
+          ? "Working…"
           : kind === "mcp" && listing
             ? "Import ticked tools"
             : "Import"}

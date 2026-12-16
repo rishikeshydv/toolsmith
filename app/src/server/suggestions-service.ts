@@ -145,7 +145,7 @@ const SYSTEM_PROMPT = [
 ].join("\n");
 
 /** Control characters replaced (see `clip`), whitespace tidied, length cut. */
-function clean(text: string, max: number): string {
+export function clean(text: string, max: number): string {
   return clip(text.replace(/[ \t]+/g, " ").trim(), max);
 }
 
@@ -177,7 +177,7 @@ function promptFor(file: string, candidates: Candidate[]): string {
   return parts.join("\n\n");
 }
 
-function extractJson(text: string): unknown {
+export function extractJson(text: string): unknown {
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end < start) throw new Error("the answer holds no JSON");
@@ -313,7 +313,7 @@ async function mapLimited<T, R>(
   return results;
 }
 
-function modelClient(options: ImportOptions): Anthropic | null {
+export function modelClient(options: ImportOptions): Anthropic | null {
   if (options.client) return options.client;
   return process.env["ANTHROPIC_API_KEY"] ? new Anthropic() : null;
 }
