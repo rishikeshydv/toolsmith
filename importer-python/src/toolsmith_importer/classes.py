@@ -18,6 +18,10 @@ from toolsmith_importer import typehints
 # a class that contains itself, the field is described as a plain object.
 _MAX_DEPTH = 8
 _MAX_FIELDS = 500
+# Fields counted over a whole parameter type, nested classes included. Each
+# reference to a class is expanded in full, so a model of ten classes with ten
+# fields of the next class would otherwise grow without bound.
+_MAX_TOTAL_FIELDS = 5000
 _MAX_DOC = 300
 
 _ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
@@ -102,6 +106,7 @@ class SymbolTable:
                 self._module_paths[module_path] = path
             self._segments.update(module_path.split('/'))
         self._active: list[tuple[str, str]] = []
+        self._fields_left = _MAX_TOTAL_FIELDS
 
     @staticmethod
     def _collect_imports(tree: ast.Module) -> dict[str, _Import]:
@@ -143,6 +148,58 @@ class SymbolTable:
         def resolve(node: ast.expr) -> dict[str, Any] | None:
             return self._resolve(path, node)
         return resolve
+
+    # --- Imports that point at files that were not uploaded ---
+
+    def _module_known(
+            self, importer: str, module: str, level: int) -> bool:
+        """Tells whether the upload holds a file or folder for a module."""
+        paths = self._module_paths
+        if level > 0:
+            directory = importer.split('/')[:-1]
+            if level - 1 > len(directory):
+                return False
+            base = directory[:len(directory) - (level - 1)]
+            wanted = '/'.join(base + (module.split('.') if module else []))
+            if not wanted:
+                return True
+            return wanted in paths or any(
+                p.startswith(wanted + '/') for p in paths)
+        wanted = module.replace('.', '/')
+        return any(('/' + p + '/').find('/' + wanted + '/') >= 0
+                   for p in paths)
+
+    def missing_local_imports(self, path: str) -> list[str]:
+        """Lists imports that point into the upload at a missing file.
+
+        A relative import always points into the upload; an absolute import
+        does when its first name is a folder or file of the upload. Libraries
+        and the standard library are not judged.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            The modules as written, for example `..models`.
+        """
+        missing: list[str] = []
+        for ref in self._imports.get(path, {}).values():
+            if ref.name is None:
+                continue
+            first = ref.module.split('.')[0]
+            if ref.level == 0 and first not in self._segments:
+                continue
+            if ref.module:
+                present = self._module_known(
+                    path, ref.module, ref.level) or self._module_known(
+                    path, f'{ref.module}.{ref.name}', ref.level)
+                written = '.' * ref.level + ref.module
+            else:
+                present = self._module_known(path, ref.name, ref.level)
+                written = '.' * ref.level + ref.name
+            if not present and written not in missing:
+                missing.append(written)
+        return missing
 
     # --- Finding files and classes ---
 
@@ -286,6 +343,8 @@ class SymbolTable:
         kind = self._kind(path, cls)
         if kind is None:
             return None
+        if not self._active:
+            self._fields_left = _MAX_TOTAL_FIELDS
         if key in self._active or len(self._active) >= _MAX_DEPTH:
             self.notes.append(
                 f'{cls.name} is nested too deeply or contains itself, so '
@@ -314,6 +373,9 @@ class SymbolTable:
                     f'{cls.name}: the value of {target.id} is not a plain '
                     'literal')
             values.append(value)
+            if len(values) > _MAX_FIELDS:
+                raise typehints.UnsupportedTypeError(
+                    f'{cls.name}: more than {_MAX_FIELDS} values')
         if not values:
             raise typehints.UnsupportedTypeError(f'{cls.name}: no values')
         return {'enum': values}
@@ -344,6 +406,12 @@ class SymbolTable:
         if len(fields) > _MAX_FIELDS:
             raise typehints.UnsupportedTypeError(
                 f'{cls.name}: more than {_MAX_FIELDS} fields')
+        self._fields_left -= len(fields)
+        if self._fields_left < 0:
+            raise typehints.UnsupportedTypeError(
+                f'{cls.name}: the model is too large (more than '
+                f'{_MAX_TOTAL_FIELDS} fields once nested classes are '
+                'expanded)')
         total = True
         for keyword in cls.keywords:
             if keyword.arg == 'total' and isinstance(

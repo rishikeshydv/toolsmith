@@ -7,6 +7,7 @@ that maps to JSON Schema. Everything else is listed as skipped, with a reason.
 
 import ast
 import dataclasses
+import os
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -44,6 +45,24 @@ class Skipped:
 
     item: str
     reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class RuntimeBound:
+    """A function that cannot run in the sandbox, and why.
+
+    Attributes:
+        item: The function, as `file::function`.
+        reasons: Why it cannot run here, in plain words.
+        input_schema: What its inputs are (the injected ones left out), so
+          the service that does run it can be described.
+        description: The function's description.
+    """
+
+    item: str
+    reasons: list[str]
+    input_schema: dict[str, Any]
+    description: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -104,12 +123,15 @@ class Analysis:
         skipped: Every function that did not become a tool, with a reason.
         warnings: Things worth knowing that did not stop a tool.
         candidates: Skipped functions a model may suggest as tools.
+        runtime_bound: Functions that need their own runtime to run.
     """
 
     definitions: list[dict[str, Any]]
     skipped: list[Skipped]
     warnings: list[str]
     candidates: list[Candidate] = dataclasses.field(default_factory=list)
+    runtime_bound: list[RuntimeBound] = dataclasses.field(
+        default_factory=list)
 
 
 class SourceError(Exception):
@@ -313,6 +335,96 @@ def _describe(
     return description
 
 
+# Types of parameters that the running agent supplies, never the caller. More
+# can be named in IMPORTER_INJECTED_TYPES (comma separated).
+_INJECTED_DEFAULT = frozenset({'ToolContext'})
+
+
+def _injected_types() -> frozenset[str]:
+    extra = os.environ.get('IMPORTER_INJECTED_TYPES', '')
+    names = {n.strip() for n in extra.split(',') if n.strip()}
+    return _INJECTED_DEFAULT | names
+
+
+def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
+    """Names a simple annotation is made of (through `|`, Optional, Union)."""
+    if depth > 6:
+        return []
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return _annotation_names(
+                ast.parse(node.value, mode='eval').body, depth + 1)
+        except SyntaxError:
+            return []
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        return [node.attr]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return (_annotation_names(node.left, depth + 1)
+                + _annotation_names(node.right, depth + 1))
+    if isinstance(node, ast.Subscript):
+        wrapper = node.value.id if isinstance(node.value, ast.Name) else (
+            node.value.attr if isinstance(node.value, ast.Attribute) else '')
+        if wrapper in ('Optional', 'Union', 'Annotated'):
+            items = (node.slice.elts if isinstance(node.slice, ast.Tuple)
+                     else [node.slice])
+            if wrapper == 'Annotated':
+                items = items[:1]
+            return [n for item in items
+                    for n in _annotation_names(item, depth + 1)]
+    return []
+
+
+def _injected_type(annotation: ast.expr | None) -> str | None:
+    if annotation is None:
+        return None
+    injected = _injected_types()
+    for name in _annotation_names(annotation):
+        if name in injected:
+            return name
+    return None
+
+
+def _injected_params(func: _FunctionNode) -> list[tuple[str, str, bool]]:
+    """Lists (parameter, type, has a default) of the injected parameters."""
+    args = func.args
+    positional = [*args.posonlyargs, *args.args]
+    with_default = {p.arg for p in positional[len(positional)
+                                              - len(args.defaults):]}
+    with_default |= {
+        p.arg for p, d in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+        if d is not None}
+    found: list[tuple[str, str, bool]] = []
+    for param in [*positional, *args.kwonlyargs]:
+        type_name = _injected_type(param.annotation)
+        if type_name is not None:
+            found.append((param.arg, type_name, param.arg in with_default))
+    return found
+
+
+def _runtime_reasons(
+        table: 'classes.SymbolTable', path: str,
+        func: _FunctionNode) -> list[str]:
+    """Why a function certainly cannot run in the sandbox (may be none)."""
+    reasons = [
+        f"takes the injected context '{name}: {type_name}', which only the "
+        'running agent can supply'
+        for name, type_name, has_default in _injected_params(func)
+        if not has_default]
+    reasons.extend(
+        f"imports '{module}', which is not in the upload"
+        for module in table.missing_local_imports(path))
+    return reasons
+
+
+def _needs_runtime(reasons: list[str]) -> str:
+    return (
+        f"needs a runtime: {'; '.join(reasons)}. Use it through the "
+        "service that runs it, for example by importing that service's MCP "
+        'server')
+
+
 def _build_definition(
         func: _FunctionNode,
         path: str,
@@ -350,6 +462,8 @@ def _build_definition(
     properties: dict[str, Any] = {}
     required: list[str] = []
     for param in [*positional, *args.kwonlyargs]:
+        if _injected_type(param.annotation) is not None:
+            continue
         if param.annotation is None:
             if unknown is None:
                 raise ValueError(f"parameter '{param.arg}' has no type hint")
@@ -525,6 +639,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     nul_issues: list[SourceIssue] = []
     # Skipped functions a model may suggest: (file, tree, node, kind).
     pending: list[tuple[SourceFile, ast.Module, _FunctionNode, str]] = []
+    runtime_bound: list[RuntimeBound] = []
 
     for file, tree in trees:
         exported = _exported_names(tree)
@@ -559,14 +674,25 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     item, f'a tool named {node.name} already comes from '
                     f'{used_names[node.name]}'))
             else:
+                reasons = _runtime_reasons(table, file.path, node)
                 try:
                     with typehints.use_resolver(
                             table.resolver_for(file.path)):
                         definition = _build_definition(
                             node, file.path, warnings)
                 except ValueError as e:
-                    skipped.append(Skipped(item, str(e)))
-                    pending.append((file, tree, node, 'unmapped'))
+                    if reasons:
+                        skipped.append(Skipped(
+                            item, f'{e}; also {_needs_runtime(reasons)}'))
+                    else:
+                        skipped.append(Skipped(item, str(e)))
+                        pending.append((file, tree, node, 'unmapped'))
+                    continue
+                if reasons:
+                    skipped.append(Skipped(item, _needs_runtime(reasons)))
+                    runtime_bound.append(RuntimeBound(
+                        item, reasons, definition['inputSchema'],
+                        definition['description']))
                     continue
                 if _find_unstorable(definition):
                     # Such a character cannot be stored, so the source is
@@ -604,7 +730,8 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     for file, tree, node, kind in pending:
         name = node.name.lstrip('_') if kind == 'private' else node.name
         if (len(candidates) >= _MAX_CANDIDATES or name in taken
-                or not _TOOL_NAME.match(name)):
+                or not _TOOL_NAME.match(name)
+                or _runtime_reasons(table, file.path, node)):
             continue
         if file.path not in imports_of:
             imports_of[file.path] = _import_lines(file, tree)
@@ -615,4 +742,5 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             candidates.append(candidate)
             taken.add(name)
     warnings.extend(dict.fromkeys(table.notes))
-    return Analysis(definitions, skipped, warnings, candidates)
+    return Analysis(
+        definitions, skipped, warnings, candidates, runtime_bound)
