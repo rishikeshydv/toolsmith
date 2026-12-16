@@ -1,0 +1,97 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { analyzePython } from "../src/server/importers/python";
+import { createServer, importTools, listTools } from "../src/server/services";
+import { makeEnv } from "./helpers";
+
+// The importer's real answer for a package shaped like an agent's: model
+// classes in one file, a tool that needs the agent's runtime, and a
+// self-contained tool whose input is a model class from another file.
+const fixture = JSON.parse(
+  readFileSync(
+    path.join(__dirname, "fixtures", "importer-campaign.json"),
+    "utf8",
+  ),
+);
+
+let env: Awaited<ReturnType<typeof makeEnv>>;
+
+beforeAll(async () => {
+  env = await makeEnv();
+}, 60_000);
+
+afterEach(() => vi.unstubAllGlobals());
+
+function stubImporter() {
+  vi.stubGlobal("fetch", (url: string | URL) =>
+    String(url).includes("/v1/analyze")
+      ? Promise.resolve(Response.json(fixture))
+      : Promise.reject(new Error("unexpected request")),
+  );
+}
+
+describe("M9 the importer's verdicts reach the import report", () => {
+  test("test_M9_D2_a_runtime_bound_function_is_reported_with_its_schema_and_not_saved", async () => {
+    stubImporter();
+    const user = await env.signUpWithWorkspace("m9-a");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "Agent",
+    });
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      user.caller.userId,
+    );
+    const report = await importTools(env.db, user.caller, server.id, analysis);
+
+    // The self-contained tool is created; the runtime-bound one is not.
+    expect(report.created.map((t) => t.name)).toEqual(["slug_for"]);
+    const saved = await listTools(env.db, user.caller, server.id);
+    expect(saved.map((t) => t.definition.name)).toEqual(["slug_for"]);
+
+    // The report says why, names the upstream route, and keeps the schema.
+    const reason = report.skipped.find((s) =>
+      s.item.endsWith("aggregate_report.py::aggregate_report"),
+    )!.reason;
+    expect(reason).toContain("needs a runtime");
+    expect(reason).toContain("MCP");
+    expect(report.runtimeBound).toHaveLength(1);
+    const bound = report.runtimeBound![0]!;
+    expect(bound.reasons[0]).toContain("injected context");
+    const args = (
+      bound.inputSchema as {
+        properties: { args: { properties: Record<string, unknown> } };
+      }
+    ).properties.args;
+    expect(Object.keys(args.properties)).toEqual([
+      "group_by",
+      "metrics",
+      "filters",
+      "limit",
+    ]);
+  });
+
+  test("test_M9_D3_the_model_input_of_the_created_tool_is_a_real_schema", async () => {
+    stubImporter();
+    const user = await env.signUpWithWorkspace("m9-b");
+    const server = await createServer(env.db, user.caller, user.workspaceId, {
+      name: "Agent",
+    });
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      user.caller.userId,
+    );
+    await importTools(env.db, user.caller, server.id, analysis);
+    const [tool] = await listTools(env.db, user.caller, server.id);
+    expect(tool!.definition.inputSchema).toMatchObject({
+      properties: {
+        args: {
+          type: "object",
+          required: ["title"],
+          properties: { max_length: { type: "integer", default: 40 } },
+        },
+      },
+      required: ["args"],
+    });
+  });
+});

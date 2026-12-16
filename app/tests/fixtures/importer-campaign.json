@@ -1,0 +1,117 @@
+{
+  "definitions": [
+    {
+      "name": "slug_for",
+      "description": "Turns a title into a lowercase, dash-separated slug.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "args": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "max_length": {
+                "type": "integer",
+                "default": 40
+              }
+            },
+            "description": "What a slug needs.",
+            "required": ["title"]
+          }
+        },
+        "required": ["args"]
+      },
+      "executionType": "python",
+      "authRef": null,
+      "source": {
+        "kind": "python",
+        "file": "campaign_shape/tools/slugs.py",
+        "function": "slug_for"
+      }
+    }
+  ],
+  "skipped": [
+    {
+      "item": "campaign_shape/tools/aggregate_report.py::aggregate_report",
+      "reason": "needs a runtime: takes the injected context 'ctx: ToolContext', which only the running agent can supply. Use it through the service that runs it, for example by importing that service's MCP server"
+    }
+  ],
+  "warnings": [
+    "campaign_shape/tools/aggregate_report.py::aggregate_report: has decorators; the real signature may differ from the one read here",
+    "campaign_shape/tools/aggregate_report.py::aggregate_report: no docstring, so the tool description is generic"
+  ],
+  "candidates": [],
+  "runtime_bound": [
+    {
+      "item": "campaign_shape/tools/aggregate_report.py::aggregate_report",
+      "reasons": [
+        "takes the injected context 'ctx: ToolContext', which only the running agent can supply"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "args": {
+            "type": "object",
+            "properties": {
+              "group_by": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "metrics": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "filters": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "description": "One filter over the dataset.",
+                  "required": ["field", "value"]
+                }
+              },
+              "limit": {
+                "type": "integer",
+                "default": 50
+              }
+            },
+            "description": "Grouped aggregation request over the dataset."
+          }
+        },
+        "required": ["args"]
+      },
+      "description": "Calls aggregate_report."
+    }
+  ],
+  "files": [
+    {
+      "path": "campaign_shape/inputs.py",
+      "content": "\"\"\"Inputs written as plain dataclasses: nothing to install to run them.\"\"\"\n\nfrom __future__ import annotations\n\nimport dataclasses\n\n\n@dataclasses.dataclass\nclass SlugInput:\n    \"\"\"What a slug needs.\"\"\"\n\n    title: str\n    max_length: int = 40\n"
+    },
+    {
+      "path": "campaign_shape/models.py",
+      "content": "\"\"\"Models in the shape of an agent package: a Pydantic model per tool input.\"\"\"\n\nfrom __future__ import annotations\n\nfrom pydantic import BaseModel, Field\n\n\nclass ReportDatasetFilter(BaseModel):\n    \"\"\"One filter over the dataset.\"\"\"\n\n    field: str\n    value: str\n\n\nclass AggregateReportInput(BaseModel):\n    \"\"\"Grouped aggregation request over the dataset.\"\"\"\n\n    group_by: list[str] = Field(default_factory=list)\n    metrics: list[str] = Field(default_factory=list)\n    filters: list[ReportDatasetFilter] = Field(default_factory=list)\n    limit: int = 50\n"
+    },
+    {
+      "path": "campaign_shape/tools/aggregate_report.py",
+      "content": "\"\"\"A tool that needs the agent's own runtime (context, repository, session).\"\"\"\n\nfrom __future__ import annotations\n\nfrom penguiflow.catalog import tool\nfrom penguiflow.planner import ToolContext\n\nfrom ..models import AggregateReportInput\n\n\n@tool(desc=\"Aggregates report metrics grouped by dimensions\", tags=[\"planner\"])\nasync def aggregate_report(args: AggregateReportInput, ctx: ToolContext) -> dict:\n    repo = await ctx.repository()\n    return await repo.aggregate(group_by=args.group_by, limit=args.limit)\n"
+    },
+    {
+      "path": "campaign_shape/tools/slugs.py",
+      "content": "\"\"\"A self-contained tool whose input is a model class from another file.\"\"\"\n\nfrom __future__ import annotations\n\nfrom ..inputs import SlugInput\n\n\ndef slug_for(args: SlugInput) -> str:\n    \"\"\"Turns a title into a lowercase, dash-separated slug.\"\"\"\n    text = \"\".join(c if c.isalnum() else \"-\" for c in args.title.lower())\n    return \"-\".join(part for part in text.split(\"-\") if part)[: args.max_length]\n"
+    }
+  ]
+}

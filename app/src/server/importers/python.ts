@@ -17,6 +17,16 @@ const analysisSchema = z.object({
   skipped: z.array(z.object({ item: z.string(), reason: z.string() })),
   warnings: z.array(z.string()),
   files: z.array(z.object({ path: z.string(), content: z.string() })),
+  runtime_bound: z
+    .array(
+      z.object({
+        item: z.string(),
+        reasons: z.array(z.string()),
+        input_schema: z.record(z.string(), z.unknown()),
+        description: z.string(),
+      }),
+    )
+    .default([]),
   candidates: z
     .array(
       z.object({
@@ -204,8 +214,15 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       definitions.push(def);
     }
   }
+  const { runtime_bound: runtimeBound, ...rest } = analysis.data;
   return {
-    ...analysis.data,
+    ...rest,
+    runtimeBound: runtimeBound.map((b) => ({
+      item: b.item,
+      reasons: b.reasons,
+      inputSchema: b.input_schema,
+      description: b.description,
+    })),
     definitions,
     skipped: cap(skipped, MAX_SKIPPED, (n) => ({
       item: "more",

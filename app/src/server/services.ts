@@ -629,6 +629,9 @@ export async function importTools(
       created: [],
       skipped: [...parsed.skipped],
       warnings: [...parsed.warnings],
+      ...(parsed.runtimeBound?.length
+        ? { runtimeBound: parsed.runtimeBound }
+        : {}),
     };
 
     for (const definition of parsed.definitions) {

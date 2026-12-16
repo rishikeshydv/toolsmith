@@ -4,6 +4,7 @@ Like the other runner tests these run real processes and are skipped, never
 faked, when the machine has no supported sandbox.
 """
 
+import pathlib
 from typing import Any
 
 import pytest
@@ -165,3 +166,21 @@ def run(order: Order) -> str:
         arguments={'order': 'not an object'})
     assert not result.ok
     assert result.error is not None
+
+
+@needs_sandbox
+def test_M9_D3_a_package_with_a_relative_import_and_a_dataclass_input() -> None:
+    root = pathlib.Path(__file__).resolve().parents[2] / 'fixtures' / (
+        'python-packages')
+    files = {
+        str(p.relative_to(root)): p.read_text()
+        for p in sorted((root / 'campaign_shape').rglob('*.py'))}
+    result = runner.run(
+        runner.RunRequest(
+            files=files, file='campaign_shape/tools/slugs.py',
+            function='slug_for',
+            arguments={'args': {'title': 'Hello, World!', 'max_length': 8}},
+            timeout_seconds=10.0),
+        BACKEND)
+    assert result.ok, result.error
+    assert result.result == 'hello-wo'

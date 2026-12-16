@@ -20,7 +20,7 @@ This file is the build plan for coding agents. It has two phases (MVP, then Prod
 | GATE-MVP | MVP exit gate | Verified (commit 1104fb1; see docs/verification/GATE-MVP-D1-a.md, -b, -c and GATE-MVP-D2.md) with the limits recorded in docs/DECISIONS.md |
 | M7 | Suggested tools (model-assisted import) | Ready for verification (attempt 1; plan: docs/plans/M7.md, handoff: docs/handoff/M7.md) |
 | M8 | MCP upstreams | Not started (plan: docs/plans/M8.md) |
-| M9 | Importer readiness | Not started (plan: docs/plans/M9.md; two small decisions still open) |
+| M9 | Importer readiness | Ready for verification (attempt 1; plan: docs/plans/M9.md, handoff: docs/handoff/M9.md) |
 | P1 | Multi-tenant hardening | Not started |
 | P2 | Governance | Not started |
 | P3 | Execution breadth | Not started |
