@@ -373,11 +373,19 @@ export function scoreServer(input: ScoreInput): SecurityScore {
   const external = start(CHECKS.externalAuth);
   for (const def of input.tools) {
     const source = def.source;
-    if (source?.kind !== "rest" && source?.kind !== "openapi") continue;
+    if (
+      source?.kind !== "rest" &&
+      source?.kind !== "openapi" &&
+      source?.kind !== "mcp"
+    ) {
+      continue;
+    }
     external.units += 1;
     let insecure = false;
     try {
-      const url = new URL(source.serverUrl ?? "");
+      const address =
+        source.kind === "mcp" ? source.upstreamUrl : (source.serverUrl ?? "");
+      const url = new URL(address);
       insecure = url.protocol === "http:" && !isLoopback(url.hostname);
     } catch {
       insecure = false;
@@ -388,7 +396,10 @@ export function scoreServer(input: ScoreInput): SecurityScore {
         message: def.authRef
           ? `${def.name} sends its credential over plain http.`
           : `${def.name} calls its service over plain http.`,
-        fix: "Change the base URL in the tool's request settings to https.",
+        fix:
+          source.kind === "mcp"
+            ? "Change the upstream address of the tool to https."
+            : "Change the base URL in the tool's request settings to https.",
       });
     }
   }
