@@ -1613,3 +1613,58 @@ describe("M8 code review: refresh keeps local choices, and the listing has a dea
     }
   });
 });
+
+describe("M8 verification: names that are also names of JavaScript objects", () => {
+  test("test_M8_verify_tools_named_like_object_members_import_as_live_tools", async () => {
+    const names = [
+      "constructor",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+      "isPrototypeOf",
+      "__proto__",
+    ];
+    const up = await startMcpUpstream({
+      tools: names.map((name) => ({
+        name,
+        description: `A tool named ${name}.`,
+        inputSchema: { type: "object" as const },
+      })),
+    });
+    try {
+      const c = await newServer("m8-ver-proto");
+      const report = await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(report.created.length + report.skipped.length).toBe(names.length);
+      const listed = await listTools(env.db, c.caller, c.server.id, {
+        includeSuggested: true,
+      });
+      expect(listed.filter((t) => t.suggestion)).toEqual([]);
+      expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_verify_a_secret_that_is_not_a_name_is_refused", async () => {
+    const up = await startMcpUpstream({ tools: [] });
+    try {
+      const c = await newServer("m8-ver-secret");
+      const error = await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url, secret: 5 as unknown as string },
+        local,
+      ).catch((e: unknown) => e);
+      expect((error as AppError).code).toBe("invalid_input");
+    } finally {
+      await up.close();
+    }
+  });
+});

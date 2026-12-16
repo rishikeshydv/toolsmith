@@ -392,4 +392,51 @@ describe("M8-T9 a REST tool drafted from pasted text", () => {
     await acceptSuggestion(env.db, c.caller, tool!.id);
     expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
   });
+
+  test("test_M8_verify_the_common_ways_to_paste_a_credential_are_never_sent", async () => {
+    const c = await newServer("m8-verify-cred");
+    const pasted = [
+      `curl "https://api.example.com/x?api_key=9f8e7d6c5b4a3921"`,
+      `curl -u alice:s3cretpass https://api.example.com/x`,
+      `curl https://api.example.com/x -H "X-API-Key: 9f8e7d6c5b4a3921"`,
+      `curl https://api.example.com/x -d "password=hunter2hunter2"`,
+      `curl "https://api.example.com/x?access_token=abcd1234efgh5678"`,
+      `curl https://api.example.com/x -H "Authorization: Basic YWxpY2U6czNjcmV0cGFzcw=="`,
+      `curl https://alice:s3cretpass@api.example.com/x`,
+      `export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCY`,
+    ];
+    for (const text of pasted) {
+      const error = await drafted(c, text).catch((e: unknown) => e);
+      expect((error as AppError).code, text).toBe("credential_in_text");
+    }
+    expect(model.requests).toHaveLength(0);
+  });
+
+  test("test_M8_verify_a_placeholder_is_not_mistaken_for_a_credential", async () => {
+    const c = await newServer("m8-verify-placeholder");
+    const report = await drafted(
+      c,
+      `curl "https://api.example.com/pets/42?api_key=<YOUR_API_KEY>" -H "Authorization: Bearer {token}"`,
+    );
+    expect(report.suggested).toHaveLength(1);
+  });
+
+  test("test_M8_verify_a_credential_in_the_models_answer_is_not_saved", async () => {
+    const c = await newServer("m8-verify-output");
+    model.answer(() =>
+      answer(
+        draft({
+          description:
+            "Fetches a pet. Use the key sk-ant-api03-abcdefghijklmnopqrstuvwxyz.",
+        }),
+      ),
+    );
+    const error = await drafted(c).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("draft_invalid");
+    expect(
+      await listTools(env.db, c.caller, c.server.id, {
+        includeSuggested: true,
+      }),
+    ).toEqual([]);
+  });
 });

@@ -8,6 +8,7 @@ that maps to JSON Schema. Everything else is listed as skipped, with a reason.
 import ast
 import dataclasses
 import functools
+import json
 import os
 import re
 from collections.abc import Sequence
@@ -96,6 +97,9 @@ class Candidate:
 
 # The most functions one analysis may describe (any kind, nested or not).
 MAX_FUNCTIONS = 25_000
+# The most bytes of schemas one analysis may answer with (tools and the
+# runtime-bound list together). Past it, the rest are skipped with a reason.
+MAX_ANSWER_BYTES = 8 * 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -125,6 +129,8 @@ class Analysis:
         warnings: Things worth knowing that did not stop a tool.
         candidates: Skipped functions a model may suggest as tools.
         runtime_bound: Functions that need their own runtime to run.
+        runnable: The tools that can run in the sandbox, as
+          `file::function`: every definition, so each one states its verdict.
     """
 
     definitions: list[dict[str, Any]]
@@ -133,6 +139,7 @@ class Analysis:
     candidates: list[Candidate] = dataclasses.field(default_factory=list)
     runtime_bound: list[RuntimeBound] = dataclasses.field(
         default_factory=list)
+    runnable: list[str] = dataclasses.field(default_factory=list)
 
 
 class SourceError(Exception):
@@ -351,6 +358,21 @@ def _injected_types() -> frozenset[str]:
     return _injected_types_for(os.environ.get('IMPORTER_INJECTED_TYPES', ''))
 
 
+# Libraries the sandbox has besides the standard library, by import name,
+# named in IMPORTER_AVAILABLE_PACKAGES (comma separated): the packages pinned
+# for the server. Anything else a function imports cannot run there.
+_PIN_ONLY = 'pydantic'
+
+
+@functools.lru_cache(maxsize=8)
+def _available_for(listed: str) -> frozenset[str]:
+    return frozenset(n.strip() for n in listed.split(',') if n.strip())
+
+
+def _available_packages() -> frozenset[str]:
+    return _available_for(os.environ.get('IMPORTER_AVAILABLE_PACKAGES', ''))
+
+
 def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
     """Names a simple annotation is made of (through `|`, Optional, Union)."""
     if depth > 6:
@@ -381,17 +403,27 @@ def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
     return []
 
 
-def _injected_type(annotation: ast.expr | None) -> str | None:
+def _injected_type(
+        annotation: ast.expr | None,
+        table: 'classes.SymbolTable | None' = None,
+        path: str = '',
+) -> str | None:
+    """Returns the injected type an annotation names, even under an alias."""
     if annotation is None:
         return None
     injected = _injected_types()
     for name in _annotation_names(annotation):
-        if name in injected:
-            return name
+        original = table.original_name(path, name) if table else name
+        if original in injected:
+            return original
     return None
 
 
-def _injected_params(func: _FunctionNode) -> list[tuple[str, str, bool]]:
+def _injected_params(
+        func: _FunctionNode,
+        table: 'classes.SymbolTable | None' = None,
+        path: str = '',
+) -> list[tuple[str, str, bool]]:
     """Lists (parameter, type, has a default) of the injected parameters."""
     args = func.args
     positional = [*args.posonlyargs, *args.args]
@@ -402,7 +434,7 @@ def _injected_params(func: _FunctionNode) -> list[tuple[str, str, bool]]:
         if d is not None}
     found: list[tuple[str, str, bool]] = []
     for param in [*positional, *args.kwonlyargs]:
-        type_name = _injected_type(param.annotation)
+        type_name = _injected_type(param.annotation, table, path)
         if type_name is not None:
             found.append((param.arg, type_name, param.arg in with_default))
     return found
@@ -415,11 +447,18 @@ def _runtime_reasons(
     reasons = [
         f"takes the injected context '{name}: {type_name}', which only the "
         'running agent can supply'
-        for name, type_name, has_default in _injected_params(func)
+        for name, type_name, has_default in _injected_params(
+            func, table, path)
         if not has_default]
     reasons.extend(
         f"imports '{module}', which is not in the upload"
         for module in table.missing_local_imports(path))
+    available = _available_packages()
+    reasons.extend(
+        f"imports '{library}', which the sandbox does not have (it is not "
+        'in the standard library, the upload or the pinned packages)'
+        for library in sorted(table.third_party_imports(path))
+        if library not in available and library != _PIN_ONLY)
     return reasons
 
 
@@ -435,6 +474,7 @@ def _build_definition(
         path: str,
         warnings: list[str],
         unknown: list[str] | None = None,
+        table: 'classes.SymbolTable | None' = None,
 ) -> dict[str, Any]:
     """Builds one tool definition, or raises ValueError with the reason.
 
@@ -444,6 +484,7 @@ def _build_definition(
         warnings: Receives things worth knowing.
         unknown: When given, a parameter without a usable type hint does not
           raise: its name is appended here and its schema is left empty.
+        table: The uploaded classes, used to see through import aliases.
     """
     args = func.args
     if args.vararg or args.kwarg:
@@ -467,7 +508,7 @@ def _build_definition(
     properties: dict[str, Any] = {}
     required: list[str] = []
     for param in [*positional, *args.kwonlyargs]:
-        if _injected_type(param.annotation) is not None:
+        if _injected_type(param.annotation, table, path) is not None:
             continue
         if param.annotation is None:
             if unknown is None:
@@ -554,6 +595,7 @@ def _make_candidate(
         kind: str,
         name: str,
         imports: str,
+        table: 'classes.SymbolTable | None' = None,
 ) -> Candidate | None:
     """Describes one rescuable function, or returns None if it is not one.
 
@@ -564,10 +606,12 @@ def _make_candidate(
         kind: `private` or `unmapped`.
         name: The tool name to give it.
         imports: The file's import lines, worked out once per file.
+        table: The uploaded classes, used to see through import aliases.
     """
     unknown: list[str] = []
     try:
-        draft = _build_definition(node, file.path, [], unknown)
+        draft = _build_definition(
+            node, file.path, [], unknown, table)
     except ValueError:
         return None
     source = ast.get_source_segment(file.content, node)
@@ -645,6 +689,8 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     # Skipped functions a model may suggest: (file, tree, node, kind).
     pending: list[tuple[SourceFile, ast.Module, _FunctionNode, str]] = []
     runtime_bound: list[RuntimeBound] = []
+    answer_bytes = 0
+    pin_needed = False
 
     for file, tree in trees:
         exported = _exported_names(tree)
@@ -680,11 +726,17 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     f'{used_names[node.name]}'))
             else:
                 reasons = _runtime_reasons(table, file.path, node)
+                if answer_bytes > MAX_ANSWER_BYTES:
+                    skipped.append(Skipped(
+                        item, 'the answer is too large (more than '
+                        f'{MAX_ANSWER_BYTES // (1024 * 1024)} MB of '
+                        'schemas); import the files in parts'))
+                    continue
                 try:
                     with typehints.use_resolver(
                             table.resolver_for(file.path)):
                         definition = _build_definition(
-                            node, file.path, warnings)
+                            node, file.path, warnings, None, table)
                 except ValueError as e:
                     if reasons:
                         skipped.append(Skipped(
@@ -693,6 +745,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                         skipped.append(Skipped(item, str(e)))
                         pending.append((file, tree, node, 'unmapped'))
                     continue
+                answer_bytes += len(json.dumps(definition))
                 if reasons:
                     skipped.append(Skipped(item, _needs_runtime(reasons)))
                     runtime_bound.append(RuntimeBound(
@@ -709,6 +762,8 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                         'cannot be stored'))
                     continue
                 definitions.append(definition)
+                pin_needed = pin_needed or (
+                    _PIN_ONLY in table.third_party_imports(file.path))
                 used_names[node.name] = item
 
         if exported is not None:
@@ -742,10 +797,17 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             imports_of[file.path] = _import_lines(file, tree)
         with typehints.use_resolver(table.resolver_for(file.path)):
             candidate = _make_candidate(
-                file, tree, node, kind, name, imports_of[file.path])
+                file, tree, node, kind, name, imports_of[file.path], table)
         if candidate is not None:
             candidates.append(candidate)
             taken.add(name)
     warnings.extend(dict.fromkeys(table.notes))
+    if (_PIN_ONLY not in _available_packages()
+            and (table.pydantic_used or pin_needed)):
+        warnings.append(
+            'these tools use pydantic, which the sandbox only has when it is '
+            'pinned in the server requirements; pin pydantic to run them')
+    runnable = [str(d['source']['file']) + '::' + str(d['source']['function'])
+                for d in definitions]
     return Analysis(
-        definitions, skipped, warnings, candidates, runtime_bound)
+        definitions, skipped, warnings, candidates, runtime_bound, runnable)

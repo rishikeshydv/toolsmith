@@ -72,6 +72,13 @@ async function readUpstream(
       '"tools" must be a list of tool names',
     );
   }
+  if (
+    input.secret !== undefined &&
+    input.secret !== null &&
+    typeof input.secret !== "string"
+  ) {
+    throw new AppError(400, "invalid_input", '"secret" must be a secret name');
+  }
   const url = input.url.trim();
   const authRef =
     typeof input.secret === "string" && input.secret.trim() !== ""
@@ -340,10 +347,11 @@ export async function refreshUpstream(
       : [],
   };
   const fresh: ToolDefinition[] = [];
+  // No prototype, so a tool named "__proto__" is an ordinary entry.
   const marks: Record<
     string,
     { note: string | null; key: string; kind: string }
-  > = {};
+  > = Object.create(null);
   const offered = new Set(listed.tools.map((t) => t.name));
 
   for (const tool of listed.tools) {

@@ -167,6 +167,35 @@ const SECRET_PATTERNS: RegExp[] = [
 export const containsCredential = (text: string): boolean =>
   SECRET_PATTERNS.some((p) => p.test(text));
 
+/**
+ * Forms a credential takes in a pasted request (a curl example, a page of API
+ * documentation). Each pattern's last group is the value; a value that is a
+ * placeholder (`<KEY>`, `{token}`, `$KEY`, `YOUR_KEY`) is not a credential.
+ */
+const REQUEST_CREDENTIALS: RegExp[] = [
+  /[?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|key)=([^&\s"'<>{}$]{8,})/i,
+  /\b(?:x-api-key|x-auth-token|api-key|apikey)\s*:\s*["']?([^\s"'<>{}$]{8,})/i,
+  /(?:^|\s)(?:-u|--user)\s+["']?[^\s:"']+:([^\s"'<>{}$]{3,})/,
+  /\bAuthorization\s*:\s*["']?(?:Basic|Token|Digest|ApiKey)\s+([^\s"'<>{}$]{8,})/i,
+  /https?:\/\/[^\s/:@]+:([^\s/@<>{}$]+)@/,
+  /\b(?:password|passwd|pwd|access[_-]?token|aws_secret_access_key|client_secret)\s*[:=]\s*["']?([^\s"'<>{}$]{6,})/i,
+];
+
+const PLACEHOLDER =
+  /^(your|my|xxx|\*{3}|example|changeme|redacted|token$|key$)/i;
+
+/**
+ * True when pasted request text holds something that looks like a credential,
+ * in the usual forms: token shapes, a key in the query or a header, user and
+ * password, basic authorization, a password in the address.
+ */
+export const requestHoldsCredential = (text: string): boolean =>
+  containsCredential(text) ||
+  REQUEST_CREDENTIALS.some((p) => {
+    const found = p.exec(text);
+    return found !== null && !PLACEHOLDER.test(found[1] ?? "");
+  });
+
 /** Python calls that run text or other programs, or load code from data. */
 const DANGEROUS_PYTHON: { pattern: RegExp; what: string }[] = [
   { pattern: /(^|[^\w.])eval\s*\(/, what: "eval()" },
@@ -277,7 +306,7 @@ function isLoopback(host: string): boolean {
   return (
     h === "localhost" ||
     h === "::1" ||
-    /^127\./.test(h) ||
+    /^127(\.\d{1,3}){3}$/.test(h) ||
     h.endsWith(".localhost")
   );
 }

@@ -687,15 +687,19 @@ export async function importTools(
       }
       taken.add(definition.name);
       const toolId = randomUUID();
-      const mark = suggestions[definition.name];
+      // Own properties only: a tool may be named "constructor" or "toString".
+      const mark = Object.hasOwn(suggestions, definition.name)
+        ? suggestions[definition.name]
+        : undefined;
+      const upstreamHash = Object.hasOwn(upstreamHashes, definition.name)
+        ? upstreamHashes[definition.name]
+        : undefined;
       await tx.insert(tools).values({
         id: toolId,
         serverId,
         name: definition.name,
         currentVersion: 1,
-        ...(upstreamHashes[definition.name]
-          ? { upstreamHash: upstreamHashes[definition.name] }
-          : {}),
+        ...(upstreamHash ? { upstreamHash } : {}),
         ...(mark
           ? {
               suggestionState: "suggested",

@@ -100,6 +100,39 @@ describe("M9 the importer's verdicts reach the import report", () => {
     );
   });
 
+  test("test_M9_V1_the_report_says_which_saved_tools_can_run", async () => {
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(
+        Response.json({ ...fixture, runnable: ["a.py::slug_for"] }),
+      ),
+    );
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      "m9-run-user",
+    );
+    const line = analysis.warnings.find((w) => w.includes("can run"));
+    expect(line).toContain("slug_for");
+    expect(line).toMatch(/standard library|uploaded|pinned/);
+  });
+
+  test("test_M9_V1_a_long_runnable_list_is_cut_with_a_count", async () => {
+    const definitions = Array.from({ length: 300 }, (_, i) => ({
+      ...fixture.definitions[0],
+      name: `f${i}`,
+    }));
+    const runnable = definitions.map((d) => `a.py::${d.name}`);
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(Response.json({ ...fixture, definitions, runnable })),
+    );
+    const analysis = await analyzePython(
+      { files: fixture.files },
+      "m9-run-user2",
+    );
+    const line = analysis.warnings.find((w) => w.includes("can run"))!;
+    expect(line).toContain("and 250 more");
+    expect(line.length).toBeLessThan(2000);
+  });
+
   test("test_M9_D3_the_model_input_of_the_created_tool_is_a_real_schema", async () => {
     stubImporter();
     const user = await env.signUpWithWorkspace("m9-b");

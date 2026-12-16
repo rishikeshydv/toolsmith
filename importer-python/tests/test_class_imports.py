@@ -163,5 +163,6 @@ def test_M9_T3_a_missing_file_is_named_in_the_reason():
 
 def test_M9_T3_a_class_from_a_package_that_was_not_uploaded_stays_generic():
     result = run(('a.py', tool_file('from elsewhere import Q')))
-    assert result.skipped[0].reason == (
-        "parameter 'args' has an unsupported type (Q)")
+    assert result.skipped[0].reason.startswith(
+        "parameter 'args' has an unsupported type (Q); also needs a "
+        "runtime: imports 'elsewhere'")

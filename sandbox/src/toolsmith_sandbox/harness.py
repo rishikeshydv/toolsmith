@@ -12,6 +12,7 @@ sandbox around the whole process.
 """
 
 import asyncio
+import collections.abc
 import dataclasses
 import enum
 import importlib.util
@@ -92,6 +93,12 @@ def _failure(error: BaseException, workdir: str) -> dict[str, object]:
 
 
 _MAX_COERCE_DEPTH = 32
+# The type-hint forms that a JSON array or object is built into.
+_SEQUENCE_ORIGINS = (
+    list, collections.abc.Sequence, collections.abc.MutableSequence,
+    collections.abc.Iterable, collections.abc.Collection)
+_MAPPING_ORIGINS = (
+    dict, collections.abc.Mapping, collections.abc.MutableMapping)
 
 
 def _hints(target: object) -> dict[str, object]:
@@ -156,10 +163,15 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
             except Exception:  # noqa: BLE001 - try the next member.
                 continue
         return value
-    if origin in (list, set, frozenset) and isinstance(value, list):
+    if origin in _SEQUENCE_ORIGINS and isinstance(value, list):
+        # A JSON array becomes a list, which is every one of these.
+        return [_coerce(args[0], v, depth + 1) for v in value] if args else (
+            list(value))
+    if origin in (set, frozenset, collections.abc.Set,
+                  collections.abc.MutableSet) and isinstance(value, list):
         items = [_coerce(args[0], v, depth + 1) for v in value] if args else (
             list(value))
-        return items if origin is list else origin(items)
+        return frozenset(items) if origin is frozenset else set(items)
     if origin is tuple and isinstance(value, list):
         if args and len(args) == 2 and args[1] is Ellipsis:
             return tuple(_coerce(args[0], v, depth + 1) for v in value)
@@ -167,7 +179,8 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
             pairs = zip(args, value, strict=False)
             return tuple(_coerce(a, v, depth + 1) for a, v in pairs)
         return tuple(value)
-    if origin is dict and isinstance(value, dict) and len(args) == 2:
+    if origin in _MAPPING_ORIGINS and isinstance(value, dict) and (
+            len(args) == 2):
         return {k: _coerce(args[1], v, depth + 1) for k, v in value.items()}
     if not isinstance(hint, type):
         return value

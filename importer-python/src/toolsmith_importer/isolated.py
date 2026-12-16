@@ -77,6 +77,7 @@ def _child(
             'definitions': result.definitions,
             'skipped': [(s.item, s.reason) for s in result.skipped],
             'warnings': result.warnings,
+            'runnable': result.runnable,
             'runtime_bound': [
                 dataclasses.asdict(b) for b in result.runtime_bound],
             'candidates': [

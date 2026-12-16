@@ -12,7 +12,9 @@ def run(*files: tuple[str, str]) -> analyzer.Analysis:
         [analyzer.SourceFile(path, text) for path, text in files])
 
 
-def test_M9_T2_an_injected_parameter_with_a_default_is_left_out():
+def test_M9_T2_an_injected_parameter_with_a_default_is_left_out(
+        monkeypatch):
+    monkeypatch.setenv('IMPORTER_AVAILABLE_PACKAGES', 'penguiflow')
     result = run(('t.py', CONTEXT + '''
 
 def f(a: int, ctx: ToolContext | None = None) -> int:
@@ -33,6 +35,7 @@ def test_M9_T2_a_parameter_named_ctx_with_another_type_is_an_input():
 
 def test_M9_T2_the_list_of_injected_types_can_be_extended(monkeypatch):
     monkeypatch.setenv('IMPORTER_INJECTED_TYPES', 'MyContext, Other')
+    monkeypatch.setenv('IMPORTER_AVAILABLE_PACKAGES', 'lib')
     result = run(('t.py', '''from lib import MyContext
 
 
@@ -123,7 +126,10 @@ def f(a: int) -> int:
     assert [d['name'] for d in result.definitions] == ['f']
 
 
-def test_M9_T1_libraries_and_the_standard_library_are_not_judged():
+def test_M9_T1_the_standard_library_and_available_libraries_are_not_judged(
+        monkeypatch):
+    monkeypatch.setenv(
+        'IMPORTER_AVAILABLE_PACKAGES', 'requests, pandas, elsewhere')
     result = run(('t.py', '''import os
 import requests
 from pandas import DataFrame

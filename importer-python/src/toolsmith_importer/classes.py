@@ -9,6 +9,7 @@ nothing. Each class becomes a JSON Schema from its annotated fields.
 
 import ast
 import dataclasses
+import sys
 from collections.abc import Sequence
 from typing import Any
 
@@ -53,6 +54,8 @@ class _Value:
     has_default: bool = False
     description: str | None = None
     alias: str | None = None
+    # False for `field(init=False)`: not an argument of the constructor.
+    init: bool = True
 
 
 def _last_name(node: ast.expr) -> str | None:
@@ -110,6 +113,90 @@ class SymbolTable:
         self._active: list[tuple[str, str]] = []
         self._fields_left = _MAX_TOTAL_FIELDS
         self._missing: dict[str, list[str]] = {}
+        self._third_party: dict[str, frozenset[str]] = {}
+        # Class names that a later top-level statement rebinds, by file.
+        self._rebound: dict[str, set[str]] = {
+            path: self._rebound_names(tree) for path, tree in modules}
+        # True once a Pydantic model has been described.
+        self.pydantic_used = False
+
+    @staticmethod
+    def _rebound_names(tree: ast.Module) -> set[str]:
+        """Names a top-level assignment or def takes over from a class.
+
+        The last binding of a name is the one that counts when the module
+        runs, so `M = dict` after `class M` makes `M` no longer the class. A
+        class defined again after that wins again.
+        """
+        classes_seen: set[str] = set()
+        rebound: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                classes_seen.add(node.name)
+                rebound.discard(node.name)
+                continue
+            names: list[str] = []
+            if isinstance(node, ast.Assign):
+                names = [t.id for t in node.targets
+                         if isinstance(t, ast.Name)
+                         and not (isinstance(node.value, ast.Name)
+                                  and node.value.id == t.id)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(
+                    node.target, ast.Name) and node.value is not None:
+                names = [node.target.id]
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names = [node.name]
+            rebound.update(n for n in names if n in classes_seen)
+        return rebound
+
+    def original_name(self, path: str, name: str) -> str:
+        """Returns the name an imported alias stands for (else the name)."""
+        ref = self._imports.get(path, {}).get(name)
+        if ref is not None and ref.name is not None:
+            return ref.name
+        return name
+
+    def third_party_imports(self, path: str) -> frozenset[str]:
+        """Lists the libraries a file needs, through the files it imports.
+
+        Only imports that always run count (not those under `if` or `try`).
+        The standard library and the uploaded files are not libraries; the
+        uploaded files an import leads to are followed.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            The first name of each library, for example `requests`.
+        """
+        cached = self._third_party.get(path)
+        if cached is not None:
+            return cached
+        found: set[str] = set()
+        seen = {path}
+        pending = [path]
+        while pending:
+            current = pending.pop()
+            for ref in self._imports.get(current, {}).values():
+                if ref.guarded:
+                    continue
+                root = ref.module.split('.')[0]
+                if ref.level == 0 and root not in self._segments:
+                    if root and root not in sys.stdlib_module_names:
+                        found.add(root)
+                    continue
+                targets = {self._module_file(current, ref.module, ref.level)}
+                if ref.name is not None:
+                    targets.add(self._module_file(
+                        current, f'{ref.module}.{ref.name}'.strip('.'),
+                        ref.level))
+                for target in targets:
+                    if target is not None and target not in seen:
+                        seen.add(target)
+                        pending.append(target)
+        result = frozenset(found)
+        self._third_party[path] = result
+        return result
 
     @staticmethod
     def _collect_imports(tree: ast.Module) -> dict[str, _Import]:
@@ -266,6 +353,8 @@ class SymbolTable:
             _hops: int = 0) -> tuple[str, ast.ClassDef] | None:
         """Finds a class by the name a file uses for it, following imports."""
         cls = self._classes.get(path, {}).get(name)
+        if name in self._rebound.get(path, ()):
+            return None
         if cls is not None:
             return path, cls
         ref = self._imports.get(path, {}).get(name)
@@ -327,6 +416,10 @@ class SymbolTable:
     def _resolve(
             self, path: str, node: ast.expr) -> dict[str, Any] | None:
         if isinstance(node, ast.Name):
+            if node.id in self._rebound.get(path, ()):
+                raise typehints.UnsupportedTypeError(
+                    f'{node.id}: the name is reassigned after the class, so '
+                    'it is no longer the class')
             located = self._find(path, node.id)
             if located is None:
                 self._explain_missing(path, node.id)
@@ -376,6 +469,8 @@ class SymbolTable:
         kind = self._kind(path, cls)
         if kind is None:
             return None
+        if kind == 'pydantic':
+            self.pydantic_used = True
         if not self._active:
             self._fields_left = _MAX_TOTAL_FIELDS
         if key in self._active or len(self._active) >= _MAX_DEPTH:
@@ -474,6 +569,8 @@ class SymbolTable:
                 if isinstance(annotation, ast.Subscript):
                     annotation = annotation.slice
             read = self._read_value(value)
+            if kind == 'dataclass' and not read.init:
+                continue  # Set by the class itself; `__init__` rejects it.
             try:
                 with typehints.use_resolver(self.resolver_for(field_path)):
                     schema = typehints.to_json_schema(annotation)
@@ -529,6 +626,10 @@ class SymbolTable:
                         default = None
                     else:
                         default = keyword.value
+                elif keyword.arg == 'init' and isinstance(
+                        keyword.value, ast.Constant) and (
+                        keyword.value.value is False):
+                    read.init = False
                 elif keyword.arg in ('default_factory', 'factory'):
                     factory = True
                 elif keyword.arg == 'description' and isinstance(

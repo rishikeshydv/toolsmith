@@ -27,6 +27,8 @@ const analysisSchema = z.object({
       }),
     )
     .default([]),
+  /** The saved tools (`file::function`) that can run in the sandbox. */
+  runnable: z.array(z.string()).default([]),
   candidates: z
     .array(
       z.object({
@@ -68,6 +70,8 @@ const MAX_WARNINGS = 1000;
 /** The runtime-bound functions shown in a report: at most this many, and this many bytes of schemas. */
 const MAX_RUNTIME_BOUND = 500;
 const MAX_RUNTIME_BOUND_BYTES = 2 * 1024 * 1024;
+/** Tool names listed in the "can run" line of a report. */
+const MAX_RUNNABLE_NAMED = 50;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */
 function cap<T>(list: T[], max: number, more: (n: number) => T): T[] {
@@ -217,7 +221,12 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       definitions.push(def);
     }
   }
-  const { runtime_bound: allRuntimeBound, ...rest } = analysis.data;
+  const { runtime_bound: allRuntimeBound, runnable, ...rest } = analysis.data;
+  // Only the tools that were really kept are named as able to run.
+  const kept = new Set(definitions.map((d) => d.name));
+  const canRun = runnable
+    .map((item) => item.split("::").pop() ?? item)
+    .filter((name) => kept.has(name));
   const runtimeBound: typeof allRuntimeBound = [];
   let runtimeBoundBytes = 0;
   for (const bound of allRuntimeBound) {
@@ -245,6 +254,15 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
       reason: `and ${n} more skipped items`,
     })),
     warnings: [
+      ...(canRun.length > 0
+        ? [
+            `can run in the sandbox (they use only the standard library, the uploaded files and pinned packages): ${cap(
+              canRun,
+              MAX_RUNNABLE_NAMED,
+              (n) => `and ${n} more`,
+            ).join(", ")}`,
+          ]
+        : []),
       ...cap(
         analysis.data.warnings,
         MAX_WARNINGS,

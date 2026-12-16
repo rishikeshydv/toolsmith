@@ -92,4 +92,19 @@ describe("M8-T8 the score covers mcp tools", () => {
       s.findings.some((f) => f.checkId === "sensitive-data-identification"),
     ).toBe(true);
   });
+
+  test("test_M8_verify_a_host_that_only_starts_with_127_is_not_loopback", () => {
+    for (const host of ["127.attacker.com", "127.0.0.1.evil.example"]) {
+      const s = scoreServer(
+        input(mcpTool(`http://${host}/mcp`, { authRef: "secret:up" })),
+      );
+      expect(
+        s.findings.some((f) => f.checkId === "external-service-authentication"),
+      ).toBe(true);
+    }
+    for (const host of ["127.0.0.1", "127.1.2.3", "localhost", "[::1]"]) {
+      const s = scoreServer(input(mcpTool(`http://${host}:8080/mcp`)));
+      expect(s.findings).toEqual([]);
+    }
+  });
 });

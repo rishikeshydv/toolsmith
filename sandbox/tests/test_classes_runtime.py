@@ -227,3 +227,31 @@ def test_M9_D3_a_package_with_a_relative_import_and_a_dataclass_input() -> None:
         BACKEND)
     assert result.ok, result.error
     assert result.result == 'hello-wo'
+
+
+@needs_sandbox
+def test_M9_V2_abstract_collections_of_models_are_built_element_wise() -> None:
+    result = call(
+        CLASSES + '''
+import collections.abc as cabc
+
+
+def run(
+    a: typing.Sequence[Item],
+    b: typing.Mapping[str, Item],
+    c: typing.Iterable[Item],
+    d: cabc.Sequence[Item],
+    e: cabc.Mapping[str, Item],
+    f: typing.Collection[Item],
+) -> list:
+    return [
+        a[0].name, b["k"].name, [i.name for i in c][0], d[0].name,
+        e["k"].name, [i.name for i in f][0],
+    ]
+''',
+        arguments={
+            'a': [{'name': 'a'}], 'b': {'k': {'name': 'b'}},
+            'c': [{'name': 'c'}], 'd': [{'name': 'd'}],
+            'e': {'k': {'name': 'e'}}, 'f': [{'name': 'f'}]})
+    assert result.ok, result.error
+    assert result.result == ['a', 'b', 'c', 'd', 'e', 'f']
