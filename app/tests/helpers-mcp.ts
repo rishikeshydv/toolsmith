@@ -116,3 +116,28 @@ export const SAMPLE_TOOLS: UpstreamTool[] = [
     },
   },
 ];
+
+/** A plain HTTP server with a hand-written behaviour, for hostile upstreams. */
+export async function startRawUpstream(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+) {
+  const hits: string[] = [];
+  const server = http.createServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    handler(req, res);
+  });
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}/mcp`,
+    port,
+    hits,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}

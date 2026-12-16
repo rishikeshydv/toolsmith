@@ -34,6 +34,8 @@ export interface RestOptions {
   allowPrivate?: boolean;
   /** Whose call this is (a user id); argument checks are shared out fairly between callers. */
   owner?: string;
+  /** How long an MCP upstream may take to answer, in milliseconds (default 30,000). For tests. */
+  timeoutMs?: number;
 }
 
 // --- Address checks ---

@@ -3,7 +3,7 @@ import {
   type ToolDefinition,
 } from "../shared/tool-definition";
 import type { Db } from "./db";
-import { AppError } from "./errors";
+import { AppError, clip } from "./errors";
 import { listUpstreamTools } from "./execution/mcp";
 import type { RestOptions } from "./execution/rest";
 import type { ImportReport, SkippedItem } from "./importers/report";
@@ -58,7 +58,7 @@ export async function importFromUpstream(
   for (const tool of listed.tools) {
     const parsed = toolDefinitionSchema.safeParse({
       name: tool.name,
-      description: tool.description.trim() || `Calls ${tool.name}.`,
+      description: clip(tool.description.trim(), 1024) || `Calls ${tool.name}.`,
       inputSchema: tool.inputSchema,
       executionType: "mcp",
       authRef,

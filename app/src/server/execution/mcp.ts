@@ -6,7 +6,11 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { fetch as undiciFetch } from "undici";
-import type { ToolDefinition } from "../../shared/tool-definition";
+import { z } from "zod";
+import {
+  credentialInUrl,
+  type ToolDefinition,
+} from "../../shared/tool-definition";
 import { AppError } from "../errors";
 import { scrubAndCut } from "../scrub";
 import { scrubNeedles, type SecretPayload } from "../vault";
@@ -26,6 +30,11 @@ import {
 // address rules, size and time limits and credential scrubbing as REST tools.
 
 const CLIENT_INFO = { name: "toolsmith", version: "0.1.0" };
+/** What a tool list must look like; each tool is checked on its own afterwards. */
+const listSchema = z.object({
+  tools: z.array(z.unknown()),
+  nextCursor: z.string().optional(),
+});
 /** Tools one upstream may list in one import; the rest is reported. */
 export const MAX_UPSTREAM_TOOLS = 5000;
 const MAX_LIST_PAGES = 100;
@@ -73,6 +82,9 @@ function headersFor(secret: SecretPayload | null): Record<string, string> {
   );
 }
 
+const STDIO_NOTE =
+  " A server that only speaks stdio cannot be imported: Toolsmith does not run other people's programs, so expose it over HTTP first.";
+
 function checkAddress(raw: string, allowPrivate: boolean): URL {
   let url: URL;
   try {
@@ -81,17 +93,17 @@ function checkAddress(raw: string, allowPrivate: boolean): URL {
     throw new AppError(
       400,
       "invalid_input",
-      "the upstream address is not a valid URL",
+      `the upstream address must be a web address such as https://host/mcp.${STDIO_NOTE}`,
     );
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new AppError(
       400,
       "invalid_input",
-      "the upstream address must start with http:// or https://",
+      `the upstream address must start with http:// or https://.${STDIO_NOTE}`,
     );
   }
-  if (url.username || url.password) {
+  if (url.username || url.password || credentialInUrl(raw, "") !== null) {
     throw new AppError(
       400,
       "credential_in_url",
@@ -108,9 +120,12 @@ function checkAddress(raw: string, allowPrivate: boolean): URL {
 type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 /** A fetch that connects only to allowed addresses, never follows a redirect and cuts a reply that is too long. */
-function guardedFetch(agent: ReturnType<typeof makeAgent>["agent"]): FetchLike {
+function guardedFetch(
+  agent: ReturnType<typeof makeAgent>["agent"],
+  timeoutMs: number,
+): FetchLike {
   return async (input, init) => {
-    const signals = [AbortSignal.timeout(TIMEOUT_MS)];
+    const signals = [AbortSignal.timeout(timeoutMs)];
     if (init?.signal) signals.push(init.signal);
     const response = await undiciFetch(String(input), {
       ...(init as object),
@@ -196,12 +211,25 @@ function failure(e: unknown, sawBlocked: boolean): AppError {
       );
     }
     return new AppError(
-      502,
-      "upstream_error",
-      `the upstream answered with HTTP ${code}, which is not an MCP reply`,
+      400,
+      "not_an_mcp_server",
+      `the address answered with HTTP ${code}, which is not how an MCP server answers over Streamable HTTP.${STDIO_NOTE}`,
     );
   }
   const cause = (e as { cause?: { code?: string } }).cause;
+  const network =
+    cause?.code !== undefined ||
+    ((e as Error).name === "TypeError" &&
+      (e as Error).message === "fetch failed");
+  if (!network) {
+    // It answered, but not the way an MCP server does (a web page, a 404, a
+    // reply that is not JSON-RPC).
+    return new AppError(
+      400,
+      "not_an_mcp_server",
+      `the address did not answer as an MCP server over Streamable HTTP.${STDIO_NOTE}`,
+    );
+  }
   // Never include the address or the message: either could carry a credential.
   return new AppError(
     502,
@@ -224,7 +252,7 @@ async function withClient<T>(
   const { agent, state } = makeAgent(allowPrivate);
   const transport = new StreamableHTTPClientTransport(url, {
     requestInit: { headers },
-    fetch: guardedFetch(agent) as never,
+    fetch: guardedFetch(agent, options.timeoutMs ?? TIMEOUT_MS) as never,
   });
   const client = new Client(CLIENT_INFO);
   try {
@@ -255,18 +283,33 @@ export async function listUpstreamTools(
     let cursor: string | undefined;
     let more = false;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-      const answer = await client.listTools(cursor ? { cursor } : {}, {
-        timeout: TIMEOUT_MS,
-      });
-      for (const tool of answer.tools) {
+      // The SDK's own `listTools` rejects the whole list if one tool is
+      // malformed; reading the list here lets each tool stand on its own.
+      const answer = await client.request(
+        { method: "tools/list", params: cursor ? { cursor } : {} },
+        listSchema,
+        { timeout: options.timeoutMs ?? TIMEOUT_MS },
+      );
+      for (const raw of answer.tools) {
         if (tools.length >= MAX_UPSTREAM_TOOLS) {
           more = true;
           break;
         }
+        const tool = raw as {
+          name?: unknown;
+          description?: unknown;
+          inputSchema?: unknown;
+        };
         tools.push({
-          name: tool.name,
-          description: tool.description ?? "",
-          inputSchema: tool.inputSchema as Record<string, unknown>,
+          name: typeof tool.name === "string" ? tool.name : "",
+          description:
+            typeof tool.description === "string" ? tool.description : "",
+          inputSchema:
+            tool.inputSchema !== null &&
+            typeof tool.inputSchema === "object" &&
+            !Array.isArray(tool.inputSchema)
+              ? (tool.inputSchema as Record<string, unknown>)
+              : { type: "invalid" },
         });
       }
       cursor = answer.nextCursor;
@@ -326,7 +369,7 @@ export async function executeMcp(
         client.callTool(
           { name: source.upstreamTool, arguments: args },
           undefined,
-          { timeout: TIMEOUT_MS },
+          { timeout: options.timeoutMs ?? TIMEOUT_MS },
         ),
     );
     const parts: string[] = [];
