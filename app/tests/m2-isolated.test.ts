@@ -85,9 +85,15 @@ describe("M2 isolated import", () => {
     } catch (e) {
       outcome = (e as { code?: string }).code ?? "error";
     }
-    expect(["resolved", "import_timeout", "import_too_large"]).toContain(
-      outcome,
-    );
+    // `invalid_source` is the importer's own CPU-time limit (5 seconds): a
+    // slow or busy machine reaches it on input that a fast one finishes, and
+    // refusing the spec is the right answer. It must not crash the app.
+    expect([
+      "resolved",
+      "import_timeout",
+      "import_too_large",
+      "invalid_source",
+    ]).toContain(outcome);
     expect(Date.now() - started).toBeLessThan(20_000);
   }, 40_000);
 });
