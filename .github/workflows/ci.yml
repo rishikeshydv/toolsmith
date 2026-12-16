@@ -13,14 +13,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The Makefile runs `pnpm --dir app ...` from the repository root, where
+      # there is no package.json, so corepack would pick its newest pnpm and
+      # pnpm would then refuse to run (ERR_PNPM_BAD_PM_VERSION). Install the
+      # version that app/package.json pins instead.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: app/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: corepack enable
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
-          cache-dependency-path: gateway/go.mod
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
       - uses: astral-sh/setup-uv@v5
       - run: make install
       - run: make lint

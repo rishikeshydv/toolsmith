@@ -48,7 +48,7 @@ The [guide](docs/guide.md) walks through every feature: importing, building tool
 Prerequisites:
 
 - Node 20.9 or newer (the Next.js requirement; CI uses Node 24)
-- pnpm, through `corepack enable` (the app pins `pnpm@11.22.0`)
+- pnpm 11.22.0, the version `app/package.json` pins. Install it directly, for example `npm install -g pnpm@11.22.0`. `corepack enable` alone is not enough for `make`, which runs `pnpm --dir app ...` from the repository root where there is no `package.json` for corepack to read, so corepack would pick its newest pnpm and pnpm would refuse to run.
 - Go 1.25 (what `gateway/go.mod` requires)
 - Python 3.11 or newer and [uv](https://docs.astral.sh/uv/)
 - `make`
