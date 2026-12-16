@@ -169,32 +169,79 @@ export const containsCredential = (text: string): boolean =>
 
 /**
  * Forms a credential takes in a pasted request (a curl example, a page of API
- * documentation). Each pattern's last group is the value; a value that is a
- * placeholder (`<KEY>`, `{token}`, `$KEY`, `YOUR_KEY`) is not a credential.
+ * documentation). Each pattern's last group is the value. A value that is a
+ * placeholder (`<KEY>`, `{token}`, `$KEY`, `YOUR_KEY`, `REPLACE_ME`, `pass`,
+ * `string`) is not a credential. Every match is checked, so a placeholder
+ * early in the text cannot hide a real value later on.
  */
+const VALUE = String.raw`["']?([^\s"'<>{}$,;)]`;
 const REQUEST_CREDENTIALS: RegExp[] = [
-  /[?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|token|secret|password|passwd|key)=([^&\s"'<>{}$]{8,})/i,
-  /\b(?:x-api-key|x-auth-token|api-key|apikey)\s*:\s*["']?([^\s"'<>{}$]{8,})/i,
-  /(?:^|\s)(?:-u|--user)\s+["']?[^\s:"']+:([^\s"'<>{}$]{3,})/,
-  /\bAuthorization\s*:\s*["']?(?:Basic|Token|Digest|ApiKey)\s+([^\s"'<>{}$]{8,})/i,
-  /https?:\/\/[^\s/:@]+:([^\s/@<>{}$]+)@/,
-  /\b(?:password|passwd|pwd|access[_-]?token|aws_secret_access_key|client_secret)\s*[:=]\s*["']?([^\s"'<>{}$]{6,})/i,
+  // A named secret in a query string.
+  new RegExp(
+    String.raw`[?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|secret|password|passwd)=([^&\s"'<>{}$]{8,})`,
+    "gi",
+  ),
+  // A named key written with "=", as in a form body or a sentence.
+  new RegExp(
+    String.raw`\b(?:api[_-]?key|apikey|client[_-]?secret)\s*=\s*${VALUE}{8,})`,
+    "gi",
+  ),
+  // A plain key or token in a query string: only a value that looks generated.
+  new RegExp(
+    String.raw`[?&](?:key|token|auth)=((?=[^&\s"'<>{}$]*\d)(?=[^&\s"'<>{}$]*[A-Za-z])[^&\s"'<>{}$]{12,})`,
+    "gi",
+  ),
+  // A header that carries a key or token.
+  new RegExp(
+    String.raw`\b(?:private-token|api-token|x-api-key|api-key|apikey|x-[a-z-]*(?:token|key|secret|auth)[a-z-]*)\s*:\s*${VALUE}{8,})`,
+    "gi",
+  ),
+  new RegExp(String.raw`\bCookie\s*:\s*["']?[^\s"';=]+=([^\s"';]{8,})`, "gi"),
+  new RegExp(
+    String.raw`\bAuthorization\s*:\s*["']?(?:Basic|Token|Digest|ApiKey)\s+([^\s"'<>{}$]{8,})`,
+    "gi",
+  ),
+  new RegExp(String.raw`\bbearer\s+([^\s"'<>{}$,;)]{16,})`, "gi"),
+  // curl -u user:password, curl --user=user:password.
+  new RegExp(
+    String.raw`(?:^|\s)(?:-u|--user)[\s=]+["']?[^\s:"']+:([^\s"'<>{}$]{2,})`,
+    "g",
+  ),
+  // user:password in the address.
+  /https?:\/\/[^\s/:@]+:([^\s/@<>{}$]+)@/g,
+  // A secret in a JSON body.
+  /"(?:password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret)"\s*:\s*"([^"]{4,})"/gi,
+  // password = value, access_token: value.
+  new RegExp(
+    String.raw`\b(?:password|passwd|pwd|access[_-]?token|aws_secret_access_key|client_secret)\s*[:=]\s*${VALUE}{6,})`,
+    "gi",
+  ),
+  // MY_SERVICE_TOKEN=value, as in an exported environment variable.
+  new RegExp(
+    String.raw`\b[A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD|PASSWD)\s*=\s*${VALUE}{6,})`,
+    "g",
+  ),
+  // A .netrc entry.
+  /\blogin\s+\S+\s+password\s+(\S{4,})/gi,
 ];
 
 const PLACEHOLDER =
-  /^(your|my|xxx|\*{3}|example|changeme|redacted|token$|key$)/i;
+  /^(?:your|my[_-]|xxx|\*+$|\.{3}|example|sample|changeme|change[_-]me|replace|insert|redacted|placeholder|token$|key$|secret$|pass(?:word)?$|user(?:name)?$|string$|integer$|number$|boolean$|object$|array$)/i;
 
 /**
  * True when pasted request text holds something that looks like a credential,
  * in the usual forms: token shapes, a key in the query or a header, user and
- * password, basic authorization, a password in the address.
+ * password, basic authorization, a password in the address or a JSON body.
+ * It reads text; it cannot recognise a credential that has no tell-tale shape
+ * (a bare random string), so the vault stays the place for credentials.
  */
 export const requestHoldsCredential = (text: string): boolean =>
   containsCredential(text) ||
-  REQUEST_CREDENTIALS.some((p) => {
-    const found = p.exec(text);
-    return found !== null && !PLACEHOLDER.test(found[1] ?? "");
-  });
+  REQUEST_CREDENTIALS.some((pattern) =>
+    [...text.matchAll(pattern)].some(
+      (found) => !PLACEHOLDER.test(found[1] ?? ""),
+    ),
+  );
 
 /** Python calls that run text or other programs, or load code from data. */
 const DANGEROUS_PYTHON: { pattern: RegExp; what: string }[] = [

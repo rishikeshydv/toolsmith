@@ -37,8 +37,34 @@ class _Import:
     level: int
     # The name taken from the module; None for a plain `import module`.
     name: str | None
-    # True for an import under `if` or `try`: it may never run.
-    guarded: bool = False
+    # `try` or `if` for an import under one of those (it may never run).
+    guard: str = ''
+    # For `import a.b`, the whole dotted module (`module` holds `a`).
+    target: str = ''
+
+    @property
+    def guarded(self) -> bool:
+        """True for an import under `if` or `try`."""
+        return bool(self.guard)
+
+
+_LOCAL = 'local'
+_NESTED = 'nested'
+_LIBRARY = 'library'
+
+
+@dataclasses.dataclass
+class _Facts:
+    """What a file's always-running imports lead to."""
+
+    libraries: set[str] = dataclasses.field(default_factory=set)
+    # (module as written, the uploaded file that imports it, or None for the
+    # file itself).
+    missing: list[tuple[str, str | None]] = dataclasses.field(
+        default_factory=list)
+    # (module as written, the uploaded file that holds it).
+    misplaced: list[tuple[str, str]] = dataclasses.field(
+        default_factory=list)
 
 
 # Import chains (a re-export of a re-export) are followed this far.
@@ -96,6 +122,8 @@ class SymbolTable:
         self.notes: list[str] = []
         self._classes: dict[str, dict[str, ast.ClassDef]] = {}
         self._imports: dict[str, dict[str, _Import]] = {}
+        # Every import of a file, in order (two may bind the same name).
+        self._import_list: dict[str, list[_Import]] = {}
         # Module path (the file path without `.py` or `/__init__`) -> file.
         self._module_paths: dict[str, str] = {}
         self._segments: set[str] = set()
@@ -105,15 +133,18 @@ class SymbolTable:
                 if isinstance(node, ast.ClassDef):
                     found[node.name] = node  # The last definition wins.
             self._classes[path] = found
-            self._imports[path] = self._collect_imports(tree)
+            listed = self._collect_imports(tree)
+            self._import_list[path] = [ref for _, ref in listed]
+            # By bound name; the last import of a name is the one that counts
+            # for reading classes.
+            self._imports[path] = dict(listed)
             module_path = path.removesuffix('.py').removesuffix('/__init__')
             if module_path and module_path != '__init__':
                 self._module_paths[module_path] = path
             self._segments.update(module_path.split('/'))
         self._active: list[tuple[str, str]] = []
         self._fields_left = _MAX_TOTAL_FIELDS
-        self._missing: dict[str, list[str]] = {}
-        self._third_party: dict[str, frozenset[str]] = {}
+        self._facts_cache: dict[str, _Facts] = {}
         # Class names that a later top-level statement rebinds, by file.
         self._rebound: dict[str, set[str]] = {
             path: self._rebound_names(tree) for path, tree in modules}
@@ -137,15 +168,28 @@ class SymbolTable:
                 continue
             names: list[str] = []
             if isinstance(node, ast.Assign):
-                names = [t.id for t in node.targets
-                         if isinstance(t, ast.Name)
-                         and not (isinstance(node.value, ast.Name)
-                                  and node.value.id == t.id)]
+                names = [
+                    n.id for target in node.targets
+                    for n in ast.walk(target)
+                    if isinstance(n, ast.Name) and isinstance(
+                        n.ctx, ast.Store)
+                    and not (isinstance(node.value, ast.Name)
+                             and node.value.id == n.id)]
             elif isinstance(node, ast.AnnAssign) and isinstance(
                     node.target, ast.Name) and node.value is not None:
                 names = [node.target.id]
+            elif isinstance(node, ast.AugAssign) and isinstance(
+                    node.target, ast.Name):
+                names = [node.target.id]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                names = [n.id for n in ast.walk(node.target)
+                         if isinstance(n, ast.Name)]
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 names = [node.name]
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [
+                    a.asname or a.name.split('.')[0] for a in node.names
+                    if a.name != '*']
             rebound.update(n for n in names if n in classes_seen)
         return rebound
 
@@ -169,63 +213,91 @@ class SymbolTable:
         Returns:
             The first name of each library, for example `requests`.
         """
-        cached = self._third_party.get(path)
-        if cached is not None:
-            return cached
-        found: set[str] = set()
-        seen = {path}
-        pending = [path]
-        while pending:
-            current = pending.pop()
-            for ref in self._imports.get(current, {}).values():
-                if ref.guarded:
-                    continue
-                root = ref.module.split('.')[0]
-                if ref.level == 0 and root not in self._segments:
-                    if root and root not in sys.stdlib_module_names:
-                        found.add(root)
-                    continue
-                targets = {self._module_file(current, ref.module, ref.level)}
-                if ref.name is not None:
-                    targets.add(self._module_file(
-                        current, f'{ref.module}.{ref.name}'.strip('.'),
-                        ref.level))
-                for target in targets:
-                    if target is not None and target not in seen:
-                        seen.add(target)
-                        pending.append(target)
-        result = frozenset(found)
-        self._third_party[path] = result
-        return result
+        return frozenset(self._facts(path).libraries)
+
+    def guarded_libraries(self, path: str) -> list[tuple[str, str]]:
+        """Lists libraries imported under `if`/`try` at the top of a file.
+
+        These imports may never run, so they are not judged, but a function
+        that needs one can fail when it does not.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            Pairs of library name and the guard (`try` or `if`).
+        """
+        found: list[tuple[str, str]] = []
+        for ref in self._import_list.get(path, []):
+            if not ref.guarded or ref.level > 0:
+                continue
+            library = self.library_root(path, ref.target or ref.module,
+                                        ref.name)
+            if library is not None and (library, ref.guard) not in found:
+                found.append((library, ref.guard))
+        return found
+
+    def library_root(
+            self, importer: str, module: str, name: str | None = None,
+    ) -> str | None:
+        """Names the library an absolute import means, or None.
+
+        An import is a library when the sandbox will not find it in the
+        upload (see `_absolute_kind`) and it is not in the standard library.
+
+        Args:
+            importer: The file that imports.
+            module: The dotted module as written.
+            name: The name taken from it by `from module import name`.
+
+        Returns:
+            The first name of the library, for example `requests`.
+        """
+        ref = _Import(module, 0, name)
+        root = module.split('.')[0]
+        if not root or self._absolute_kind(importer, ref)[0] != _LIBRARY:
+            return None
+        return None if root in sys.stdlib_module_names else root
 
     @staticmethod
-    def _collect_imports(tree: ast.Module) -> dict[str, _Import]:
-        """Reads a file's imports, including those under `if` and `try`."""
-        found: dict[str, _Import] = {}
-        pending: list[tuple[ast.stmt, bool]] = [(n, False) for n in tree.body]
+    def _collect_imports(tree: ast.Module) -> list[tuple[str, _Import]]:
+        """Reads a file's imports, with the name each one binds.
+
+        Imports under `if`, `try`, `with`, loops and `match` carry the guard
+        they sit under. Imports inside functions are not read here.
+        """
+        found: list[tuple[str, _Import]] = []
+        pending: list[tuple[ast.stmt, str]] = [(n, '') for n in tree.body]
         while pending:
-            node, guarded = pending.pop(0)
+            node, guard = pending.pop(0)
             if isinstance(node, ast.ImportFrom):
                 for alias in node.names:
                     if alias.name != '*':
-                        found[alias.asname or alias.name] = _Import(
+                        found.append((alias.asname or alias.name, _Import(
                             node.module or '', node.level, alias.name,
-                            guarded)
+                            guard)))
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.asname:
-                        found[alias.asname] = _Import(
-                            alias.name, 0, None, guarded)
+                        found.append((alias.asname, _Import(
+                            alias.name, 0, None, guard)))
                     else:
                         root = alias.name.split('.')[0]
-                        found[root] = _Import(root, 0, None, guarded)
-            elif isinstance(node, ast.If):
-                pending.extend((n, True) for n in node.body + node.orelse)
-            elif isinstance(node, ast.Try):
-                inner = node.body + node.orelse + node.finalbody
-                for handler in node.handlers:
-                    inner = inner + handler.body
-                pending.extend((n, True) for n in inner)
+                        found.append((root, _Import(
+                            root, 0, None, guard, alias.name)))
+            elif isinstance(node, (
+                    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            else:
+                inner = ('try' if isinstance(node, (ast.Try, ast.TryStar))
+                         else 'if')
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, ast.stmt):
+                        pending.append((child, guard or inner))
+                    elif isinstance(child, (ast.ExceptHandler,
+                                            ast.match_case)):
+                        pending.extend(
+                            (n, guard or inner) for n in child.body)
         return found
 
     def resolver_for(self, path: str) -> typehints.Resolver:
@@ -246,21 +318,20 @@ class SymbolTable:
 
     def _module_known(
             self, importer: str, module: str, level: int) -> bool:
-        """Tells whether the upload holds a file or folder for a module."""
+        """Tells whether the upload holds a file or folder for a module.
+
+        Only relative imports are judged here (`level` above 0).
+        """
         paths = self._module_paths
-        if level > 0:
-            directory = importer.split('/')[:-1]
-            if level - 1 > len(directory):
-                return False
-            base = directory[:len(directory) - (level - 1)]
-            wanted = '/'.join(base + (module.split('.') if module else []))
-            if not wanted:
-                return True
-            return wanted in paths or any(
-                p.startswith(wanted + '/') for p in paths)
-        wanted = module.replace('.', '/')
-        return any(('/' + p + '/').find('/' + wanted + '/') >= 0
-                   for p in paths)
+        directory = importer.split('/')[:-1]
+        if level - 1 > len(directory):
+            return False
+        base = directory[:len(directory) - (level - 1)]
+        wanted = '/'.join(base + (module.split('.') if module else []))
+        if not wanted:
+            return True
+        return wanted in paths or any(
+            p.startswith(wanted + '/') for p in paths)
 
     def _relative_base(self, importer: str, level: int) -> str | None:
         """The folder a relative import starts from, as a module path."""
@@ -269,48 +340,159 @@ class SymbolTable:
             return None
         return '/'.join(directory[:len(directory) - (level - 1)])
 
-    def missing_local_imports(self, path: str) -> list[str]:
+    def missing_local_imports(
+            self, path: str) -> list[tuple[str, str | None]]:
         """Lists imports that point into the upload at a missing file.
 
         Only imports that always run are judged: one under `if` or `try`
         (`TYPE_CHECKING`, an optional dependency) may never execute.
         A relative import always points into the upload; an absolute import
-        does when its first name is a folder or file of the upload. Libraries
-        and the standard library are not judged.
+        does when the sandbox would find its first name at the top of the
+        upload. Libraries and the standard library are not judged. Uploaded
+        files the file imports are followed.
 
         Args:
             path: The file to look at.
 
         Returns:
-            The modules as written, for example `..models`.
+            Pairs of the module as written (for example `..models`) and the
+            uploaded helper that imports it (None for the file itself).
         """
-        cached = self._missing.get(path)
+        return self._facts(path).missing
+
+    def misplaced_imports(self, path: str) -> list[tuple[str, str]]:
+        """Lists imports of uploaded files the sandbox cannot find.
+
+        The sandbox puts only the top of the upload on the import path, so
+        `from pkg.b import g` finds `pkg/b.py` but not `src/pkg/b.py`.
+
+        Args:
+            path: The file to look at.
+
+        Returns:
+            Pairs of the module as written and the file that holds it.
+        """
+        return self._facts(path).misplaced
+
+    def _facts(self, path: str) -> '_Facts':
+        """Follows a file's always-running imports through the upload.
+
+        Imports under `if`, `try` and the like are not followed: they may
+        never run. An absolute import counts as an uploaded module only where
+        the sandbox will find it, at the top of the upload.
+        """
+        cached = self._facts_cache.get(path)
         if cached is not None:
             return cached
-        missing: list[str] = []
-        for ref in self._imports.get(path, {}).values():
-            if ref.name is None or ref.guarded:
-                continue
-            first = ref.module.split('.')[0]
-            if ref.level == 0 and first not in self._segments:
-                continue
-            if ref.module:
-                present = self._module_known(
-                    path, ref.module, ref.level) or self._module_known(
-                    path, f'{ref.module}.{ref.name}', ref.level)
-                written = '.' * ref.level + ref.module
-            else:
-                present = self._module_known(path, ref.name, ref.level)
-                if not present and ref.level > 0:
-                    # `from . import name`: the name may be defined in the
-                    # package's own `__init__`, which cannot be checked here.
-                    base = self._relative_base(path, ref.level)
-                    present = base is not None and base in self._module_paths
-                written = '.' * ref.level + ref.name
-            if not present and written not in missing:
-                missing.append(written)
-        self._missing[path] = missing
-        return missing
+        facts = _Facts()
+        seen = {path}
+        pending = [path]
+        while pending:
+            current = pending.pop()
+            where = None if current == path else current
+            for ref in self._import_list.get(current, []):
+                if ref.guarded:
+                    continue
+                if ref.level > 0:
+                    present = self._relative_present(current, ref)
+                    written = '.' * ref.level + (
+                        ref.module or ref.name or '')
+                    targets = {self._module_file(
+                        current, ref.module, ref.level)}
+                    if ref.name is not None:
+                        targets.add(self._module_file(
+                            current, f'{ref.module}.{ref.name}'.strip('.'),
+                            ref.level))
+                else:
+                    kind, found = self._absolute_kind(current, ref)
+                    module = ref.target or ref.module
+                    if kind == _LIBRARY:
+                        root = module.split('.')[0]
+                        if root and root not in sys.stdlib_module_names:
+                            facts.libraries.add(root)
+                        continue
+                    if kind == _NESTED:
+                        entry = (module, found or '')
+                        if entry not in facts.misplaced:
+                            facts.misplaced.append(entry)
+                        continue
+                    present = self._absolute_present(ref)
+                    written = module
+                    targets = self._absolute_targets(ref)
+                if not present:
+                    missing_entry = (written, where)
+                    if missing_entry not in facts.missing:
+                        facts.missing.append(missing_entry)
+                for target in targets:
+                    if target is not None and target not in seen:
+                        seen.add(target)
+                        pending.append(target)
+        self._facts_cache[path] = facts
+        return facts
+
+    def _absolute_kind(
+            self, importer: str, ref: _Import) -> tuple[str, str | None]:
+        """Tells what an absolute import points at, as the sandbox sees it.
+
+        Returns:
+            `_LOCAL` for a module at the top of the upload, `_NESTED` (with
+            its file) for one the upload holds deeper down, in the importing
+            file's own folder tree, where the sandbox does not look, and
+            `_LIBRARY` for anything else. A folder that only shares a library's
+            name (`tools/yaml/`) is not the library's module.
+        """
+        paths = self._module_paths
+        module = ref.target or ref.module
+        wanted = module.replace('.', '/')
+        sub = f'{wanted}/{ref.name}' if ref.name else None
+        if wanted in paths or (sub is not None and sub in paths):
+            return _LOCAL, None
+        # A folder without `__init__` is a namespace package. A bare
+        # `import name` of one stays a library (the pinned package wins).
+        if (ref.name is not None or '.' in module) and any(
+                p.startswith(wanted + '/') for p in paths):
+            return _LOCAL, None
+        for path in paths.values():
+            module_path = path.removesuffix('.py').removesuffix('/__init__')
+            for candidate in (wanted, sub):
+                if candidate and module_path.endswith('/' + candidate):
+                    prefix = module_path[:-len(candidate)]
+                    if importer.startswith(prefix):
+                        return _NESTED, path
+        return _LIBRARY, None
+
+    def _absolute_present(self, ref: _Import) -> bool:
+        """Tells whether an absolute import's module is in the upload."""
+        paths = self._module_paths
+        wanted = (ref.target or ref.module).replace('.', '/')
+        if wanted in paths:
+            return True
+        if ref.name:
+            sub = f'{wanted}/{ref.name}'
+            return sub in paths or any(p.startswith(sub + '/') for p in paths)
+        return any(p.startswith(wanted + '/') for p in paths)
+
+    def _absolute_targets(self, ref: _Import) -> set[str | None]:
+        """The uploaded files an absolute import runs, packages included."""
+        wanted = (ref.target or ref.module).split('.')
+        parts = [*wanted, ref.name] if ref.name else wanted
+        return {
+            self._module_paths.get('/'.join(parts[:i]))
+            for i in range(1, len(parts) + 1)}
+
+    def _relative_present(self, importer: str, ref: _Import) -> bool:
+        """Tells whether a relative import points at something uploaded."""
+        if ref.module:
+            return self._module_known(
+                importer, ref.module, ref.level) or self._module_known(
+                importer, f'{ref.module}.{ref.name}', ref.level)
+        present = self._module_known(importer, ref.name or '', ref.level)
+        if not present:
+            # `from . import name`: the name may be defined in the package's
+            # own `__init__`, which cannot be checked here.
+            base = self._relative_base(importer, ref.level)
+            present = base is not None and base in self._module_paths
+        return present
 
     # --- Finding files and classes ---
 
@@ -471,6 +653,10 @@ class SymbolTable:
             return None
         if kind == 'pydantic':
             self.pydantic_used = True
+        if kind == 'dataclass' and self._without_init(cls):
+            raise typehints.UnsupportedTypeError(
+                f'{cls.name}: a dataclass with init=False has no '
+                'constructor to build it with')
         if not self._active:
             self._fields_left = _MAX_TOTAL_FIELDS
         if key in self._active or len(self._active) >= _MAX_DEPTH:
@@ -486,6 +672,15 @@ class SymbolTable:
                 return self._object(path, cls, kind)
         finally:
             self._active.pop()
+
+    @staticmethod
+    def _without_init(cls: ast.ClassDef) -> bool:
+        """Tells whether a class is declared `@dataclass(init=False)`."""
+        return any(
+            isinstance(d, ast.Call) and _last_name(d.func) == 'dataclass'
+            and any(k.arg == 'init' and isinstance(k.value, ast.Constant)
+                    and k.value.value is False for k in d.keywords)
+            for d in cls.decorator_list)
 
     def _enum(self, cls: ast.ClassDef) -> dict[str, Any]:
         values: list[Any] = []

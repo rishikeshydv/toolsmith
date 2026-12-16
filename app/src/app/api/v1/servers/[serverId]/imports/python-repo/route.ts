@@ -20,7 +20,7 @@ export async function POST(
   return handle(
     request,
     async ({ db, caller, body }) => {
-      await getServer(db, caller, serverId);
+      const server = await getServer(db, caller, serverId);
       const parsed = bodySchema.safeParse(body);
       if (!parsed.success) {
         throw new AppError(
@@ -33,7 +33,11 @@ export async function POST(
           })),
         );
       }
-      const analysis = await analyzePython(parsed.data, caller.userId);
+      const analysis = await analyzePython(
+        parsed.data,
+        caller.userId,
+        (server.requirements as string[] | null) ?? [],
+      );
       return importWithSuggestions(db, caller, serverId, analysis);
     },
     200,

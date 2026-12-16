@@ -33,11 +33,23 @@ class FileIn(pydantic.BaseModel):
     content: Annotated[str, pydantic.Field(max_length=repo.MAX_FILE_BYTES)]
 
 
+Requirements = Annotated[
+    list[Annotated[str, pydantic.Field(max_length=300)]],
+    pydantic.Field(max_length=100)]
+
+
 class AnalyzeRequest(pydantic.BaseModel):
-    """Files to analyze together."""
+    """Files to analyze together.
+
+    Attributes:
+        files: The Python files.
+        requirements: The server's pinned requirements (`numpy==1.26.0`),
+          which decide what the tools may import.
+    """
 
     files: Annotated[
         list[FileIn], pydantic.Field(min_length=1, max_length=MAX_FILES)]
+    requirements: Requirements = []
 
 
 class AnalyzeRepoRequest(pydantic.BaseModel):
@@ -45,6 +57,7 @@ class AnalyzeRepoRequest(pydantic.BaseModel):
 
     url: Annotated[str, pydantic.Field(max_length=300)]
     path: Annotated[str, pydantic.Field(max_length=300)] = ''
+    requirements: Requirements = []
 
 
 def _error(
@@ -59,10 +72,11 @@ def _error(
 
 def _respond(
         files: list[analyzer.SourceFile],
+        requirements: list[str],
         notes: list[str] | None = None,
 ) -> responses.JSONResponse:
     try:
-        outcome = isolated.run(files)
+        outcome = isolated.run(files, requirements)
     except isolated.BusyError:
         return _error(
             503, 'busy', 'too many analyses are running; try again shortly')
@@ -157,7 +171,8 @@ def create_app() -> fastapi.FastAPI:
                 400, 'too_large',
                 'the files add up to more than 10 MB; send fewer files')
         return _respond([
-            analyzer.SourceFile(f.path, f.content) for f in request.files])
+            analyzer.SourceFile(f.path, f.content) for f in request.files],
+            request.requirements)
 
     @app.post('/v1/analyze-repo', dependencies=guarded)
     def analyze_repo(request: AnalyzeRepoRequest) -> Any:
@@ -167,6 +182,6 @@ def create_app() -> fastapi.FastAPI:
         except repo.RepoError as e:
             return _error(400, 'invalid_source', str(e), [
                 {'path': request.url, 'message': str(e)}])
-        return _respond(files, notes)
+        return _respond(files, request.requirements, notes)
 
     return app

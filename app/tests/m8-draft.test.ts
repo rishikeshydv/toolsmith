@@ -15,6 +15,7 @@ import {
   acceptSuggestion,
   updateWorkspaceSettings,
 } from "../src/server/suggestions-service";
+import { requestHoldsCredential } from "../src/shared/security-score";
 import { makeEnv } from "./helpers";
 import { startModelStandIn } from "./helpers-model";
 
@@ -438,5 +439,60 @@ describe("M8-T9 a REST tool drafted from pasted text", () => {
         includeSuggested: true,
       }),
     ).toEqual([]);
+  });
+
+  test("test_M8_verify2_more_pasted_credential_forms_are_caught", () => {
+    const pasted = [
+      `curl https://api.example.com/x -d '{"password":"hunter2hunter2"}'`,
+      `curl https://api.example.com/x -H "Cookie: session=9f8e7d6c5b4a3921"`,
+      `export STRIPE_TOKEN=9f8e7d6c5b4a3921`,
+      `machine api.example.com login alice password s3cretpass`,
+      `curl https://api.example.com/x -H "authorization: bearer 9f8e7d6c5b4a39219f8e"`,
+      `curl https://api.example.com/x -H "Private-Token: 9f8e7d6c5b4a3921"`,
+      `curl https://api.example.com/x -H "Api-Token: 9f8e7d6c5b4a3921"`,
+      `curl -u admin:pw https://api.example.com/x`,
+      `curl --user=admin:s3cretpass https://api.example.com/x`,
+      `curl https://api.example.com/x -H "X-Auth-Token: 9f8e7d6c5b4a3921"`,
+    ];
+    for (const text of pasted) {
+      expect(requestHoldsCredential(text), text).toBe(true);
+    }
+  });
+
+  test("test_M8_verify2_ordinary_documentation_is_not_mistaken_for_a_credential", () => {
+    const ordinary = [
+      `curl -u user:pass https://api.example.com/x`,
+      `curl -u username:password https://api.example.com/x`,
+      `https://user:password@host.example.com/path`,
+      `Fields: password: string, email: string`,
+      `GET /items?key=created_at_desc lists newest first`,
+      `curl "https://api.example.com/x?api_key=REPLACE_ME"`,
+      `curl "https://api.example.com/x?api_key=INSERT_YOUR_KEY_HERE"`,
+      `curl -H "Authorization: Bearer $TOKEN" https://api.example.com/x`,
+      `curl -H "Authorization: Bearer <access_token>" https://api.example.com/x`,
+      `curl -H "X-API-Key: {api_key}" https://api.example.com/x`,
+      `The password must be at least 12 characters; send it in the body.`,
+      `export API_TOKEN=<your token>`,
+    ];
+    for (const text of ordinary) {
+      expect(requestHoldsCredential(text), text).toBe(false);
+    }
+  });
+
+  test("test_M8_verify2_a_credential_anywhere_in_the_models_answer_is_not_saved", async () => {
+    for (const over of [
+      { description: "Fetch a pet. Use password=hunter2hunter2 to log in." },
+      { assumptions: 'Send the header "X-API-Key: 9f8e7d6c5b4a3921".' },
+      {
+        description: "Fetch a pet. Pass api_key=9f8e7d6c5b4a3921 in the query.",
+      },
+    ]) {
+      const c = await newServer("m8-ver2-out");
+      model.answer(() => answer(draft(over)));
+      const error = await drafted(c).catch((e: unknown) => e);
+      expect((error as AppError).code, JSON.stringify(over)).toBe(
+        "draft_invalid",
+      );
+    }
   });
 });

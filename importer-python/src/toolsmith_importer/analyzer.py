@@ -16,6 +16,7 @@ from typing import Any
 
 from toolsmith_importer import classes
 from toolsmith_importer import docstrings
+from toolsmith_importer import packages
 from toolsmith_importer import typehints
 
 _TOOL_NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
@@ -358,19 +359,20 @@ def _injected_types() -> frozenset[str]:
     return _injected_types_for(os.environ.get('IMPORTER_INJECTED_TYPES', ''))
 
 
-# Libraries the sandbox has besides the standard library, by import name,
-# named in IMPORTER_AVAILABLE_PACKAGES (comma separated): the packages pinned
-# for the server. Anything else a function imports cannot run there.
-_PIN_ONLY = 'pydantic'
-
-
 @functools.lru_cache(maxsize=8)
 def _available_for(listed: str) -> frozenset[str]:
-    return frozenset(n.strip() for n in listed.split(',') if n.strip())
+    return frozenset(
+        n.strip().lower() for n in listed.split(',') if n.strip())
 
 
-def _available_packages() -> frozenset[str]:
-    return _available_for(os.environ.get('IMPORTER_AVAILABLE_PACKAGES', ''))
+def _available_packages(requirements: Sequence[str]) -> frozenset[str]:
+    """The libraries a tool can import: the server's pins and the env list.
+
+    IMPORTER_AVAILABLE_PACKAGES (comma separated import names) adds libraries
+    for every server, for example ones the sandbox image ships.
+    """
+    return packages.import_names(requirements) | _available_for(
+        os.environ.get('IMPORTER_AVAILABLE_PACKAGES', ''))
 
 
 def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
@@ -441,8 +443,8 @@ def _injected_params(
 
 
 def _runtime_reasons(
-        table: 'classes.SymbolTable', path: str,
-        func: _FunctionNode) -> list[str]:
+        table: 'classes.SymbolTable', path: str, func: _FunctionNode,
+        available: frozenset[str]) -> list[str]:
     """Why a function certainly cannot run in the sandbox (may be none)."""
     reasons = [
         f"takes the injected context '{name}: {type_name}', which only the "
@@ -450,16 +452,101 @@ def _runtime_reasons(
         for name, type_name, has_default in _injected_params(
             func, table, path)
         if not has_default]
+    for module, where in table.missing_local_imports(path):
+        inside = f" (in '{where}')" if where else ''
+        reasons.append(
+            f"imports '{module}'{inside}, which is not in the upload")
     reasons.extend(
-        f"imports '{module}', which is not in the upload"
-        for module in table.missing_local_imports(path))
-    available = _available_packages()
+        f"imports '{module}', which the upload keeps in '{file}', but the "
+        'sandbox finds modules only at the top of the upload; import the '
+        'folder that holds it'
+        for module, file in table.misplaced_imports(path))
     reasons.extend(
-        f"imports '{library}', which the sandbox does not have (it is not "
-        'in the standard library, the upload or the pinned packages)'
+        f"imports '{library}', an agent framework the sandbox cannot provide"
         for library in sorted(table.third_party_imports(path))
-        if library not in available and library != _PIN_ONLY)
+        if packages.is_agent_framework(library)
+        and not packages.is_available(library, available))
     return reasons
+
+
+def _pin_warnings(
+        table: 'classes.SymbolTable', path: str, func: _FunctionNode,
+        available: frozenset[str]) -> list[str]:
+    """Warnings about imports that may stop a saved tool from running."""
+    name = f'{path}::{func.name}'
+    libraries = sorted(
+        library for library in table.third_party_imports(path)
+        if not packages.is_available(library, available))
+    warnings: list[str] = []
+    if libraries:
+        listed = ', '.join(f"'{library}'" for library in libraries)
+        warnings.append(
+            f"{name}: imports {listed}, which must be pinned in the "
+            "server's requirements to run")
+    lazy = [(library, 'under try/if')
+            for library, _ in table.guarded_libraries(path)]
+    lazy.extend(_hidden_imports(table, path, func))
+    reported: set[tuple[str, str]] = set()
+    for library, how in lazy:
+        if ((library, how) in reported or library in libraries
+                or packages.is_available(library, available)):
+            continue
+        reported.add((library, how))
+        if library:
+            warnings.append(
+                f"{name}: may fail at run time: imports '{library}' {how}, "
+                'which the analysis cannot follow')
+        else:
+            warnings.append(
+                f'{name}: may fail at run time: imports a module chosen at '
+                f'run time {how}')
+    return warnings
+
+
+def _hidden_imports(
+        table: 'classes.SymbolTable', path: str,
+        func: _FunctionNode) -> list[tuple[str, str]]:
+    """Imports a function makes that a look at the file's top cannot see.
+
+    Returns:
+        Pairs of library and how it is imported (`inside the function`,
+        `with __import__`, `with importlib`). The library is empty when the
+        module name is computed.
+    """
+    found: list[tuple[str, str]] = []
+    roots: list[tuple[str, str | None]]
+    for node in ast.walk(func):
+        if isinstance(node, ast.Import):
+            roots = [(a.name, None) for a in node.names]
+            how = 'inside the function'
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            roots = [(node.module or '', a.name) for a in node.names]
+            how = 'inside the function'
+        elif isinstance(node, ast.Call):
+            callee = node.func
+            if isinstance(callee, ast.Name) and callee.id == '__import__':
+                how = 'with __import__'
+            elif isinstance(callee, ast.Name) and callee.id == 'import_module':
+                how = 'with importlib'
+            elif (isinstance(callee, ast.Attribute)
+                  and callee.attr == 'import_module'):
+                how = 'with importlib'
+            else:
+                continue
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Constant) and isinstance(
+                    first.value, str):
+                roots = [(first.value, None)]
+            else:
+                found.append(('', how))
+                continue
+        else:
+            continue
+        for module, name in roots:
+            library = table.library_root(path, module, name)
+            if library is not None:
+                found.append((library, how))
+    return found
 
 
 def _needs_runtime(reasons: list[str]) -> str:
@@ -644,7 +731,9 @@ def _count_functions(tree: ast.Module) -> int:
     return total
 
 
-def analyze(files: Sequence[SourceFile]) -> Analysis:
+def analyze(
+        files: Sequence[SourceFile],
+        requirements: Sequence[str] = ()) -> Analysis:
     """Reads Python files and describes the functions that can be tools.
 
     The files are read together and all-or-nothing: if any file has a syntax
@@ -652,6 +741,10 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
 
     Args:
         files: The files to read. Paths must be unique.
+        requirements: The server's pinned requirements (`numpy==1.26.0`).
+          Libraries they provide, and those in IMPORTER_AVAILABLE_PACKAGES,
+          are available to the tools; any other library a tool imports is
+          saved with a warning.
 
     Returns:
         The tool definitions, skipped functions and warnings.
@@ -690,7 +783,9 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
     pending: list[tuple[SourceFile, ast.Module, _FunctionNode, str]] = []
     runtime_bound: list[RuntimeBound] = []
     answer_bytes = 0
-    pin_needed = False
+    available = _available_packages(requirements)
+    # Saved tools with something the analysis could not settle (`file::name`).
+    unsettled: set[str] = set()
 
     for file, tree in trees:
         exported = _exported_names(tree)
@@ -725,7 +820,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                     item, f'a tool named {node.name} already comes from '
                     f'{used_names[node.name]}'))
             else:
-                reasons = _runtime_reasons(table, file.path, node)
+                reasons = _runtime_reasons(table, file.path, node, available)
                 if answer_bytes > MAX_ANSWER_BYTES:
                     skipped.append(Skipped(
                         item, 'the answer is too large (more than '
@@ -762,8 +857,11 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
                         'cannot be stored'))
                     continue
                 definitions.append(definition)
-                pin_needed = pin_needed or (
-                    _PIN_ONLY in table.third_party_imports(file.path))
+                import_warnings = _pin_warnings(
+                    table, file.path, node, available)
+                warnings.extend(import_warnings)
+                if import_warnings:
+                    unsettled.add(item)
                 used_names[node.name] = item
 
         if exported is not None:
@@ -791,7 +889,7 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
         name = node.name.lstrip('_') if kind == 'private' else node.name
         if (len(candidates) >= _MAX_CANDIDATES or name in taken
                 or not _TOOL_NAME.match(name)
-                or _runtime_reasons(table, file.path, node)):
+                or _runtime_reasons(table, file.path, node, available)):
             continue
         if file.path not in imports_of:
             imports_of[file.path] = _import_lines(file, tree)
@@ -802,12 +900,11 @@ def analyze(files: Sequence[SourceFile]) -> Analysis:
             candidates.append(candidate)
             taken.add(name)
     warnings.extend(dict.fromkeys(table.notes))
-    if (_PIN_ONLY not in _available_packages()
-            and (table.pydantic_used or pin_needed)):
-        warnings.append(
-            'these tools use pydantic, which the sandbox only has when it is '
-            'pinned in the server requirements; pin pydantic to run them')
-    runnable = [str(d['source']['file']) + '::' + str(d['source']['function'])
-                for d in definitions]
+    # Saved tools for which no missing import was found. Not a promise that
+    # they run: imports the analysis cannot see are warnings of their own.
+    runnable = [
+        item for d in definitions
+        if (item := str(d['source']['file']) + '::'
+            + str(d['source']['function'])) not in unsettled]
     return Analysis(
         definitions, skipped, warnings, candidates, runtime_bound, runnable)

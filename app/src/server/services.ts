@@ -283,7 +283,7 @@ export async function updateTool(
 ): Promise<ToolRecord> {
   const existing = await loadTool(db, caller, toolId);
   const server = await loadServer(db, caller, existing.serverId);
-  const definition = parseOrThrow(toolDefinitionSchema, input);
+  const proposed = parseOrThrow(toolDefinitionSchema, input);
 
   return db.transaction(async (tx) => {
     await lockServer(tx, existing.serverId);
@@ -302,6 +302,16 @@ export async function updateTool(
         "this tool has no proposed change waiting to be accepted",
       );
     }
+
+    // A proposed change brings the new description, inputs and source; the name
+    // and credential stay as the tool has them now, whatever they were when
+    // the change was proposed.
+    const live = options.clearPending
+      ? (await readVersion(tx, tool, tool.currentVersion)).definition
+      : null;
+    const definition = live
+      ? { ...proposed, name: live.name, authRef: live.authRef }
+      : proposed;
 
     await assertAuthRefExists(tx, server.workspaceId, definition.authRef);
     if (definition.name !== tool.name) {

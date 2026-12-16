@@ -70,7 +70,7 @@ const MAX_WARNINGS = 1000;
 /** The runtime-bound functions shown in a report: at most this many, and this many bytes of schemas. */
 const MAX_RUNTIME_BOUND = 500;
 const MAX_RUNTIME_BOUND_BYTES = 2 * 1024 * 1024;
-/** Tool names listed in the "can run" line of a report. */
+/** Tool names listed in the "no missing imports found" line of a report. */
 const MAX_RUNNABLE_NAMED = 50;
 
 /** Keeps a report list to `max` entries, ending with a count of the rest. */
@@ -121,6 +121,7 @@ function releasePythonSlot() {
 export async function analyzePython(
   source: PythonSource,
   owner = "anonymous",
+  requirements: string[] = [],
 ): Promise<ParsedImport> {
   const busy = () =>
     new AppError(
@@ -150,7 +151,7 @@ export async function analyzePython(
   try {
     held = await acquirePythonSlot();
     if (!held) throw busy();
-    return await analyzePythonNow(source);
+    return await analyzePythonNow(source, requirements);
   } finally {
     if (held) releasePythonSlot();
     const left = (pythonRunning.get(owner) ?? 1) - 1;
@@ -159,13 +160,21 @@ export async function analyzePython(
   }
 }
 
-async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
+async function analyzePythonNow(
+  source: PythonSource,
+  requirements: string[],
+): Promise<ParsedImport> {
+  // The importer accepts at most 100 pins of 300 characters; more is not worth a refusal.
+  requirements = requirements.filter((r) => r.length <= 300).slice(0, 100);
   const base = process.env["IMPORTER_URL"] ?? "http://localhost:8081";
   const token = process.env["IMPORTER_TOKEN"];
   const [endpoint, payload] =
     "files" in source
-      ? ["/v1/analyze", { files: source.files }]
-      : ["/v1/analyze-repo", { url: source.url, path: source.path ?? "" }];
+      ? ["/v1/analyze", { files: source.files, requirements }]
+      : [
+          "/v1/analyze-repo",
+          { url: source.url, path: source.path ?? "", requirements },
+        ];
 
   let response: Response;
   try {
@@ -256,7 +265,7 @@ async function analyzePythonNow(source: PythonSource): Promise<ParsedImport> {
     warnings: [
       ...(canRun.length > 0
         ? [
-            `can run in the sandbox (they use only the standard library, the uploaded files and pinned packages): ${cap(
+            `no missing imports found (not a guarantee that they run: imports inside functions, under try or if, or made with __import__ or importlib are not checked, see the warnings of each tool): ${cap(
               canRun,
               MAX_RUNNABLE_NAMED,
               (n) => `and ${n} more`,

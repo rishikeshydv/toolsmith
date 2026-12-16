@@ -21,7 +21,7 @@ export async function POST(
     request,
     async ({ db, caller, body }) => {
       // Membership is checked first, so strangers cannot trigger an analysis.
-      await getServer(db, caller, serverId);
+      const server = await getServer(db, caller, serverId);
       const parsed = bodySchema.safeParse(body);
       if (!parsed.success) {
         throw new AppError(
@@ -37,6 +37,7 @@ export async function POST(
       const analysis = await analyzePython(
         { files: parsed.data.files },
         caller.userId,
+        (server.requirements as string[] | null) ?? [],
       );
       return importWithSuggestions(db, caller, serverId, analysis);
     },

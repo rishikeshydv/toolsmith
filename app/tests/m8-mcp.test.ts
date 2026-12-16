@@ -1667,4 +1667,69 @@ describe("M8 verification: names that are also names of JavaScript objects", () 
       await up.close();
     }
   });
+
+  test("test_M8_verify2_accepting_a_stale_proposal_keeps_the_name_and_credential_the_tool_has_now", async () => {
+    const state = {
+      tools: [
+        {
+          name: "alpha",
+          description: "Alpha.",
+          inputSchema: {
+            type: "object",
+            properties: { v: { type: "string" } },
+          },
+        },
+      ],
+    };
+    const up = await startMcpUpstream({ tools: () => state.tools });
+    try {
+      const c = await newServer("m8-ver2-b8");
+      for (const name of ["first", "second"]) {
+        await createSecret(env.db, c.caller, c.workspaceId, {
+          name,
+          secret: { type: "bearer", token: `tok_${name}0123456789abcdef` },
+        });
+      }
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url, secret: "first" },
+        local,
+      );
+      state.tools[0] = {
+        ...state.tools[0]!,
+        description: "Alpha, changed upstream.",
+      };
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const alpha = (
+        await listTools(env.db, c.caller, c.server.id, {
+          includeSuggested: true,
+        })
+      ).find((t) => t.definition.name === "alpha")!;
+      // After the proposal was made, the person renames the tool and changes its credential.
+      await updateTool(env.db, c.caller, alpha.id, {
+        ...alpha.definition,
+        name: "alpha_mine",
+        authRef: "secret:second",
+      });
+      await acceptSuggestion(env.db, c.caller, alpha.id);
+      const after = (
+        await listTools(env.db, c.caller, c.server.id, {
+          includeSuggested: true,
+        })
+      ).find((t) => t.id === alpha.id)!;
+      expect(after.definition.name).toBe("alpha_mine");
+      expect(after.definition.authRef).toBe("secret:second");
+      expect(after.definition.description).toBe("Alpha, changed upstream.");
+    } finally {
+      await up.close();
+    }
+  });
 });

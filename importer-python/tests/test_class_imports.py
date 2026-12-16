@@ -45,7 +45,11 @@ def test_M9_T3_an_absolute_import_below_a_source_folder():
     result = run(
         ('src/pkg/models.py', MODELS),
         ('src/pkg/tools/a.py', tool_file('from pkg.models import Q')))
-    assert arg(result)['properties']['region'] == {'type': 'string'}
+    # The class is read, but the sandbox cannot find `pkg` below `src/`, so
+    # the function is described and not saved (see test_m9_attempt2).
+    [bound] = result.runtime_bound
+    region = bound.input_schema['properties']['args']['properties']['region']
+    assert region == {'type': 'string'}
 
 
 def test_M9_T3_an_alias_and_a_module_attribute():
@@ -163,6 +167,8 @@ def test_M9_T3_a_missing_file_is_named_in_the_reason():
 
 def test_M9_T3_a_class_from_a_package_that_was_not_uploaded_stays_generic():
     result = run(('a.py', tool_file('from elsewhere import Q')))
+    # An unknown library is a pin to add, not a refusal: the type is the
+    # only problem.
     assert result.skipped[0].reason.startswith(
-        "parameter 'args' has an unsupported type (Q); also needs a "
-        "runtime: imports 'elsewhere'")
+        "parameter 'args' has an unsupported type (Q)")
+    assert 'needs a runtime' not in result.skipped[0].reason

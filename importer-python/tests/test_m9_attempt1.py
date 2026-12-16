@@ -21,12 +21,11 @@ def f(url: str) -> str:
     """Fetches."""
     return requests.get(url).text
 '''))
-    assert result.definitions == []
-    [skipped] = result.skipped
-    assert skipped.reason.startswith('needs a runtime: ')
-    assert "imports 'requests'" in skipped.reason
-    [bound] = result.runtime_bound
-    assert bound.input_schema['properties'] == {'url': {'type': 'string'}}
+    # Attempt 2: an unpinned library is a warning (pin it), not a refusal.
+    assert [d['name'] for d in result.definitions] == ['f']
+    assert result.runtime_bound == []
+    assert any("imports 'requests'" in w and 'pinned' in w
+               for w in result.warnings)
 
 
 def test_M9_V1_a_package_named_in_the_available_list_is_fine(monkeypatch):
@@ -48,9 +47,10 @@ def test_M9_V1_a_first_party_module_that_is_not_uploaded_needs_a_runtime():
 def metrics(q: str) -> str:
     return q
 '''))
-    assert result.definitions == []
-    [bound] = result.runtime_bound
-    assert "imports 'agent_pkg'" in bound.reasons[0]
+    # Attempt 2: a package that is not uploaded cannot be told from a library
+    # that is not pinned, so it is a pin warning too.
+    assert [d['name'] for d in result.definitions] == ['metrics']
+    assert any("imports 'agent_pkg'" in w for w in result.warnings)
 
 
 def test_M9_V1_stdlib_guarded_and_uploaded_imports_stay_runnable():
@@ -78,8 +78,8 @@ def test_M9_V1_a_third_party_import_in_an_uploaded_helper_counts():
     result = run(
         ('helper.py', 'import requests\n'),
         ('t.py', 'import helper\n\n\ndef f(a: int) -> int:\n    return a\n'))
-    assert result.definitions == []
-    assert "imports 'requests'" in result.runtime_bound[0].reasons[0]
+    assert [d['name'] for d in result.definitions] == ['f']
+    assert any("imports 'requests'" in w for w in result.warnings)
 
 
 def test_M9_V1_every_saved_tool_is_listed_as_able_to_run():

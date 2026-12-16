@@ -110,9 +110,35 @@ describe("M9 the importer's verdicts reach the import report", () => {
       { files: fixture.files },
       "m9-run-user",
     );
-    const line = analysis.warnings.find((w) => w.includes("can run"));
+    const line = analysis.warnings.find((w) =>
+      w.includes("no missing imports found"),
+    );
     expect(line).toContain("slug_for");
-    expect(line).toMatch(/standard library|uploaded|pinned/);
+    // It says what was looked at and does not promise that the tools run.
+    expect(line).toMatch(/not a guarantee/);
+    expect(line).toMatch(/inside functions|inside a function/);
+    expect(analysis.warnings.join(" ")).not.toMatch(/can run in the sandbox/);
+  });
+
+  test("test_M9_W1_the_servers_pinned_requirements_go_to_the_importer", async () => {
+    const bodies: unknown[] = [];
+    vi.stubGlobal("fetch", (_url: string | URL, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Promise.resolve(Response.json(fixture));
+    });
+    await analyzePython({ files: fixture.files }, "m9-req-user", [
+      "numpy==1.26.0",
+      "PyYAML==6.0",
+    ]);
+    await analyzePython({ url: "https://github.com/o/r" }, "m9-req-user", [
+      "numpy==1.26.0",
+    ]);
+    await analyzePython({ files: fixture.files }, "m9-req-user");
+    expect(bodies[0]).toMatchObject({
+      requirements: ["numpy==1.26.0", "PyYAML==6.0"],
+    });
+    expect(bodies[1]).toMatchObject({ requirements: ["numpy==1.26.0"] });
+    expect(bodies[2]).toMatchObject({ requirements: [] });
   });
 
   test("test_M9_V1_a_long_runnable_list_is_cut_with_a_count", async () => {
@@ -128,7 +154,9 @@ describe("M9 the importer's verdicts reach the import report", () => {
       { files: fixture.files },
       "m9-run-user2",
     );
-    const line = analysis.warnings.find((w) => w.includes("can run"))!;
+    const line = analysis.warnings.find((w) =>
+      w.includes("no missing imports found"),
+    )!;
     expect(line).toContain("and 250 more");
     expect(line.length).toBeLessThan(2000);
   });

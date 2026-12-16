@@ -1,9 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
-import {
-  containsCredential,
-  requestHoldsCredential,
-} from "../shared/security-score";
+import { requestHoldsCredential } from "../shared/security-score";
 import {
   toolDefinitionSchema,
   type ToolDefinition,
@@ -91,7 +88,7 @@ function buildDefinition(raw: Draft): ToolDefinition {
       "the tool name must start with a letter and use letters, digits, '_' or '-'",
     );
   // Whatever the model wrote is data too: a credential in it is never saved.
-  if (containsCredential(JSON.stringify(raw)))
+  if (requestHoldsCredential(JSON.stringify(raw)))
     invalid("the answer holds something that looks like a credential");
   const description = clean(raw.description, 1024);
   if (!description) invalid("the description is empty");

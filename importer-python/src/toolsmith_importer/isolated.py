@@ -61,6 +61,7 @@ class Outcome:
 def _child(
         connection: Any,
         files: list[tuple[str, str]],
+        requirements: list[str],
         cpu_seconds: int,
         memory_bytes: int,
 ) -> None:
@@ -72,7 +73,7 @@ def _child(
         except (ValueError, OSError):
             pass  # Not supported here; the CPU limit and deadline remain.
         sources = [analyzer.SourceFile(p, c) for p, c in files]
-        result = analyzer.analyze(sources)
+        result = analyzer.analyze(sources, requirements)
         connection.send(Outcome('ok', {
             'definitions': result.definitions,
             'skipped': [(s.item, s.reason) for s in result.skipped],
@@ -110,11 +111,15 @@ def _resident_bytes(pid: int | None) -> int:
         return 0
 
 
-def run(files: Sequence[analyzer.SourceFile]) -> Outcome:
+def run(
+        files: Sequence[analyzer.SourceFile],
+        requirements: Sequence[str] = (),
+) -> Outcome:
     """Analyses the files in a child process.
 
     Args:
         files: The files to analyse together.
+        requirements: The server's pinned requirements.
 
     Returns:
         What the child produced.
@@ -132,6 +137,7 @@ def run(files: Sequence[analyzer.SourceFile]) -> Outcome:
         process = context.Process(
             target=_child,
             args=(child, [(f.path, f.content) for f in files],
+                  list(requirements),
                   CPU_SECONDS, MEMORY_BYTES),
             daemon=True)
         process.start()

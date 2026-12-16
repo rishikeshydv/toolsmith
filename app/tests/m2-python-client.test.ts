@@ -141,6 +141,7 @@ describe("M2 Python importer client", () => {
     expect(JSON.parse(init.body as string)).toEqual({
       url: "https://github.com/o/r",
       path: "src",
+      requirements: [],
     });
   });
 
