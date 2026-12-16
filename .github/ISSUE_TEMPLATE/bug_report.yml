@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as the README or the guide says it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a security problem, do not use this form: see [SECURITY.md](https://github.com/rishikeshydv/toolsmith/blob/main/SECURITY.md).
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows the problem. Include what you imported or typed, and which feature you used.
+      placeholder: |
+        1. Run `make dev`
+        2. Create a server and import ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Include the exact error message, and any output from the terminal running `make dev`. Remove any credentials first.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit or branch
+      description: The output of `git rev-parse --short HEAD`, or the branch you are on.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, and the versions of Node, Go and Python. Say whether you used `make dev` or ran a service by itself, and whether data was in memory (the default) or on disk or in Postgres.
+    validations:
+      required: true

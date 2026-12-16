@@ -1,0 +1,23 @@
+name: Documentation request
+description: Something in the docs is missing, wrong or confusing
+labels: [documentation]
+body:
+  - type: input
+    id: where
+    attributes:
+      label: Where
+      description: The file or page, for example `README.md` or `docs/guide.md`, and the section.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is missing, wrong or confusing
+      description: If a command or link did not work, paste what you ran and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What would have helped
+      description: Optional. A suggested wording is welcome, and so is a pull request.

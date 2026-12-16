@@ -105,7 +105,7 @@ The second verifier (`docs/verification/M2-2.md`) found a longer tail of edge ca
 ## M4 sandbox (decided while building)
 
 - **The Python sandbox is a fresh confined process per call, confined by the operating system** — macOS `sandbox-exec` (deny-by-default profile) for development, Linux `bubblewrap` (all namespaces unshared) inside gVisor for production (OD-2). **A machine that cannot confine code refuses to run tool code; there is no "unsafe" mode.**
-- **The Linux backend is written to the same contract but has not been run on a Linux host.** Docker is not installed on the development machine and gVisor runs only on Linux, so the production path is unverified until it runs on the EC2 sandbox hosts.
+- **The Linux backend is written to the same contract.** *(Update: the `bubblewrap` part has since been run on Linux in Docker, see "M4 on Linux" below and `docs/handoff/M4.md`; the gVisor layer has not.)* It was written before it could be run on a Linux host. Docker is not installed on the development machine and gVisor runs only on Linux, so the production path is unverified until it runs on the EC2 sandbox hosts.
 - **Known residual on macOS: a tool can list `/` (the names of the top-level folders) but read nothing inside them** — Python will not start if that is denied.
 - **The runner treats the tool's scratch folder as hostile: the result file is opened without following links and must be a plain file** — otherwise a tool could make it a link to any file on the machine and have the runner, which is outside the sandbox, read it back.
 - **Tool code gets an empty environment, only the standard library, no network and a private temporary folder deleted afterwards** — third-party packages arrive with pinned per-server dependencies in M5.

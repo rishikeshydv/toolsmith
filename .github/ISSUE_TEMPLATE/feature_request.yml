@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest something Toolsmith should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do that you cannot do today, or that is harder than it should be?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How it could work, from a user's point of view.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Other ways to solve it, including workarounds you use now.
+  - type: markdown
+    attributes:
+      value: |
+        Larger features are planned before they are built (see [CONTRIBUTING.md](https://github.com/rishikeshydv/toolsmith/blob/main/CONTRIBUTING.md#big-and-small-changes)), so an issue is the right place to start.
