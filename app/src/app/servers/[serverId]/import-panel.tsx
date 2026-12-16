@@ -40,6 +40,17 @@ export function ImportPanel({
   const [repoPath, setRepoPath] = useState("");
   const [mcpUrl, setMcpUrl] = useState("");
   const [mcpSecret, setMcpSecret] = useState("");
+  const [listing, setListing] = useState<
+    | {
+        name: string;
+        description: string;
+        importable: boolean;
+        reason?: string;
+        taken: boolean;
+      }[]
+    | null
+  >(null);
+  const [ticked, setTicked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
@@ -58,6 +69,42 @@ export function ImportPanel({
     );
   }
 
+  async function listMcp() {
+    setBusy(true);
+    setError(null);
+    setReport(null);
+    try {
+      const response = await fetch(
+        `/api/v1/servers/${serverId}/imports/mcp/list`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: mcpUrl,
+            ...(mcpSecret ? { secret: mcpSecret } : {}),
+          }),
+        },
+      );
+      const json = await response.json();
+      if (!response.ok) throw json.error as ApiError;
+      const tools = json.tools as NonNullable<typeof listing>;
+      setListing(tools);
+      setTicked(
+        new Set(
+          tools.filter((t) => t.importable && !t.taken).map((t) => t.name),
+        ),
+      );
+    } catch (e) {
+      setError(
+        e && typeof e === "object" && "message" in e
+          ? (e as ApiError)
+          : { message: "Could not list the tools", issues: [] },
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function run() {
     setBusy(true);
     setError(null);
@@ -69,7 +116,11 @@ export function ImportPanel({
           : kind === "python"
             ? { files: pyFiles }
             : kind === "mcp"
-              ? { url: mcpUrl, ...(mcpSecret ? { secret: mcpSecret } : {}) }
+              ? {
+                  url: mcpUrl,
+                  ...(mcpSecret ? { secret: mcpSecret } : {}),
+                  ...(listing ? { tools: [...ticked] } : {}),
+                }
               : { url: repoUrl, path: repoPath };
       setReport(await send(serverId, kind, body));
       onImported();
@@ -156,8 +207,50 @@ export function ImportPanel({
           </p>
         </form>
       )}
+      {kind === "mcp" && (
+        <>
+          <button type="button" onClick={listMcp} disabled={busy || !mcpUrl}>
+            List tools
+          </button>
+          {listing && (
+            <div className="card">
+              <p className="muted">
+                {ticked.size} of {listing.length} tool(s) ticked. A tool whose
+                name is already on this server is skipped.
+              </p>
+              {listing.map((t) => (
+                <label key={t.name} style={{ display: "block" }}>
+                  <input
+                    type="checkbox"
+                    checked={ticked.has(t.name)}
+                    disabled={!t.importable}
+                    onChange={(e) => {
+                      const next = new Set(ticked);
+                      if (e.target.checked) next.add(t.name);
+                      else next.delete(t.name);
+                      setTicked(next);
+                    }}
+                  />{" "}
+                  <strong>{t.name}</strong>
+                  {t.taken && (
+                    <span className="muted"> (name already used)</span>
+                  )}
+                  {!t.importable && (
+                    <span className="muted"> (cannot import: {t.reason})</span>
+                  )}
+                  <span className="muted"> {t.description}</span>
+                </label>
+              ))}
+            </div>
+          )}
+        </>
+      )}
       <button onClick={run} disabled={busy}>
-        {busy ? "Importing…" : "Import"}
+        {busy
+          ? "Importing…"
+          : kind === "mcp" && listing
+            ? "Import ticked tools"
+            : "Import"}
       </button>
 
       {error && (

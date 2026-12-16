@@ -412,7 +412,19 @@ export async function listRemovedTools(
 /** The most tool definitions (all versions) one server may hold. */
 const MAX_SERVER_BYTES = 100 * 1024 * 1024;
 const MAX_TOOLS_PER_IMPORT = 5000;
-const MAX_SERVER_TOOLS = 20_000;
+export const MAX_SERVER_TOOLS = 20_000;
+
+/** How many more tools a server may take before it holds the most it may. */
+export async function serverToolRoom(
+  db: Db,
+  serverId: string,
+): Promise<number> {
+  const [row] = await db
+    .select({ count: sql<number>`count(*)` })
+    .from(tools)
+    .where(eq(tools.serverId, serverId));
+  return Math.max(0, MAX_SERVER_TOOLS - Number(row?.count ?? 0));
+}
 /**
  * Python files one server may hold. Every size limit counts bytes; without a
  * count, a server of a few hundred thousand tiny files fits in 100 MB and makes

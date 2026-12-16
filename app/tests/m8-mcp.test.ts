@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { AppError } from "../src/server/errors";
 import { callTool } from "../src/server/execution/call";
-import { importFromUpstream } from "../src/server/mcp-service";
+import { importFromUpstream, previewUpstream } from "../src/server/mcp-service";
 import { createSecret } from "../src/server/secrets-service";
-import { createServer, listTools } from "../src/server/services";
+import { createServer, importTools, listTools } from "../src/server/services";
 import {
   SAMPLE_TOOLS,
   startMcpUpstream,
@@ -715,4 +715,162 @@ describe("M8-T3 refusals and a hostile upstream", () => {
       await pictures.close();
     }
   });
+});
+
+describe("M8-T4 choosing which tools come in", () => {
+  test("test_M8_T4_a_preview_lists_the_upstreams_tools_and_saves_nothing", async () => {
+    const c = await newServer("m8-t4-a");
+    const preview = await previewUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url },
+      local,
+    );
+    expect(preview.tools.map((t) => t.name)).toEqual(["add", "echo"]);
+    expect(preview.tools.every((t) => t.importable && !t.taken)).toBe(true);
+    expect(preview.tools[0]!.description).toBe("Adds two numbers.");
+    expect(await listTools(env.db, c.caller, c.server.id)).toEqual([]);
+  });
+
+  test("test_M8_T4_only_the_ticked_tools_are_imported", async () => {
+    const c = await newServer("m8-t4-b");
+    const report = await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, tools: ["echo"] },
+      local,
+    );
+    expect(report.created.map((t) => t.name)).toEqual(["echo"]);
+    expect(
+      (await listTools(env.db, c.caller, c.server.id)).map(
+        (t) => t.definition.name,
+      ),
+    ).toEqual(["echo"]);
+  });
+
+  test("test_M8_T4_a_name_the_upstream_does_not_have_is_refused_and_nothing_is_saved", async () => {
+    const c = await newServer("m8-t4-c");
+    const error = await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, tools: ["echo", "missing"] },
+      local,
+    ).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("invalid_input");
+    expect((error as AppError).message).toContain("missing");
+    expect(await listTools(env.db, c.caller, c.server.id)).toEqual([]);
+  });
+
+  test("test_M8_T4_a_name_already_on_the_server_is_skipped_with_the_reason_and_marked_in_the_preview", async () => {
+    const c = await newServer("m8-t4-d");
+    await importTools(env.db, c.caller, c.server.id, {
+      definitions: [
+        {
+          name: "add",
+          description: "Mine.",
+          inputSchema: { type: "object", properties: {} },
+          executionType: "python",
+          authRef: null,
+          source: { kind: "python", file: "m.py", function: "add" },
+        },
+      ],
+      skipped: [],
+      warnings: [],
+      files: [{ path: "m.py", content: "def add():\n    return 1\n" }],
+    });
+    const preview = await previewUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url },
+      local,
+    );
+    expect(preview.tools.find((t) => t.name === "add")!.taken).toBe(true);
+    const report = await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url },
+      local,
+    );
+    expect(report.created.map((t) => t.name)).toEqual(["echo"]);
+    expect(report.skipped.find((s) => s.item === "add")!.reason).toContain(
+      "already exists",
+    );
+    const mine = (await listTools(env.db, c.caller, c.server.id)).find(
+      (t) => t.definition.name === "add",
+    )!;
+    expect(mine.definition.description).toBe("Mine.");
+  });
+
+  test("test_M8_T4_a_stranger_cannot_preview", async () => {
+    const c = await newServer("m8-t4-e");
+    const stranger = await env.signUpWithWorkspace("m8-t4-e-stranger");
+    const error = await previewUpstream(
+      env.db,
+      stranger.caller,
+      c.server.id,
+      { url: upstream.url },
+      local,
+    ).catch((e: unknown) => e);
+    expect((error as AppError).status).toBe(404);
+  });
+
+  test("test_M8_T4_an_upstream_with_more_tools_than_the_server_may_hold_imports_in_part", async () => {
+    const c = await newServer("m8-t4-f");
+    // Fill the server to 19,998 tools, two short of the limit of 20,000.
+    const filler = (from: number, to: number) => ({
+      definitions: Array.from({ length: to - from }, (_, i) => ({
+        name: `filler_${from + i}`,
+        description: "f",
+        inputSchema: { type: "object", properties: {} },
+        executionType: "python" as const,
+        authRef: null,
+        source: {
+          kind: "python" as const,
+          file: "f.py",
+          function: `f${from + i}`,
+        },
+      })),
+      skipped: [],
+      warnings: [],
+      files: [{ path: "f.py", content: "x = 1\n" }],
+    });
+    for (let from = 0; from < 19_998; from += 5000) {
+      await importTools(
+        env.db,
+        c.caller,
+        c.server.id,
+        filler(from, Math.min(from + 5000, 19_998)),
+      );
+    }
+    const many = await startMcpUpstream({
+      tools: Array.from({ length: 5 }, (_, i) => ({
+        name: `up_${i}`,
+        description: "u",
+        inputSchema: { type: "object", properties: {} },
+      })),
+    });
+    try {
+      const report = await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: many.url },
+        local,
+      );
+      expect(report.created.map((t) => t.name)).toEqual(["up_0", "up_1"]);
+      expect(report.skipped.map((s) => s.item)).toEqual([
+        "up_2",
+        "up_3",
+        "up_4",
+      ]);
+      expect(report.skipped[0]!.reason).toContain("20,000 tools");
+    } finally {
+      await many.close();
+    }
+  }, 180_000);
 });
