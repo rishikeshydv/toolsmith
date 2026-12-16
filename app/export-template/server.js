@@ -375,16 +375,16 @@ async function runMcp(def, args) {
     name: String(manifest.name),
     version: String(manifest.version),
   });
+  let transport;
   const margin = needles.reduce((m, n) => Math.max(m, n.length * 24), 0) + 16;
   const cut = (text, limit) =>
     scrubAndCut(text, needles, REDACTED, limit, false, margin);
   try {
-    await client.connect(
-      new StreamableHTTPClientTransport(url, {
-        requestInit: { headers },
-        fetch: mcpFetch,
-      }),
-    );
+    transport = new StreamableHTTPClientTransport(url, {
+      requestInit: { headers },
+      fetch: mcpFetch,
+    });
+    await client.connect(transport);
     const reply = await client.callTool(
       { name: source.upstreamTool, arguments: args },
       undefined,
@@ -434,6 +434,8 @@ async function runMcp(def, args) {
       text: `could not reach the upstream${code ? ` (${code})` : ""}`,
     };
   } finally {
+    // End the session on a server that keeps them (a no-op on a stateless one).
+    await transport?.terminateSession().catch(() => undefined);
     await client.close().catch(() => undefined);
   }
 }

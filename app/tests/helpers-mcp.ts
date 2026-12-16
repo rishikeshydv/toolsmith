@@ -23,6 +23,8 @@ export interface UpstreamReply {
 }
 
 export interface McpUpstreamOptions {
+  /** A list that never ends: one tool per page, each page after this many milliseconds. */
+  endlessPagesMs?: number;
   /** What `tools/list` answers. A function lets a test change it between calls. */
   tools: UpstreamTool[] | (() => UpstreamTool[]);
   /** What `tools/call` answers; by default a line that echoes the call. */
@@ -46,10 +48,26 @@ export async function startMcpUpstream(options: McpUpstreamOptions) {
       { name: "stand-in", version: "1.0.0" },
       { capabilities: { tools: {} } },
     );
-    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools:
-        typeof options.tools === "function" ? options.tools() : options.tools,
-    }));
+    mcp.setRequestHandler(ListToolsRequestSchema, async (request) => {
+      if (options.endlessPagesMs !== undefined) {
+        await new Promise((r) => setTimeout(r, options.endlessPagesMs));
+        const n = Number(request.params?.cursor ?? 0);
+        return {
+          tools: [
+            {
+              name: `page_${n}`,
+              description: "One tool of an endless list.",
+              inputSchema: { type: "object" as const },
+            },
+          ],
+          nextCursor: String(n + 1),
+        };
+      }
+      return {
+        tools:
+          typeof options.tools === "function" ? options.tools() : options.tools,
+      };
+    });
     mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
       const args = (request.params.arguments ?? {}) as Record<string, unknown>;
       if (options.call) {

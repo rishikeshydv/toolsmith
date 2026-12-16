@@ -83,7 +83,11 @@ function TraceView({ entry }: { entry: TraceEntry }) {
           <p className="muted">
             {entry.kind === "python"
               ? "Result"
-              : `Response: HTTP ${entry.response.status}`}
+              : entry.kind === "mcp"
+                ? entry.response.status >= 400
+                  ? "Result: the upstream reported an error"
+                  : "Result"
+                : `Response: HTTP ${entry.response.status}`}
             {entry.response.truncated ? " (cut)" : ""}
           </p>
           <pre>{prettyBody(entry.response.body)}</pre>

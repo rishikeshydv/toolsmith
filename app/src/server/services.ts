@@ -335,7 +335,12 @@ export async function updateTool(
         name: definition.name,
         currentVersion: version,
         ...(options.clearPending
-          ? { pendingDefinition: null, pendingKey: null }
+          ? {
+              pendingDefinition: null,
+              pendingKey: null,
+              // The shape the upstream gave is now the one in use.
+              upstreamHash: tool.pendingKey,
+            }
           : {}),
       })
       .where(eq(tools.id, toolId));
@@ -569,6 +574,7 @@ export async function importTools(
   serverId: string,
   parsed: ParsedImport,
   suggestions: SuggestionMarks = {},
+  upstreamHashes: Record<string, string> = {},
 ): Promise<ImportReport> {
   await loadServer(db, caller, serverId);
 
@@ -687,6 +693,9 @@ export async function importTools(
         serverId,
         name: definition.name,
         currentVersion: 1,
+        ...(upstreamHashes[definition.name]
+          ? { upstreamHash: upstreamHashes[definition.name] }
+          : {}),
         ...(mark
           ? {
               suggestionState: "suggested",

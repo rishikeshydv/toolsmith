@@ -57,6 +57,13 @@
       "when": 1797449653528,
       "tag": "0007_pending_updates",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797449654528,
+      "tag": "0008_upstream_hash",
+      "breakpoints": true
     }
   ]
 }

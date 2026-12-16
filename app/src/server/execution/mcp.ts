@@ -4,7 +4,7 @@ import {
   StreamableHTTPClientTransport,
   StreamableHTTPError,
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { fetch as undiciFetch } from "undici";
 import { z } from "zod";
 import {
@@ -38,6 +38,8 @@ const listSchema = z.object({
 /** Tools one upstream may list in one import; the rest is reported. */
 export const MAX_UPSTREAM_TOOLS = 5000;
 const MAX_LIST_PAGES = 100;
+/** All the pages of one tool list together. */
+const LIST_DEADLINE_MS = 60_000;
 
 export interface McpResult {
   status: number;
@@ -259,9 +261,22 @@ async function withClient<T>(
     await client.connect(transport);
     return await use(client);
   } catch (e) {
-    if (e instanceof McpError) throw e;
+    // A refused address comes first: the SDK may wrap the error that says so.
+    if (state.sawBlocked) throw blockedError();
+    if (e instanceof McpError) {
+      if (e.code === ErrorCode.RequestTimeout) {
+        throw new AppError(
+          502,
+          "upstream_timeout",
+          "the upstream did not answer in time",
+        );
+      }
+      throw e;
+    }
     throw failure(e, state.sawBlocked);
   } finally {
+    // End the session on a server that keeps them (a no-op on a stateless one).
+    await transport.terminateSession().catch(() => undefined);
     await client.close().catch(() => undefined);
     await agent.close();
   }
@@ -282,13 +297,24 @@ export async function listUpstreamTools(
     const tools: UpstreamTool[] = [];
     let cursor: string | undefined;
     let more = false;
+    // All the pages together get one deadline, so a list that never ends
+    // cannot hold a request for long.
+    const deadline = Date.now() + (options.timeoutMs ?? LIST_DEADLINE_MS);
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new AppError(
+          502,
+          "upstream_timeout",
+          "the upstream took too long to list its tools",
+        );
+      }
       // The SDK's own `listTools` rejects the whole list if one tool is
       // malformed; reading the list here lets each tool stand on its own.
       const answer = await client.request(
         { method: "tools/list", params: cursor ? { cursor } : {} },
         listSchema,
-        { timeout: options.timeoutMs ?? TIMEOUT_MS },
+        { timeout: Math.min(left, options.timeoutMs ?? TIMEOUT_MS) },
       );
       for (const raw of answer.tools) {
         if (tools.length >= MAX_UPSTREAM_TOOLS) {

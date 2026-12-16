@@ -219,6 +219,8 @@ export const tools = pgTable(
     pendingDefinition: jsonb("pending_definition"),
     /** Hash of the proposed change, so a rejected change is not proposed again. */
     pendingKey: text("pending_key"),
+    /** Hash of the shape (description and inputs) an upstream last gave this tool, so a local edit is not mistaken for an upstream change. */
+    upstreamHash: text("upstream_hash"),
   },
   // The name rule covers only tools that are not removed, so a name can be reused.
   (t) => [

@@ -29,6 +29,8 @@ import {
   importTools,
   listToolVersions,
   listTools,
+  removeTool,
+  updateTool,
 } from "../src/server/services";
 import {
   SAMPLE_TOOLS,
@@ -1379,6 +1381,235 @@ describe("M8-T6 refresh", () => {
       expect((none as AppError).code).toBe("nothing_to_refresh");
     } finally {
       await up.close();
+    }
+  });
+});
+
+describe("M8 code review: refresh keeps local choices, and the listing has a deadline", () => {
+  const tool = (
+    name: string,
+    description: string,
+    props: Record<string, unknown> = { v: { type: "string" } },
+  ) => ({
+    name,
+    description,
+    inputSchema: { type: "object", properties: props },
+  });
+
+  async function changing() {
+    const state = {
+      tools: [tool("alpha", "Alpha does a."), tool("beta", "Beta does b.")],
+    };
+    const up = await startMcpUpstream({ tools: () => state.tools });
+    return { state, up };
+  }
+
+  const names = (c: Awaited<ReturnType<typeof newServer>>) =>
+    listTools(env.db, c.caller, c.server.id, { includeSuggested: true });
+
+  test("test_M8_review_a_local_rename_and_edit_survive_a_refresh_and_an_accepted_update", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await newServer("m8-rev-a");
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const alpha = (await names(c)).find(
+        (t) => t.definition.name === "alpha",
+      )!;
+      // The person renames the tool and rewrites its description.
+      await updateTool(env.db, c.caller, alpha.id, {
+        ...alpha.definition,
+        name: "alpha_renamed",
+        description: "My own words for alpha.",
+      });
+      // The upstream is unchanged: that is not a change to propose.
+      const quiet = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(quiet.changed).toEqual([]);
+      expect(quiet.unchanged).toBe(2);
+      // The upstream changes the tool's inputs: the proposal keeps the local name.
+      state.tools[0] = tool("alpha", "Alpha does a.", {
+        v: { type: "string" },
+        w: { type: "number" },
+      });
+      const report = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(report.changed).toEqual(["alpha"]);
+      const waiting = (await names(c)).find((t) => t.id === alpha.id)!;
+      expect(waiting.pendingUpdate!.definition.name).toBe("alpha_renamed");
+      await acceptSuggestion(env.db, c.caller, alpha.id);
+      const after = (await names(c)).find((t) => t.id === alpha.id)!;
+      expect(after.definition.name).toBe("alpha_renamed");
+      expect(
+        Object.keys(
+          (after.definition.inputSchema as { properties: object }).properties,
+        ),
+      ).toEqual(["v", "w"]);
+      // And it is not proposed again.
+      const again = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(again.changed).toEqual([]);
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_review_the_credential_of_a_tool_is_kept_when_its_update_is_accepted", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await newServer("m8-rev-b");
+      await createSecret(env.db, c.caller, c.workspaceId, {
+        name: "upstream",
+        secret: { type: "bearer", token: "tok_review0123456789abcdef" },
+      });
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url, secret: "upstream" },
+        local,
+      );
+      state.tools[1] = tool("beta", "Beta v2.");
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const beta = (await names(c)).find((t) => t.definition.name === "beta")!;
+      await acceptSuggestion(env.db, c.caller, beta.id);
+      const after = (await names(c)).find((t) => t.definition.name === "beta")!;
+      expect(after.definition.authRef).toBe("secret:upstream");
+      expect(after.definition.description).toBe("Beta v2.");
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_review_a_change_the_upstream_takes_back_is_no_longer_proposed", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await newServer("m8-rev-c");
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const original = state.tools[0]!;
+      state.tools[0] = tool("alpha", "Alpha v2.");
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      state.tools[0] = original;
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const alpha = (await names(c)).find(
+        (t) => t.definition.name === "alpha",
+      )!;
+      expect(alpha.pendingUpdate).toBeNull();
+      expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_review_a_tool_the_person_removed_does_not_come_back_and_a_pending_one_is_not_reported_dropped", async () => {
+    const { state, up } = await changing();
+    try {
+      const c = await newServer("m8-rev-d");
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      const beta = (await names(c)).find((t) => t.definition.name === "beta")!;
+      await removeTool(env.db, c.caller, beta.id);
+      const first = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(first.added).toEqual([]);
+      // A new tool waits as a suggestion, then disappears upstream before anyone decides.
+      state.tools.push(tool("gamma", "Gamma."));
+      await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      state.tools = state.tools.filter((t) => t.name !== "gamma");
+      const later = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
+      expect(later.removed).toEqual([]);
+    } finally {
+      await up.close();
+    }
+  });
+
+  test("test_M8_review_a_list_that_never_ends_stops_at_a_deadline", async () => {
+    const endless = await startMcpUpstream({ tools: [], endlessPagesMs: 60 });
+    try {
+      const c = await newServer("m8-rev-e");
+      const started = Date.now();
+      const error = await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: endless.url },
+        { allowPrivate: true, timeoutMs: 500 },
+      ).catch((e: unknown) => e);
+      expect((error as AppError).code).toBe("upstream_timeout");
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(
+        await listTools(env.db, c.caller, c.server.id, {
+          includeSuggested: true,
+        }),
+      ).toEqual([]);
+    } finally {
+      await endless.close();
     }
   });
 });

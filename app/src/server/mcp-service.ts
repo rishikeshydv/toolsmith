@@ -14,6 +14,7 @@ import { resolveSecret } from "./secrets-service";
 import {
   getServer,
   importTools,
+  listRemovedTools,
   listTools,
   lockServer,
   MAX_SERVER_TOOLS,
@@ -208,11 +209,14 @@ export async function importFromUpstream(
   const warnings = listed.more
     ? ["the upstream lists more tools than Toolsmith imports at once"]
     : [];
-  return importTools(db, caller, serverId, {
-    definitions: chosen,
-    skipped,
-    warnings,
-  });
+  return importTools(
+    db,
+    caller,
+    serverId,
+    { definitions: chosen, skipped, warnings },
+    {},
+    Object.fromEntries(chosen.map((d) => [d.name, keyOf(d.name, d)])),
+  );
 }
 
 // --- Refresh ---
@@ -311,6 +315,18 @@ export async function refreshUpstream(
     ).map((r) => r.key),
   );
   const taken = await namesOnServer(db, serverId);
+  // Tools a person took off the server stay off.
+  const takenOff = new Set(
+    (await listRemovedTools(db, caller, serverId))
+      .filter(
+        (t) =>
+          t.definition.source?.kind === "mcp" &&
+          t.definition.source.upstreamUrl === url,
+      )
+      .map(
+        (t) => (t.definition.source as { upstreamTool: string }).upstreamTool,
+      ),
+  );
 
   const report: RefreshReport = {
     added: [],
@@ -342,6 +358,7 @@ export async function refreshUpstream(
     const key = keyOf(definition.name, definition);
     const existing = byUpstreamName.get(tool.name);
     if (!existing) {
+      if (takenOff.has(tool.name)) continue;
       if (taken.has(definition.name)) {
         report.skipped.push({
           item: tool.name,
@@ -358,31 +375,54 @@ export async function refreshUpstream(
       report.waiting += 1;
       continue;
     }
-    if (shapeOf(existing.definition) === shapeOf(definition)) {
+    const [row] = await db
+      .select({
+        pendingKey: tools.pendingKey,
+        upstreamHash: tools.upstreamHash,
+      })
+      .from(tools)
+      .where(eq(tools.id, existing.id));
+    // What the upstream said last time, not what the tool says now: a person's
+    // own edits are not an upstream change.
+    const last = row?.upstreamHash ?? keyOf(tool.name, existing.definition);
+    if (last === key) {
+      if (row?.pendingKey) {
+        // The upstream took its change back.
+        await db.transaction(async (tx) => {
+          await lockServer(tx, serverId);
+          await tx
+            .update(tools)
+            .set({ pendingDefinition: null, pendingKey: null })
+            .where(eq(tools.id, existing.id));
+        });
+      }
       report.unchanged += 1;
       continue;
     }
-    const [row] = await db
-      .select({ pendingKey: tools.pendingKey })
-      .from(tools)
-      .where(eq(tools.id, existing.id));
     if (row?.pendingKey === key) {
       report.waiting += 1;
     } else if (rejected.has(key)) {
       continue;
     } else {
+      // The proposal keeps this tool's own name and credential.
+      const proposal: ToolDefinition = {
+        ...definition,
+        name: existing.definition.name,
+        authRef: existing.definition.authRef,
+      };
       await db.transaction(async (tx) => {
         await lockServer(tx, serverId);
         await tx
           .update(tools)
-          .set({ pendingDefinition: definition, pendingKey: key })
+          .set({ pendingDefinition: proposal, pendingKey: key })
           .where(eq(tools.id, existing.id));
       });
       report.changed.push(tool.name);
     }
   }
-  for (const [name] of byUpstreamName) {
-    if (!offered.has(name)) report.removed.push(name);
+  for (const [name, tool] of byUpstreamName) {
+    // A suggestion nobody accepted never went live, so it is not "dropped".
+    if (!offered.has(name) && !tool.suggestion) report.removed.push(name);
   }
 
   if (fresh.length > 0) {
@@ -400,6 +440,7 @@ export async function refreshUpstream(
       serverId,
       { definitions: take, skipped: [], warnings: [] },
       marks,
+      Object.fromEntries(take.map((d) => [d.name, keyOf(d.name, d)])),
     );
     report.added = saved.created.map((t) => t.name);
     report.skipped.push(...saved.skipped);

@@ -11,6 +11,7 @@ import { AppError } from "../src/server/errors";
 import { publishServer } from "../src/server/publish-service";
 import { createServer, importTools, listTools } from "../src/server/services";
 import {
+  acceptAllSuggestions,
   acceptSuggestion,
   updateWorkspaceSettings,
 } from "../src/server/suggestions-service";
@@ -376,5 +377,19 @@ describe("M8-T9 a REST tool drafted from pasted text", () => {
     ).catch((e: unknown) => e);
     expect((error as AppError).status).toBe(404);
     expect(model.requests).toHaveLength(0);
+  });
+
+  test("test_M8_review_accept_all_leaves_a_drafted_tool_for_a_person_to_accept_alone", async () => {
+    const c = await newServer("m8-review-all");
+    await drafted(c);
+    const result = await acceptAllSuggestions(env.db, c.caller, c.server.id);
+    expect(result.accepted).toBe(0);
+    expect(result.remaining).toBe(1);
+    const [tool] = await listTools(env.db, c.caller, c.server.id, {
+      includeSuggested: true,
+    });
+    expect(tool!.suggestion).not.toBeNull();
+    await acceptSuggestion(env.db, c.caller, tool!.id);
+    expect(await publishServer(env.db, c.caller, c.server.id)).toBeTruthy();
   });
 });

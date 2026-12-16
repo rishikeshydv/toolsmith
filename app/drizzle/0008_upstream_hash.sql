@@ -1,0 +1,1 @@
+ALTER TABLE "tools" ADD COLUMN "upstream_hash" text;

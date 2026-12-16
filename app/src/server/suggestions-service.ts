@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import Anthropic from "@anthropic-ai/sdk";
-import { and, eq, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, notInArray } from "drizzle-orm";
 import { z } from "zod";
 import { containsCredential } from "../shared/security-score";
 import {
@@ -595,11 +595,20 @@ export async function acceptAllSuggestions(
   db: Db,
   caller: Caller,
   serverId: string,
-): Promise<{ accepted: number; remaining: number }> {
+): Promise<{
+  accepted: number;
+  remaining: number;
+  /** Proposed changes that could not be applied, and why (the rest were applied). */
+  failed?: { tool: string; reason: string }[];
+}> {
   await getServer(db, caller, serverId);
   // Changes proposed for live tools are applied first, one new version each.
   const changed = await db
-    .select({ id: tools.id, pending: tools.pendingDefinition })
+    .select({
+      id: tools.id,
+      name: tools.name,
+      pending: tools.pendingDefinition,
+    })
     .from(tools)
     .where(
       and(
@@ -608,13 +617,26 @@ export async function acceptAllSuggestions(
         isNotNull(tools.pendingDefinition),
       ),
     );
+  const failed: { tool: string; reason: string }[] = [];
+  let applied = 0;
   for (const row of changed) {
-    await updateTool(db, caller, row.id, row.pending, { clearPending: true });
+    try {
+      await updateTool(db, caller, row.id, row.pending, {
+        clearPending: true,
+      });
+      applied += 1;
+    } catch (e) {
+      failed.push({
+        tool: row.name,
+        reason: e instanceof AppError ? e.message : "the update failed",
+      });
+    }
   }
   const result = await acceptNewSuggestions(db, serverId);
   return {
-    accepted: result.accepted + changed.length,
-    remaining: result.remaining,
+    accepted: result.accepted + applied,
+    remaining: result.remaining + failed.length,
+    ...(failed.length > 0 ? { failed } : {}),
   };
 }
 
@@ -637,7 +659,9 @@ async function acceptNewSuggestions(
           eq(tools.serverId, serverId),
           isNull(tools.removedAt),
           eq(tools.suggestionState, "suggested"),
-          ne(tools.suggestionKind, "private"),
+          // Tools made from a private function or drafted from pasted text are
+          // accepted one at a time: what they point at was not reviewed.
+          notInArray(tools.suggestionKind, ["private", "drafted"]),
         ),
       )
       .returning({ id: tools.id });

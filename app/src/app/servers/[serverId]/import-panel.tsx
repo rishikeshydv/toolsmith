@@ -52,6 +52,11 @@ export function ImportPanel({
     | null
   >(null);
   const [ticked, setTicked] = useState<Set<string>>(new Set());
+  // A list of tools belongs to the address and credential it was read with.
+  const forgetListing = () => {
+    setListing(null);
+    setTicked(new Set());
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
@@ -144,7 +149,13 @@ export function ImportPanel({
       <p className="muted">
         Imports are all-or-nothing: if anything is invalid, nothing is saved.
       </p>
-      <select value={kind} onChange={(e) => setKind(e.target.value as Kind)}>
+      <select
+        value={kind}
+        onChange={(e) => {
+          setKind(e.target.value as Kind);
+          forgetListing();
+        }}
+      >
         <option value="openapi">OpenAPI spec (JSON or YAML)</option>
         <option value="python">Python files</option>
         <option value="python-repo">Public GitHub repository</option>
@@ -203,14 +214,20 @@ export function ImportPanel({
           <input
             placeholder="https://host/mcp"
             value={mcpUrl}
-            onChange={(e) => setMcpUrl(e.target.value)}
+            onChange={(e) => {
+              setMcpUrl(e.target.value);
+              forgetListing();
+            }}
             aria-label="MCP server address"
           />
           <label>
             Credential:{" "}
             <select
               value={mcpSecret}
-              onChange={(e) => setMcpSecret(e.target.value)}
+              onChange={(e) => {
+                setMcpSecret(e.target.value);
+                forgetListing();
+              }}
               aria-label="Credential for the MCP server"
             >
               <option value="">None</option>
