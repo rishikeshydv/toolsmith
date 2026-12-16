@@ -2,6 +2,7 @@
 
 import pathlib
 import platform
+import struct
 
 import pytest
 
@@ -137,8 +138,6 @@ def test_M4_D4_on_linux_kernel_settings_cannot_be_written() -> None:
 def _filter(machine: str, number: int, arg0: int = 0,
             arch: int | None = None) -> int:
     """Runs the generated filter on one call and returns its verdict."""
-    import struct
-
     program = isolation.seccomp_program(machine)
     audit = isolation._AUDIT_ARCH[
         'aarch64' if machine == 'arm64' else machine]

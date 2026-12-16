@@ -1,5 +1,6 @@
 import json
 import pathlib
+import time
 
 import pytest
 
@@ -400,7 +401,6 @@ def test_M2_D4_an_annotated_all_is_read() -> None:
 
 
 def test_M2_D3_a_huge_whitespace_line_in_args_is_fast() -> None:
-    import time
     doc = 'Args:\n    x' + ' ' * 400_000 + 'y\n'
     src = f'def f(x: int) -> int:\n    """Does it.\n\n    {doc}    """\n'
     start = time.monotonic()

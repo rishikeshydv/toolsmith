@@ -1,5 +1,6 @@
 """Tests for running the analysis in a limited child process."""
 
+import os
 import time
 
 import pytest
@@ -41,6 +42,5 @@ def test_M2_D3_the_function_count_ignores_expressions() -> None:
 
 
 def test_M2_D3_the_resident_memory_of_a_process_can_be_read() -> None:
-    import os
     assert isolated._resident_bytes(os.getpid()) > 1_000_000
     assert isolated._resident_bytes(None) == 0

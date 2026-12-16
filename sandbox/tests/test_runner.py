@@ -4,9 +4,11 @@ These run real processes under the real sandbox of this machine. If the
 machine has no supported sandbox they are skipped, never faked.
 """
 
+import glob
 import os
 import pathlib
 import socket
+import tempfile
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -166,7 +168,9 @@ def run(secret_path: str, listen_port: int, other_file: str) -> dict:
 
 
 @pytest.fixture
-def lure(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
+def lure(
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     """Things outside the sandbox that a hostile tool would love to reach."""
     secret = tmp_path / 'secret.txt'
     secret.write_text('TOP-SECRET-FILE-CONTENT')
@@ -190,7 +194,7 @@ def lure(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
             conn.close()
 
     threading.Thread(target=accept, daemon=True).start()
-    os.environ['TOOLSMITH_TEST_SECRET'] = 'env-secret-should-not-leak'
+    monkeypatch.setenv('TOOLSMITH_TEST_SECRET', 'env-secret-should-not-leak')
     try:
         yield {
             'secret_path': str(secret),
@@ -201,7 +205,6 @@ def lure(tmp_path: pathlib.Path) -> Iterator[dict[str, Any]]:
     finally:
         datagrams.close()
         listener.close()
-        os.environ.pop('TOOLSMITH_TEST_SECRET', None)
         pathlib.Path('/tmp/toolsmith-escape.txt').unlink(missing_ok=True)
         pathlib.Path(os.path.expanduser('~/toolsmith-escape.txt')).unlink(
             missing_ok=True)
@@ -273,8 +276,7 @@ def test_M4_D4_the_tool_can_use_only_its_own_scratch_folder() -> None:
 
 
 @needs_sandbox
-def test_M4_D4_the_scratch_folder_is_deleted_afterwards_and_not_shared_between_calls(
-        tmp_path: pathlib.Path) -> None:
+def test_M4_D4_the_scratch_folder_is_deleted_afterwards_and_not_shared_between_calls() -> None:
     write = call('def run() -> str:\n    open("left_behind.txt", "w").write("x")\n    return "ok"\n')
     assert write.ok
     read = call(
@@ -371,8 +373,6 @@ def test_M4_D4_a_result_file_that_is_a_pipe_does_not_hang_the_runner() -> None:
 
 @needs_sandbox
 def test_M4_D4_a_folder_the_tool_made_unremovable_is_still_cleaned_up() -> None:
-    import glob
-    import tempfile
     before = set(glob.glob(os.path.join(tempfile.gettempdir(), 'toolsmith-run-*')))
     call(
         'import os\n'
