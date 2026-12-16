@@ -27,6 +27,8 @@ _PIN = re.compile(
     r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}==[A-Za-z0-9][A-Za-z0-9.!+_-]{0,99}$')
 _COMPLETE = '.complete'
 
+# Process-wide on purpose: it serializes builds across request threads so two
+# calls with the same pins never install into the same folder at once.
 _build_lock = threading.Lock()
 
 
@@ -35,6 +37,7 @@ class DependencyError(Exception):
 
 
 def _root() -> pathlib.Path:
+    """Returns the (created) folder that holds every built package set."""
     configured = os.environ.get('SANDBOX_DEPS_DIR')
     root = (pathlib.Path(configured) if configured
             else pathlib.Path(tempfile.gettempdir()) / 'toolsmith-deps')
@@ -78,6 +81,15 @@ def deps_id(requirements: Sequence[str]) -> str:
 
 
 def _install(pins: list[str], target: pathlib.Path) -> None:
+    """Installs exactly these wheels into `target`, with a time limit.
+
+    Args:
+        pins: Normalized exact pins.
+        target: Folder to install into.
+
+    Raises:
+        DependencyError: The install timed out or failed.
+    """
     uv = shutil.which('uv')
     if uv:
         command = [
@@ -100,7 +112,7 @@ def _install(pins: list[str], target: pathlib.Path) -> None:
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip().splitlines()[-3:]
         raise DependencyError(
-            'the packages could not be installed: ' + ' '.join(detail)[:500])
+            f'the packages could not be installed: {" ".join(detail)[:500]}')
 
 
 def ensure(requirements: Sequence[str]) -> pathlib.Path | None:
@@ -131,7 +143,8 @@ def ensure(requirements: Sequence[str]) -> pathlib.Path | None:
         try:
             (building / 'site').mkdir()
             _install(pins, building / 'site')
-            (building / _COMPLETE).write_text('\n'.join(pins))
+            (building / _COMPLETE).write_text(
+                '\n'.join(pins), encoding='utf-8')
             building.rename(final)
         finally:
             shutil.rmtree(building, ignore_errors=True)

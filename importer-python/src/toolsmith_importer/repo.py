@@ -39,7 +39,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuses redirects so the request cannot leave codeload.github.com."""
 
     def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
+        # Returning None makes urllib refuse the redirect.
+        del args, kwargs  # Unused; the signature is fixed by the base class.
 
 
 def parse_url(url: str) -> tuple[str, str]:
@@ -95,7 +96,7 @@ def _wanted(parts: Sequence[str], prefix: str) -> bool:
     return not prefix or posixpath.join(*parts).startswith(prefix)
 
 
-def read_python_files(
+def read_python_files(  # pylint: disable=too-many-branches,too-many-statements
         archive: bytes,
         prefix: str = '',
         notes: list[str] | None = None,
@@ -164,7 +165,8 @@ def read_python_files(
                 if extracted is None:
                     continue
                 try:
-                    text = extracted.read().decode('utf-8')
+                    with extracted:
+                        text = extracted.read().decode('utf-8')
                 except UnicodeDecodeError as e:
                     raise RepoError(
                         f"{'/'.join(parts)} is not valid UTF-8 text") from e

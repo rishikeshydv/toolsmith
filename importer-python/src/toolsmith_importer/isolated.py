@@ -129,8 +129,11 @@ def run(
         TooHeavyError: The child was stopped for using too much time or
           memory, or died.
     """
-    if not _slots.acquire(timeout=SLOT_WAIT_SECONDS):
-        raise BusyError
+    # Released in the finally below; a timed acquire cannot use `with`.
+    if not _slots.acquire(  # pylint: disable=consider-using-with
+            timeout=SLOT_WAIT_SECONDS):
+        raise BusyError(
+            f'no analysis place became free within {SLOT_WAIT_SECONDS}s')
     try:
         context = multiprocessing.get_context('spawn')
         parent, child = context.Pipe(duplex=False)
@@ -149,20 +152,26 @@ def run(
                 if time.monotonic() >= next_memory_check:
                     next_memory_check = time.monotonic() + 0.5
                     if _resident_bytes(process.pid) > MEMORY_BYTES:
-                        raise TooHeavyError
+                        raise TooHeavyError(
+                            f'the analysis used more than {MEMORY_BYTES} '
+                            'bytes of memory')
                 if parent.poll(0.1):
                     try:
                         outcome: Outcome = parent.recv()
                     except (EOFError, OSError) as e:
-                        raise TooHeavyError from e
+                        raise TooHeavyError(
+                            'the analysis ended without a result') from e
                     if outcome.kind == 'failed' and outcome.payload == 'memory':
-                        raise TooHeavyError
+                        raise TooHeavyError(
+                            'the analysis ran out of memory')
                     return outcome
                 if not process.is_alive():
                     if parent.poll(0):
                         continue
-                    raise TooHeavyError
-            raise TooHeavyError
+                    raise TooHeavyError(
+                        'the analysis process ended without a result')
+            raise TooHeavyError(
+                f'the analysis did not finish within {WAIT_SECONDS}s')
         finally:
             if process.is_alive():
                 process.kill()

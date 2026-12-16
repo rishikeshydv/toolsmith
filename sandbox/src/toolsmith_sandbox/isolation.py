@@ -161,7 +161,19 @@ class SeatbeltBackend:
             workdir: str,
             deps: str | None = None,
     ) -> Command:
-        """Builds the `sandbox-exec` command with the profile inline."""
+        """Builds the `sandbox-exec` command with the profile inline.
+
+        Args:
+            interpreter: Real path of the Python interpreter to run.
+            python_prefix: Real path of the folder holding Python's files.
+            harness: Name of the harness file inside `workdir`.
+            workdir: Real path of the private scratch folder.
+            deps: Real path of a folder of packages the tool may read, or
+              None.
+
+        Returns:
+            The command, with no descriptors to pass.
+        """
         # The profile is passed inline (`-p`), so it is never a file the
         # tool could read or replace.
         return Command(
@@ -255,13 +267,30 @@ class _Assembler:
         self._labels: dict[str, int] = {}
 
     def label(self, name: str) -> None:
+        """Names the position of the next instruction as a jump target."""
         self._labels[name] = len(self._code)
 
     def emit(self, code: int, k: int, yes: str | None = None,
              no: str | None = None) -> None:
+        """Appends one instruction.
+
+        Args:
+            code: The BPF opcode.
+            k: The instruction's constant operand.
+            yes: Label to jump to if the test passes, or None to fall through.
+            no: Label to jump to if the test fails, or None to fall through.
+        """
         self._code.append((code, k, yes, no))
 
     def assemble(self) -> bytes:
+        """Resolves the labels and packs the program into `sock_filter`s.
+
+        Returns:
+            The program as bytes, 8 per instruction.
+
+        Raises:
+            ValueError: A jump is longer than a BPF jump can be.
+        """
         out = []
         for index, (code, k, yes, no) in enumerate(self._code):
             jumps = []
@@ -290,7 +319,8 @@ def seccomp_program(machine: str | None = None) -> bytes:
         SandboxUnavailableError: The architecture is not one the filter
           has numbers for, so no confinement can be promised.
     """
-    machine = machine or platform.machine()
+    if machine is None:
+        machine = platform.machine()
     if machine == 'arm64':
         machine = 'aarch64'
     if machine not in _SYSCALLS:
@@ -334,13 +364,20 @@ def seccomp_program(machine: str | None = None) -> bytes:
 
 
 def _seccomp_fd() -> int:
-    """Puts the filter in an anonymous file and returns its descriptor."""
+    """Puts the filter in an anonymous file and returns its descriptor.
+
+    The caller owns the descriptor and must close it.
+    """
     with tempfile.TemporaryFile() as handle:
         handle.write(seccomp_program())
         handle.flush()
         fd = os.dup(handle.fileno())
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.set_inheritable(fd, True)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, True)
+    except OSError:
+        os.close(fd)  # Do not leak the descriptor if it cannot be prepared.
+        raise
     return fd
 
 
@@ -365,7 +402,20 @@ class BubblewrapBackend:
             workdir: str,
             deps: str | None = None,
     ) -> Command:
-        """Builds the `bwrap` command with every namespace unshared."""
+        """Builds the `bwrap` command with every namespace unshared.
+
+        Args:
+            interpreter: Real path of the Python interpreter to run.
+            python_prefix: Real path of the folder holding Python's files.
+            harness: Name of the harness file inside `workdir`.
+            workdir: Real path of the private scratch folder.
+            deps: Real path of a folder of packages the tool may read, or
+              None.
+
+        Returns:
+            The command. Its `pass_fds` holds the seccomp descriptor, which
+            the caller must close after starting the process.
+        """
         argv = [
             self._bwrap,
             '--unshare-all',      # network, pid, ipc, uts, user, cgroup

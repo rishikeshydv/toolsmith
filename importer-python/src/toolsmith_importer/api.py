@@ -49,7 +49,7 @@ class AnalyzeRequest(pydantic.BaseModel):
 
     files: Annotated[
         list[FileIn], pydantic.Field(min_length=1, max_length=MAX_FILES)]
-    requirements: Requirements = []
+    requirements: Requirements = pydantic.Field(default_factory=list)
 
 
 class AnalyzeRepoRequest(pydantic.BaseModel):
@@ -57,13 +57,14 @@ class AnalyzeRepoRequest(pydantic.BaseModel):
 
     url: Annotated[str, pydantic.Field(max_length=300)]
     path: Annotated[str, pydantic.Field(max_length=300)] = ''
-    requirements: Requirements = []
+    requirements: Requirements = pydantic.Field(default_factory=list)
 
 
 def _error(
         status: int, code: str, message: str,
         issues: list[dict[str, str]] | None = None,
 ) -> responses.JSONResponse:
+    """Builds the error body every failing endpoint returns."""
     return responses.JSONResponse(
         status_code=status,
         content={'error': {
@@ -133,6 +134,7 @@ def create_app() -> fastapi.FastAPI:
 
     def require_token(
             authorization: Annotated[str, fastapi.Header()] = '') -> None:
+        """Rejects the request with 401 unless the bearer token matches."""
         if token and not hmac.compare_digest(
                 authorization, f'Bearer {token}'):
             raise fastapi.HTTPException(status_code=401)
@@ -158,6 +160,7 @@ def create_app() -> fastapi.FastAPI:
 
     @app.get('/healthz')
     def healthz() -> dict[str, str]:
+        """Reports that the service is up."""
         return {'status': 'ok'}
 
     @app.post('/v1/analyze', dependencies=guarded)

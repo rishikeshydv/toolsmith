@@ -44,6 +44,7 @@ def _limit(name: str, value: int) -> None:
 
 
 def _apply_limits(limits: dict[str, int]) -> None:
+    """Applies CPU, file-size, core, descriptor and memory limits."""
     _limit('RLIMIT_CPU', limits['cpu_seconds'])
     _limit('RLIMIT_FSIZE', limits['file_bytes'])
     _limit('RLIMIT_CORE', 0)
@@ -74,12 +75,14 @@ def _json_default(obj: object) -> object:
 
 
 def _write(payload: dict[str, object]) -> None:
+    """Writes the outcome to `result.json` in the working folder."""
     text = json.dumps(payload, allow_nan=False, default=_json_default)
     with open(_RESULT, 'w', encoding='utf-8') as f:
         f.write(text)
 
 
 def _failure(error: BaseException, workdir: str) -> dict[str, object]:
+    """Builds the result payload for a tool that raised."""
     trace = ''.join(traceback.format_exception(error))
     trace = trace.replace(workdir, '<tool>')
     return {
@@ -109,7 +112,9 @@ def _hints(target: object) -> dict[str, object]:
     """
     try:
         return typing.get_type_hints(target)
-    except Exception:  # noqa: BLE001 - a hint may name anything.
+    except Exception:  # noqa: BLE001  pylint: disable=broad-exception-caught
+        # A hint may name anything, so resolving it can raise anything; fall
+        # back to reading the hints one by one below.
         pass
     raw = getattr(target, '__annotations__', None)
     if not isinstance(raw, dict):
@@ -124,13 +129,15 @@ def _hints(target: object) -> dict[str, object]:
     for name, hint in raw.items():
         try:
             # The tool's own code runs in this process anyway.
+            # pylint: disable-next=eval-used
             found[name] = eval(hint, scope) if isinstance(hint, str) else hint  # noqa: S307
-        except Exception:  # noqa: BLE001 - leave this one hint out.
-            continue
+        except Exception:  # noqa: BLE001  pylint: disable=broad-exception-caught
+            continue  # Leave this one hint out.
     return found
 
 
 def _structured(hint: object) -> bool:
+    """Returns True if the hint is a class or a parameterized generic."""
     return isinstance(hint, type) or typing.get_origin(hint) is not None
 
 
@@ -150,7 +157,11 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
     if origin is typing.Annotated:
         return _coerce(args[0], value, depth + 1)
     if origin is typing.Union or origin is types.UnionType:
-        members = [a for a in args if a is not type(None)]
+        # `is not type(None)` is the idiom for "not the None member".
+        members = [
+            a for a in args
+            if a is not type(None)  # pylint: disable=unidiomatic-typecheck
+        ]
         if isinstance(value, (dict, list)):
             members.sort(key=lambda a: not _structured(a))
         else:
@@ -160,8 +171,8 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
         for member in members:
             try:
                 return _coerce(member, value, depth + 1)
-            except Exception:  # noqa: BLE001 - try the next member.
-                continue
+            except Exception:  # noqa: BLE001  pylint: disable=broad-exception-caught
+                continue  # Try the next member of the union.
         return value
     if origin in _SEQUENCE_ORIGINS and isinstance(value, list):
         # A JSON array becomes a list, which is every one of these.
@@ -188,6 +199,7 @@ def _coerce(hint: object, value: object, depth: int = 0) -> object:
 
 
 def _coerce_class(hint: type, value: object, depth: int) -> object:
+    """Builds an instance of a model, enum, TypedDict or dataclass hint."""
     if not typing.is_typeddict(hint):
         try:
             if isinstance(value, hint):
@@ -223,7 +235,8 @@ def _coerce_class(hint: type, value: object, depth: int) -> object:
 
 def _call(function: object, arguments: dict[str, object]) -> object:
     """Calls the function, passing positional-only parameters by position."""
-    assert callable(function)
+    if not callable(function):
+        raise TypeError(f'not a callable: {function!r}')
     hints = _hints(function)
     arguments = {
         name: _coerce(hints.get(name), value)
@@ -244,8 +257,8 @@ def _call(function: object, arguments: dict[str, object]) -> object:
     return value
 
 
-async def _await(awaitable: object) -> object:
-    assert inspect.isawaitable(awaitable)
+async def _await(awaitable: collections.abc.Awaitable[object]) -> object:
+    """Awaits a value so `asyncio.run` can drive it."""
     return await awaitable
 
 
@@ -282,7 +295,9 @@ def main() -> int:
             raise TypeError(
                 'the function returned a value that cannot be sent as JSON '
                 f'({e})') from e
-    except BaseException as e:  # noqa: BLE001 - the tool may raise anything.
+    # Isolation boundary: the tool may raise anything (even SystemExit), and
+    # every outcome must still be written to `result.json`.
+    except BaseException as e:  # noqa: BLE001  pylint: disable=broad-exception-caught
         _write(_failure(e, workdir))
     return 0
 

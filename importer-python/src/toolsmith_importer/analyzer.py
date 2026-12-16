@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Sequence
 from typing import Any
+from typing import TypeAlias
 
 from toolsmith_importer import classes
 from toolsmith_importer import docstrings
@@ -21,7 +22,7 @@ from toolsmith_importer import typehints
 
 _TOOL_NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
 _MAX_DESCRIPTION = 1024
-_FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
+_FunctionNode: TypeAlias = ast.FunctionDef | ast.AsyncFunctionDef
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,10 +160,12 @@ class SourceError(Exception):
         self.issues = list(issues)
         super().__init__(
             '; '.join(
-                f'{i.file}:{i.line}:{i.column}: {i.message}' for i in issues))
+                f'{issue.file}:{issue.line}:{issue.column}: {issue.message}'
+                for issue in issues))
 
 
 def _parse(file: SourceFile) -> ast.Module | SourceIssue:
+    """Parses one file, or describes why it cannot be parsed."""
     try:
         # Python accepts a leading byte-order mark; the parser wants it removed.
         return ast.parse(
@@ -176,16 +179,18 @@ def _parse(file: SourceFile) -> ast.Module | SourceIssue:
 
 
 def _string_list(node: ast.expr | None) -> list[str] | None:
+    """Returns the strings of a list or tuple literal, else None."""
     if isinstance(node, (ast.List, ast.Tuple)) and all(
-            isinstance(e, ast.Constant) and isinstance(e.value, str)
-            for e in node.elts):
+            isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            for elt in node.elts):
         return [
-            e.value for e in node.elts
-            if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            elt.value for elt in node.elts
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
     return None
 
 
 def _is_all(node: ast.expr) -> bool:
+    """Tells whether an expression is the bare name `__all__`."""
     return isinstance(node, ast.Name) and node.id == '__all__'
 
 
@@ -195,6 +200,12 @@ def _exported_names(tree: ast.Module) -> set[str] | None:
     Follows what Python does: the last assignment wins, and `+=`, `.extend`
     and `.append` add to it. If any change cannot be read statically, the
     answer is None (the underscore rule applies instead).
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        The exported names, or None when there is no readable `__all__`.
     """
     names: list[str] | None = None
     for node in tree.body:
@@ -316,9 +327,9 @@ def _find_unstorable(value: object) -> bool:
             if _UNSTORABLE.search(item) is not None:
                 return True
         elif isinstance(item, dict):
-            for k, v in item.items():
-                stack.append(k)
-                stack.append(v)
+            for key, member in item.items():
+                stack.append(key)
+                stack.append(member)
         elif isinstance(item, list):
             stack.extend(item)
     return False
@@ -331,6 +342,7 @@ _TRIM_CHARS = ' \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f\x85\ufeff\u200b'
 
 def _describe(
         func: _FunctionNode, path: str, warnings: list[str]) -> str:
+    """Returns a function's tool description, noting problems in `warnings`."""
     parsed = docstrings.parse(ast.get_docstring(func, clean=True))
     description = parsed.description.strip().strip(_TRIM_CHARS).strip()
     label = f'{path}::{func.name}'
@@ -351,18 +363,21 @@ _INJECTED_DEFAULT = frozenset({'ToolContext'})
 
 @functools.lru_cache(maxsize=8)
 def _injected_types_for(extra: str) -> frozenset[str]:
-    names = {n.strip() for n in extra.split(',') if n.strip()}
+    """Returns the built-in injected types plus a comma separated list."""
+    names = {name.strip() for name in extra.split(',') if name.strip()}
     return _INJECTED_DEFAULT | names
 
 
 def _injected_types() -> frozenset[str]:
+    """Returns the injected type names, reading the environment on each call."""
     return _injected_types_for(os.environ.get('IMPORTER_INJECTED_TYPES', ''))
 
 
 @functools.lru_cache(maxsize=8)
 def _available_for(listed: str) -> frozenset[str]:
+    """Returns the lower-cased names in a comma separated list."""
     return frozenset(
-        n.strip().lower() for n in listed.split(',') if n.strip())
+        name.strip().lower() for name in listed.split(',') if name.strip())
 
 
 def _available_packages(requirements: Sequence[str]) -> frozenset[str]:
@@ -375,7 +390,8 @@ def _available_packages(requirements: Sequence[str]) -> frozenset[str]:
         os.environ.get('IMPORTER_AVAILABLE_PACKAGES', ''))
 
 
-def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
+def _annotation_names(  # pylint: disable=too-many-return-statements  # One early return per annotation shape.
+        node: ast.expr, depth: int = 0) -> list[str]:
     """Names a simple annotation is made of (through `|`, Optional, Union)."""
     if depth > 6:
         return []
@@ -383,7 +399,9 @@ def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
         try:
             return _annotation_names(
                 ast.parse(node.value, mode='eval').body, depth + 1)
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # Same failures as `_parse`: a NUL byte (a ValueError before
+            # Python 3.12) or nesting too deep for the parser.
             return []
     if isinstance(node, ast.Name):
         return [node.id]
@@ -400,14 +418,16 @@ def _annotation_names(node: ast.expr, depth: int = 0) -> list[str]:
                      else [node.slice])
             if wrapper == 'Annotated':
                 items = items[:1]
-            return [n for item in items
-                    for n in _annotation_names(item, depth + 1)]
+            names: list[str] = []
+            for item in items:
+                names.extend(_annotation_names(item, depth + 1))
+            return names
     return []
 
 
 def _injected_type(
         annotation: ast.expr | None,
-        table: 'classes.SymbolTable | None' = None,
+        table: classes.SymbolTable | None = None,
         path: str = '',
 ) -> str | None:
     """Returns the injected type an annotation names, even under an alias."""
@@ -415,7 +435,10 @@ def _injected_type(
         return None
     injected = _injected_types()
     for name in _annotation_names(annotation):
-        original = table.original_name(path, name) if table else name
+        if table is not None:
+            original = table.original_name(path, name)
+        else:
+            original = name
         if original in injected:
             return original
     return None
@@ -423,7 +446,7 @@ def _injected_type(
 
 def _injected_params(
         func: _FunctionNode,
-        table: 'classes.SymbolTable | None' = None,
+        table: classes.SymbolTable | None = None,
         path: str = '',
 ) -> list[tuple[str, str, bool]]:
     """Lists (parameter, type, has a default) of the injected parameters."""
@@ -443,7 +466,7 @@ def _injected_params(
 
 
 def _runtime_reasons(
-        table: 'classes.SymbolTable', path: str, func: _FunctionNode,
+        table: classes.SymbolTable, path: str, func: _FunctionNode,
         available: frozenset[str]) -> list[str]:
     """Why a function certainly cannot run in the sandbox (may be none)."""
     reasons = [
@@ -480,7 +503,7 @@ def _runtime_reasons(
 
 
 def _pin_warnings(
-        table: 'classes.SymbolTable', path: str, func: _FunctionNode,
+        table: classes.SymbolTable, path: str, func: _FunctionNode,
         available: frozenset[str]) -> list[str]:
     """Warnings about imports that may stop a saved tool from running."""
     name = f'{path}::{func.name}'
@@ -513,10 +536,15 @@ def _pin_warnings(
     return warnings
 
 
-def _hidden_imports(
-        table: 'classes.SymbolTable', path: str,
+def _hidden_imports(  # pylint: disable=too-many-branches  # One branch per import spelling.
+        table: classes.SymbolTable, path: str,
         func: _FunctionNode) -> list[tuple[str, str]]:
     """Imports a function makes that a look at the file's top cannot see.
+
+    Args:
+        table: The uploaded classes and imports.
+        path: The file the function is in.
+        func: The function.
 
     Returns:
         Pairs of library and how it is imported (`inside the function`,
@@ -560,18 +588,56 @@ def _hidden_imports(
 
 
 def _needs_runtime(reasons: list[str]) -> str:
+    """Words the skip reason for a function that needs its own runtime."""
     return (
         f"needs a runtime: {'; '.join(reasons)}. Use it through the "
         "service that runs it, for example by importing that service's MCP "
         'server')
 
 
-def _build_definition(
+def _param_schema(
+        param: ast.arg, unknown: list[str] | None) -> dict[str, Any]:
+    """Reads the JSON Schema of one parameter's type hint.
+
+    Args:
+        param: The parameter.
+        unknown: When given, a parameter without a usable type hint does not
+          raise: its name is appended here and its schema is left empty.
+
+    Returns:
+        The schema, empty when the hint is missing or unusable and `unknown`
+        was given.
+
+    Raises:
+        ValueError: The hint is missing or unusable and `unknown` is None.
+    """
+    if param.annotation is None:
+        if unknown is None:
+            raise ValueError(f"parameter '{param.arg}' has no type hint")
+        unknown.append(param.arg)
+        return {}
+    try:
+        return typehints.to_json_schema(param.annotation)
+    except typehints.UnsupportedTypeError as e:
+        if unknown is None:
+            raise ValueError(
+                f"parameter '{param.arg}' has an unsupported type "
+                f'({e})') from e
+    except RecursionError as e:
+        if unknown is None:
+            raise ValueError(
+                f"parameter '{param.arg}' has a type hint nested "
+                'too deeply to read') from e
+    unknown.append(param.arg)
+    return {}
+
+
+def _build_definition(  # pylint: disable=too-many-locals,too-many-branches  # Linear walk over one signature; a split would only move the locals.
         func: _FunctionNode,
         path: str,
         warnings: list[str],
         unknown: list[str] | None = None,
-        table: 'classes.SymbolTable | None' = None,
+        table: classes.SymbolTable | None = None,
 ) -> dict[str, Any]:
     """Builds one tool definition, or raises ValueError with the reason.
 
@@ -582,6 +648,12 @@ def _build_definition(
         unknown: When given, a parameter without a usable type hint does not
           raise: its name is appended here and its schema is left empty.
         table: The uploaded classes, used to see through import aliases.
+
+    Returns:
+        The tool definition, in the shape the app stores.
+
+    Raises:
+        ValueError: The function cannot be described; the message says why.
     """
     args = func.args
     if args.vararg or args.kwarg:
@@ -607,29 +679,7 @@ def _build_definition(
     for param in [*positional, *args.kwonlyargs]:
         if _injected_type(param.annotation, table, path) is not None:
             continue
-        if param.annotation is None:
-            if unknown is None:
-                raise ValueError(f"parameter '{param.arg}' has no type hint")
-            schema: dict[str, Any] = {}
-            unknown.append(param.arg)
-        else:
-            try:
-                schema = typehints.to_json_schema(param.annotation)
-            except typehints.UnsupportedTypeError as e:
-                if unknown is None:
-                    raise ValueError(
-                        f"parameter '{param.arg}' has an unsupported type "
-                        f'({e})') from e
-                schema = {}
-                unknown.append(param.arg)
-            except RecursionError as e:
-                if unknown is None:
-                    raise ValueError(
-                        f"parameter '{param.arg}' has a type hint nested "
-                        'too deeply to read') from e
-                schema = {}
-                unknown.append(param.arg)
-
+        schema = _param_schema(param, unknown)
         default = defaults.get(param.arg)
         if default is None:
             required.append(param.arg)
@@ -637,8 +687,8 @@ def _build_definition(
             found, value = typehints.literal_default(default)
             if found and value is None:
                 # `x: int = None` really means "int or nothing".
-                if not any(o.get('type') == 'null'
-                           for o in schema.get('anyOf', [schema])):
+                if not any(option.get('type') == 'null'
+                           for option in schema.get('anyOf', [schema])):
                     schema = {'anyOf': [schema, {'type': 'null'}]}
             if found:
                 schema = {**schema, 'default': value}
@@ -676,6 +726,7 @@ _MAX_CANDIDATES = 500
 
 
 def _import_lines(file: SourceFile, tree: ast.Module) -> str:
+    """Returns the file's top-level import statements, capped in length."""
     lines: list[str] = []
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -685,14 +736,14 @@ def _import_lines(file: SourceFile, tree: ast.Module) -> str:
     return '\n'.join(lines)[:_MAX_CANDIDATE_IMPORTS]
 
 
-def _make_candidate(
+def _make_candidate(  # pylint: disable=too-many-arguments,too-many-positional-arguments  # Private helper called from one place; `tree` kept for callers.
         file: SourceFile,
         tree: ast.Module,
         node: _FunctionNode,
         kind: str,
         name: str,
         imports: str,
-        table: 'classes.SymbolTable | None' = None,
+        table: classes.SymbolTable | None = None,
 ) -> Candidate | None:
     """Describes one rescuable function, or returns None if it is not one.
 
@@ -704,7 +755,12 @@ def _make_candidate(
         name: The tool name to give it.
         imports: The file's import lines, worked out once per file.
         table: The uploaded classes, used to see through import aliases.
+
+    Returns:
+        The candidate, or None when the function cannot be described or its
+        source is missing, too long or cannot be stored.
     """
+    del tree  # Unused; kept so callers pass the same arguments as before.
     unknown: list[str] = []
     try:
         draft = _build_definition(
@@ -741,7 +797,46 @@ def _count_functions(tree: ast.Module) -> int:
     return total
 
 
-def analyze(
+def _pick_candidates(
+        pending: Sequence[tuple[SourceFile, ast.Module, _FunctionNode, str]],
+        taken: set[str],
+        table: classes.SymbolTable,
+        available: frozenset[str],
+) -> list[Candidate]:
+    """Chooses the skipped functions a model may be asked to suggest.
+
+    Decided last, when every real tool name is known. Names are the
+    function's own, without leading underscores, and never repeat.
+
+    Args:
+        pending: Skipped functions as (file, tree, node, kind).
+        taken: Tool names already in use. Extended with each name chosen.
+        table: The uploaded classes.
+        available: The libraries a tool can import.
+
+    Returns:
+        At most `_MAX_CANDIDATES` candidates.
+    """
+    candidates: list[Candidate] = []
+    imports_of: dict[str, str] = {}
+    for file, tree, node, kind in pending:
+        name = node.name.lstrip('_') if kind == 'private' else node.name
+        if (len(candidates) >= _MAX_CANDIDATES or name in taken
+                or not _TOOL_NAME.match(name)
+                or _runtime_reasons(table, file.path, node, available)):
+            continue
+        if file.path not in imports_of:
+            imports_of[file.path] = _import_lines(file, tree)
+        with typehints.use_resolver(table.resolver_for(file.path)):
+            candidate = _make_candidate(
+                file, tree, node, kind, name, imports_of[file.path], table)
+        if candidate is not None:
+            candidates.append(candidate)
+            taken.add(name)
+    return candidates
+
+
+def analyze(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements  # One pass whose per-file ordering is load-bearing; split deliberately not done.
         files: Sequence[SourceFile],
         requirements: Sequence[str] = ()) -> Analysis:
     """Reads Python files and describes the functions that can be tools.
@@ -783,7 +878,8 @@ def analyze(
             f'the files define more than {MAX_FUNCTIONS} functions; '
             'import them in parts')])
 
-    table = classes.SymbolTable([(f.path, t) for f, t in trees])
+    table = classes.SymbolTable(
+        [(source.path, tree) for source, tree in trees])
     definitions: list[dict[str, Any]] = []
     skipped: list[Skipped] = []
     warnings: list[str] = []
@@ -801,8 +897,8 @@ def analyze(
         exported = _exported_names(tree)
         # Python keeps the last definition of a repeated name.
         last_index = {
-            n.name: i for i, n in enumerate(tree.body)
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            stmt.name: i for i, stmt in enumerate(tree.body)
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
         skipped.extend(_unscanned_functions(tree.body, file.path))
 
@@ -877,9 +973,7 @@ def analyze(
         if exported is not None:
             # A name in __all__ that is not a plain function would otherwise
             # vanish without a word: a class, a variable, a lambda, an import.
-            defined = {
-                n.name for n in tree.body
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            defined = set(last_index)
             for name in sorted(exported - defined):
                 skipped.append(Skipped(
                     f'{file.path}::{name}',
@@ -890,31 +984,13 @@ def analyze(
     if nul_issues:
         raise SourceError(nul_issues)
 
-    # Decided last, when every real tool name is known. Names are the
-    # function's own, without leading underscores, and never repeat.
-    candidates: list[Candidate] = []
-    taken = set(used_names)
-    imports_of: dict[str, str] = {}
-    for file, tree, node, kind in pending:
-        name = node.name.lstrip('_') if kind == 'private' else node.name
-        if (len(candidates) >= _MAX_CANDIDATES or name in taken
-                or not _TOOL_NAME.match(name)
-                or _runtime_reasons(table, file.path, node, available)):
-            continue
-        if file.path not in imports_of:
-            imports_of[file.path] = _import_lines(file, tree)
-        with typehints.use_resolver(table.resolver_for(file.path)):
-            candidate = _make_candidate(
-                file, tree, node, kind, name, imports_of[file.path], table)
-        if candidate is not None:
-            candidates.append(candidate)
-            taken.add(name)
+    candidates = _pick_candidates(pending, set(used_names), table, available)
     warnings.extend(dict.fromkeys(table.notes))
     # Saved tools for which no missing import was found. Not a promise that
     # they run: imports the analysis cannot see are warnings of their own.
     runnable = [
-        item for d in definitions
-        if (item := str(d['source']['file']) + '::'
-            + str(d['source']['function'])) not in unsettled]
+        item for definition in definitions
+        if (item := str(definition['source']['file']) + '::'
+            + str(definition['source']['function'])) not in unsettled]
     return Analysis(
         definitions, skipped, warnings, candidates, runtime_bound, runnable)

@@ -114,12 +114,220 @@ def _first_paragraph(cls: ast.ClassDef) -> str | None:
     return paragraph[:_MAX_DOC] or None
 
 
-class SymbolTable:
+def _assigned_names(node: ast.Assign) -> list[str]:
+    """Lists the names a plain assignment binds (`a = b = ...`, `x, y = ...`).
+
+    A target set to a bare name equal to itself (`M = M`) rebinds nothing.
+    """
+    names: list[str] = []
+    for target in node.targets:
+        for part in ast.walk(target):
+            if not (isinstance(part, ast.Name)
+                    and isinstance(part.ctx, ast.Store)):
+                continue
+            if isinstance(node.value, ast.Name) and node.value.id == part.id:
+                continue
+            names.append(part.id)
+    return names
+
+
+def _rebound_names(tree: ast.Module) -> set[str]:
+    """Names a top-level assignment or def takes over from a class.
+
+    The last binding of a name is the one that counts when the module
+    runs, so `M = dict` after `class M` makes `M` no longer the class. A
+    class defined again after that wins again.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        The class names that a later top-level statement rebinds.
+    """
+    classes_seen: set[str] = set()
+    rebound: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            classes_seen.add(node.name)
+            rebound.discard(node.name)
+            continue
+        names: list[str] = []
+        if isinstance(node, ast.Assign):
+            names = _assigned_names(node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(
+                node.target, ast.Name) and node.value is not None:
+            names = [node.target.id]
+        elif isinstance(node, ast.AugAssign) and isinstance(
+                node.target, ast.Name):
+            names = [node.target.id]
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            names = [n.id for n in ast.walk(node.target)
+                     if isinstance(n, ast.Name)]
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = [node.name]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [
+                a.asname or a.name.split('.')[0] for a in node.names
+                if a.name != '*']
+        rebound.update(n for n in names if n in classes_seen)
+    return rebound
+
+
+def _collect_imports(  # pylint: disable=too-many-branches  # One branch per statement kind.
+        tree: ast.Module) -> list[tuple[str, _Import]]:
+    """Reads a file's imports, with the name each one binds.
+
+    Imports under `if`, `try`, `with`, loops and `match` carry the guard
+    they sit under. Imports inside functions are not read here.
+
+    Args:
+        tree: The parsed module.
+
+    Returns:
+        Pairs of the bound name and the import, in source order.
+    """
+    found: list[tuple[str, _Import]] = []
+    pending: list[tuple[ast.stmt, str]] = [(n, '') for n in tree.body]
+    while pending:
+        node, guard = pending.pop(0)
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == '*':
+                    found.append(('*', _Import(
+                        node.module or '', node.level, None, guard,
+                        star=True)))
+                else:
+                    found.append((alias.asname or alias.name, _Import(
+                        node.module or '', node.level, alias.name,
+                        guard)))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    found.append((alias.asname, _Import(
+                        alias.name, 0, None, guard)))
+                else:
+                    root = alias.name.split('.')[0]
+                    found.append((root, _Import(
+                        root, 0, None, guard, alias.name)))
+        elif isinstance(node, (
+                ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            inner = ('try' if isinstance(node, (ast.Try, ast.TryStar))
+                     else 'if')
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    pending.append((child, guard or inner))
+                elif isinstance(child, (ast.ExceptHandler,
+                                        ast.match_case)):
+                    pending.extend(
+                        (n, guard or inner) for n in child.body)
+    return found
+
+
+def _without_init(cls: ast.ClassDef) -> bool:
+    """Tells whether a class is declared `@dataclass(init=False)`."""
+    return any(
+        isinstance(d, ast.Call) and _last_name(d.func) == 'dataclass'
+        and any(k.arg == 'init' and isinstance(k.value, ast.Constant)
+                and k.value.value is False for k in d.keywords)
+        for d in cls.decorator_list)
+
+
+def _total(cls: ast.ClassDef) -> bool:
+    """Returns the `total` flag of a TypedDict class (true unless false)."""
+    for keyword in cls.keywords:
+        if keyword.arg == 'total' and isinstance(
+                keyword.value, ast.Constant):
+            return bool(keyword.value.value)
+    return True
+
+
+def _is_ellipsis(node: ast.expr) -> bool:
+    """Tells whether an expression is the literal `...`."""
+    return isinstance(node, ast.Constant) and node.value is Ellipsis
+
+
+def _read_field_call(value: ast.Call) -> _Value:
+    """Reads a `Field(...)` or `field(...)` call.
+
+    Args:
+        value: The call on the right-hand side of a field.
+
+    Returns:
+        What the call says about the field.
+
+    Raises:
+        typehints.UnsupportedTypeError: The call passes `**` arguments.
+    """
+    default: ast.expr | None = None
+    factory = False
+    read = _Value(required=True)
+    if value.args:
+        first = value.args[0]
+        default = None if _is_ellipsis(first) else first
+    for keyword in value.keywords:
+        if keyword.arg is None:
+            raise typehints.UnsupportedTypeError(
+                'a field built with ** arguments cannot be read')
+        if keyword.arg == 'default':
+            default = None if _is_ellipsis(keyword.value) else keyword.value
+        elif keyword.arg == 'init' and isinstance(
+                keyword.value, ast.Constant) and (
+                keyword.value.value is False):
+            read.init = False
+        elif keyword.arg in ('default_factory', 'factory'):
+            factory = True
+        elif keyword.arg == 'description' and isinstance(
+                keyword.value, ast.Constant) and isinstance(
+                keyword.value.value, str):
+            read.description = ' '.join(
+                keyword.value.value.split())[:_MAX_DOC]
+        elif keyword.arg == 'alias' and isinstance(
+                keyword.value, ast.Constant) and isinstance(
+                keyword.value.value, str):
+            read.alias = keyword.value.value
+    if default is not None:
+        read.required = False
+        found, literal = typehints.literal_default(default)
+        if found:
+            read.has_default = True
+            read.default = literal
+    elif factory:
+        read.required = False
+    return read
+
+
+def _read_value(value: ast.expr | None) -> _Value:
+    """Reads a field's right-hand side (a literal or a field call).
+
+    Args:
+        value: The right-hand side, or None when the field has none.
+
+    Returns:
+        What the right-hand side says about the field.
+
+    Raises:
+        typehints.UnsupportedTypeError: A field call passes `**` arguments.
+    """
+    if value is None:
+        return _Value(required=True)
+    if isinstance(value, ast.Call) and _last_name(value.func) in (
+            _FIELD_CALLS):
+        return _read_field_call(value)
+    found, literal = typehints.literal_default(value)
+    return _Value(
+        required=False, default=literal if found else None,
+        has_default=found)
+
+
+class SymbolTable:  # pylint: disable=too-many-instance-attributes  # Indexes built once from the upload.
     """The classes of a set of uploaded files, and what they say.
 
     Attributes:
         notes: Things worth telling the person, such as a class that was cut
           short because it contains itself.
+        pydantic_used: True once a Pydantic model has been described.
     """
 
     def __init__(
@@ -150,7 +358,7 @@ class SymbolTable:
                 if isinstance(node, ast.ClassDef):
                     found[node.name] = node  # The last definition wins.
             self._classes[path] = found
-            listed = self._collect_imports(tree)
+            listed = _collect_imports(tree)
             self._import_list[path] = [ref for _, ref in listed]
             # By bound name; the last import of a name is the one that counts
             # for reading classes.
@@ -165,54 +373,21 @@ class SymbolTable:
         self._facts_cache: dict[str, _Facts] = {}
         # Class names that a later top-level statement rebinds, by file.
         self._rebound: dict[str, set[str]] = {
-            path: self._rebound_names(tree) for path, tree in modules}
+            path: _rebound_names(tree) for path, tree in modules}
         # True once a Pydantic model has been described.
         self.pydantic_used = False
 
-    @staticmethod
-    def _rebound_names(tree: ast.Module) -> set[str]:
-        """Names a top-level assignment or def takes over from a class.
-
-        The last binding of a name is the one that counts when the module
-        runs, so `M = dict` after `class M` makes `M` no longer the class. A
-        class defined again after that wins again.
-        """
-        classes_seen: set[str] = set()
-        rebound: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef):
-                classes_seen.add(node.name)
-                rebound.discard(node.name)
-                continue
-            names: list[str] = []
-            if isinstance(node, ast.Assign):
-                names = [
-                    n.id for target in node.targets
-                    for n in ast.walk(target)
-                    if isinstance(n, ast.Name) and isinstance(
-                        n.ctx, ast.Store)
-                    and not (isinstance(node.value, ast.Name)
-                             and node.value.id == n.id)]
-            elif isinstance(node, ast.AnnAssign) and isinstance(
-                    node.target, ast.Name) and node.value is not None:
-                names = [node.target.id]
-            elif isinstance(node, ast.AugAssign) and isinstance(
-                    node.target, ast.Name):
-                names = [node.target.id]
-            elif isinstance(node, (ast.For, ast.AsyncFor)):
-                names = [n.id for n in ast.walk(node.target)
-                         if isinstance(n, ast.Name)]
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                names = [node.name]
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                names = [
-                    a.asname or a.name.split('.')[0] for a in node.names
-                    if a.name != '*']
-            rebound.update(n for n in names if n in classes_seen)
-        return rebound
-
     def original_name(self, path: str, name: str) -> str:
-        """Returns the name an imported alias stands for (else the name)."""
+        """Returns the name an imported alias stands for (else the name).
+
+        Args:
+            path: The file in which the name is used.
+            name: The name as written there.
+
+        Returns:
+            The name the import took from its module, or `name` itself when
+            it is not an `from ... import ... as ...` alias.
+        """
         ref = self._imports.get(path, {}).get(name)
         if ref is not None and ref.name is not None:
             return ref.name
@@ -276,51 +451,6 @@ class SymbolTable:
         if not root or self._absolute_kind(importer, ref)[0] != _LIBRARY:
             return None
         return None if root in sys.stdlib_module_names else root
-
-    @staticmethod
-    def _collect_imports(tree: ast.Module) -> list[tuple[str, _Import]]:
-        """Reads a file's imports, with the name each one binds.
-
-        Imports under `if`, `try`, `with`, loops and `match` carry the guard
-        they sit under. Imports inside functions are not read here.
-        """
-        found: list[tuple[str, _Import]] = []
-        pending: list[tuple[ast.stmt, str]] = [(n, '') for n in tree.body]
-        while pending:
-            node, guard = pending.pop(0)
-            if isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.name == '*':
-                        found.append(('*', _Import(
-                            node.module or '', node.level, None, guard,
-                            star=True)))
-                    else:
-                        found.append((alias.asname or alias.name, _Import(
-                            node.module or '', node.level, alias.name,
-                            guard)))
-            elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.asname:
-                        found.append((alias.asname, _Import(
-                            alias.name, 0, None, guard)))
-                    else:
-                        root = alias.name.split('.')[0]
-                        found.append((root, _Import(
-                            root, 0, None, guard, alias.name)))
-            elif isinstance(node, (
-                    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
-            else:
-                inner = ('try' if isinstance(node, (ast.Try, ast.TryStar))
-                         else 'if')
-                for child in ast.iter_child_nodes(node):
-                    if isinstance(child, ast.stmt):
-                        pending.append((child, guard or inner))
-                    elif isinstance(child, (ast.ExceptHandler,
-                                            ast.match_case)):
-                        pending.extend(
-                            (n, guard or inner) for n in child.body)
-        return found
 
     def resolver_for(self, path: str) -> typehints.Resolver:
         """Returns a resolver for names used in one file.
@@ -422,7 +552,8 @@ class SymbolTable:
         """
         return self._facts(path).own
 
-    def _facts(self, path: str) -> '_Facts':
+    def _facts(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements,too-many-nested-blocks  # Import walk with one case per import kind; the tests pin each.
+            self, path: str) -> _Facts:
         """Follows a file's always-running imports through the upload.
 
         Imports under `if`, `try` and the like are not followed: they may
@@ -687,7 +818,7 @@ class SymbolTable:
 
     # --- Kinds ---
 
-    def _kind(
+    def _kind(  # pylint: disable=too-many-return-statements  # One return per class kind.
             self, path: str, cls: ast.ClassDef,
             _seen: frozenset[tuple[str, str]] = frozenset()) -> str | None:
         key = (path, cls.name)
@@ -725,7 +856,7 @@ class SymbolTable:
             return None
         if kind == 'pydantic':
             self.pydantic_used = True
-        if kind == 'dataclass' and self._without_init(cls):
+        if kind == 'dataclass' and _without_init(cls):
             raise typehints.UnsupportedTypeError(
                 f'{cls.name}: a dataclass with init=False has no '
                 'constructor to build it with')
@@ -744,15 +875,6 @@ class SymbolTable:
                 return self._object(path, cls, kind)
         finally:
             self._active.pop()
-
-    @staticmethod
-    def _without_init(cls: ast.ClassDef) -> bool:
-        """Tells whether a class is declared `@dataclass(init=False)`."""
-        return any(
-            isinstance(d, ast.Call) and _last_name(d.func) == 'dataclass'
-            and any(k.arg == 'init' and isinstance(k.value, ast.Constant)
-                    and k.value.value is False for k in d.keywords)
-            for d in cls.decorator_list)
 
     def _enum(self, cls: ast.ClassDef) -> dict[str, Any]:
         values: list[Any] = []
@@ -775,15 +897,6 @@ class SymbolTable:
             raise typehints.UnsupportedTypeError(f'{cls.name}: no values')
         return {'enum': values}
 
-    @staticmethod
-    def _total(cls: ast.ClassDef) -> bool:
-        """The `total` flag of a TypedDict class (true unless set false)."""
-        for keyword in cls.keywords:
-            if keyword.arg == 'total' and isinstance(
-                    keyword.value, ast.Constant):
-                return bool(keyword.value.value)
-        return True
-
     def _fields(
             self, path: str, cls: ast.ClassDef,
             _seen: frozenset[tuple[str, str]] = frozenset(),
@@ -802,7 +915,7 @@ class SymbolTable:
             parent = self._find_base(path, base)
             if parent is not None:
                 out.update(self._fields(*parent, _seen | {key}))
-        total = self._total(cls)
+        total = _total(cls)
         for node in cls.body:
             if isinstance(node, ast.AnnAssign) and isinstance(
                     node.target, ast.Name):
@@ -810,7 +923,7 @@ class SymbolTable:
                     node.annotation, node.value, path, total)
         return out
 
-    def _object(
+    def _object(  # pylint: disable=too-many-locals,too-many-branches  # One pass over the fields, with a case per class kind.
             self, path: str, cls: ast.ClassDef, kind: str) -> dict[str, Any]:
         fields = self._fields(path, cls)
         if len(fields) > _MAX_FIELDS:
@@ -835,7 +948,7 @@ class SymbolTable:
                 is_required_hint = wrapper == 'Required'
                 if isinstance(annotation, ast.Subscript):
                     annotation = annotation.slice
-            read = self._read_value(value)
+            read = _read_value(value)
             if kind == 'dataclass' and not read.init:
                 continue  # Set by the class itself; `__init__` rejects it.
             try:
@@ -868,59 +981,3 @@ class SymbolTable:
         if required:
             result['required'] = required
         return result
-
-    @staticmethod
-    def _read_value(value: ast.expr | None) -> _Value:
-        """Reads a field's right-hand side (a literal or a field call)."""
-        if value is None:
-            return _Value(required=True)
-        if isinstance(value, ast.Call) and _last_name(value.func) in (
-                _FIELD_CALLS):
-            default: ast.expr | None = None
-            factory = False
-            read = _Value(required=True)
-            if value.args:
-                first = value.args[0]
-                if isinstance(first, ast.Constant) and (
-                        first.value is Ellipsis):
-                    default = None
-                else:
-                    default = first
-            for keyword in value.keywords:
-                if keyword.arg is None:
-                    raise typehints.UnsupportedTypeError(
-                        'a field built with ** arguments cannot be read')
-                if keyword.arg == 'default':
-                    if isinstance(keyword.value, ast.Constant) and (
-                            keyword.value.value is Ellipsis):
-                        default = None
-                    else:
-                        default = keyword.value
-                elif keyword.arg == 'init' and isinstance(
-                        keyword.value, ast.Constant) and (
-                        keyword.value.value is False):
-                    read.init = False
-                elif keyword.arg in ('default_factory', 'factory'):
-                    factory = True
-                elif keyword.arg == 'description' and isinstance(
-                        keyword.value, ast.Constant) and isinstance(
-                        keyword.value.value, str):
-                    read.description = ' '.join(
-                        keyword.value.value.split())[:_MAX_DOC]
-                elif keyword.arg == 'alias' and isinstance(
-                        keyword.value, ast.Constant) and isinstance(
-                        keyword.value.value, str):
-                    read.alias = keyword.value.value
-            if default is not None:
-                read.required = False
-                found, literal = typehints.literal_default(default)
-                if found:
-                    read.has_default = True
-                    read.default = literal
-            elif factory:
-                read.required = False
-            return read
-        found, literal = typehints.literal_default(value)
-        return _Value(
-            required=False, default=literal if found else None,
-            has_default=found)

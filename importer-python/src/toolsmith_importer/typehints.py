@@ -70,7 +70,7 @@ class UnsupportedTypeError(Exception):
     """A type hint that cannot be expressed as JSON Schema."""
 
 
-def json_safe(value: object) -> bool:
+def json_safe(value: object) -> bool:  # pylint: disable=too-many-return-statements
     """Tells whether a value survives a trip through JSON unchanged.
 
     Infinity and NaN have no JSON form, integers beyond 2**53 lose precision
@@ -150,12 +150,15 @@ def _literal(node: ast.Subscript) -> dict[str, Any]:
     return {'enum': values}
 
 
-def to_json_schema(
+def to_json_schema(  # pylint: disable=too-many-return-statements,too-many-branches
         node: ast.expr, _depth: int = 0) -> dict[str, Any]:
     """Converts one type-hint expression to a JSON Schema fragment.
 
+    A flat dispatch over the hint's shape, so it has many early returns.
+
     Args:
         node: The annotation as a syntax tree node.
+        _depth: Internal nesting counter for recursive calls; leave unset.
 
     Returns:
         A JSON Schema fragment describing values of that type.
