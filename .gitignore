@@ -40,6 +40,7 @@ __pycache__/
 
 # Next.js
 .next/
+.next-*/
 next-env.d.ts
 *.tsbuildinfo
 

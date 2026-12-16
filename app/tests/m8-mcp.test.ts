@@ -1297,12 +1297,26 @@ describe("M8-T6 refresh", () => {
     try {
       const c = await importedFrom("m8-t6-f", up.url);
       state.tools = [state.tools[1]!];
-      const report = await refreshUpstream(env.db, c.caller, c.server.id, { url: up.url }, local);
+      const report = await refreshUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: up.url },
+        local,
+      );
       expect(report.removed).toEqual(["alpha"]);
-      const alpha = (await listTools(env.db, c.caller, c.server.id)).find((t) => t.definition.name === "alpha")!;
+      const alpha = (await listTools(env.db, c.caller, c.server.id)).find(
+        (t) => t.definition.name === "alpha",
+      )!;
       expect(alpha).toBeTruthy();
       // The tool is still on the server; calling it says what the upstream said.
-      const result = await callTool(env.db, c.caller, alpha.id, { arguments: {} }, local);
+      const result = await callTool(
+        env.db,
+        c.caller,
+        alpha.id,
+        { arguments: {} },
+        local,
+      );
       expect(result.ok).toBe(false);
       expect(result.body).toContain("the upstream reported an error");
       expect(result.body).toContain("Tool alpha not found");
