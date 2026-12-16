@@ -24,6 +24,20 @@ _ENUM_BASES = frozenset({'Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag'})
 _FIELD_CALLS = frozenset({'Field', 'field'})
 
 
+@dataclasses.dataclass(frozen=True)
+class _Import:
+    """One imported name, from `from m import n` or `import m`."""
+
+    module: str
+    level: int
+    # The name taken from the module; None for a plain `import module`.
+    name: str | None
+
+
+# Import chains (a re-export of a re-export) are followed this far.
+_MAX_IMPORT_HOPS = 12
+
+
 @dataclasses.dataclass
 class _Value:
     """What the right-hand side of a field says about it."""
@@ -65,20 +79,56 @@ class SymbolTable:
 
     def __init__(
             self, modules: Sequence[tuple[str, ast.Module]]) -> None:
-        """Collects each file's top-level classes.
+        """Collects each file's top-level classes and imports.
 
         Args:
             modules: Pairs of file path and parsed module.
         """
         self.notes: list[str] = []
         self._classes: dict[str, dict[str, ast.ClassDef]] = {}
+        self._imports: dict[str, dict[str, _Import]] = {}
+        # Module path (the file path without `.py` or `/__init__`) -> file.
+        self._module_paths: dict[str, str] = {}
+        self._segments: set[str] = set()
         for path, tree in modules:
             found: dict[str, ast.ClassDef] = {}
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
                     found[node.name] = node  # The last definition wins.
             self._classes[path] = found
+            self._imports[path] = self._collect_imports(tree)
+            module_path = path.removesuffix('.py').removesuffix('/__init__')
+            if module_path and module_path != '__init__':
+                self._module_paths[module_path] = path
+            self._segments.update(module_path.split('/'))
         self._active: list[tuple[str, str]] = []
+
+    @staticmethod
+    def _collect_imports(tree: ast.Module) -> dict[str, _Import]:
+        """Reads a file's imports, including those under `if` and `try`."""
+        found: dict[str, _Import] = {}
+        pending: list[ast.stmt] = list(tree.body)
+        while pending:
+            node = pending.pop(0)
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name != '*':
+                        found[alias.asname or alias.name] = _Import(
+                            node.module or '', node.level, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        found[alias.asname] = _Import(alias.name, 0, None)
+                    else:
+                        root = alias.name.split('.')[0]
+                        found[root] = _Import(root, 0, None)
+            elif isinstance(node, ast.If):
+                pending.extend(node.body + node.orelse)
+            elif isinstance(node, ast.Try):
+                pending.extend(node.body + node.orelse + node.finalbody)
+                for handler in node.handlers:
+                    pending.extend(handler.body)
+        return found
 
     def resolver_for(self, path: str) -> typehints.Resolver:
         """Returns a resolver for names used in one file.
@@ -94,21 +144,108 @@ class SymbolTable:
             return self._resolve(path, node)
         return resolve
 
-    # --- Finding classes ---
+    # --- Finding files and classes ---
+
+    def _module_file(
+            self, importer: str, module: str, level: int) -> str | None:
+        """Finds the uploaded file an import points at, or None."""
+        if level > 0:
+            directory = importer.split('/')[:-1]
+            if level - 1 > len(directory):
+                return None
+            base = directory[:len(directory) - (level - 1)]
+            parts = base + (module.split('.') if module else [])
+            return self._module_paths.get('/'.join(parts))
+        wanted = module.replace('.', '/')
+        if not wanted:
+            return None
+        found = [
+            file for module_path, file in self._module_paths.items()
+            if module_path == wanted or module_path.endswith('/' + wanted)]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            # Several candidates: take the one closest to the importing file.
+            here = importer.split('/')[:-1]
+
+            def shared(file: str) -> int:
+                count = 0
+                for a, b in zip(here, file.split('/')[:-1], strict=False):
+                    if a != b:
+                        break
+                    count += 1
+                return count
+            ranked = sorted(found, key=shared, reverse=True)
+            if shared(ranked[0]) > shared(ranked[1]):
+                return ranked[0]
+        return None
 
     def _find(
-            self, path: str, name: str) -> tuple[str, ast.ClassDef] | None:
+            self, path: str, name: str,
+            _hops: int = 0) -> tuple[str, ast.ClassDef] | None:
+        """Finds a class by the name a file uses for it, following imports."""
         cls = self._classes.get(path, {}).get(name)
-        return (path, cls) if cls is not None else None
+        if cls is not None:
+            return path, cls
+        ref = self._imports.get(path, {}).get(name)
+        if ref is None or ref.name is None or _hops >= _MAX_IMPORT_HOPS:
+            return None
+        target = self._module_file(path, ref.module, ref.level)
+        if target is None:
+            return None
+        return self._find(target, ref.name, _hops + 1)
+
+    def _find_attribute(
+            self, path: str,
+            node: ast.Attribute) -> tuple[str, ast.ClassDef] | None:
+        """Finds `module.Class` where `module` is an imported module."""
+        parts: list[str] = []
+        base: ast.expr = node.value
+        while isinstance(base, ast.Attribute):
+            parts.insert(0, base.attr)
+            base = base.value
+        if not isinstance(base, ast.Name):
+            return None
+        ref = self._imports.get(path, {}).get(base.id)
+        if ref is None:
+            return None
+        if ref.name is None:  # import pkg.models  /  import pkg.models as m
+            dotted = '.'.join([ref.module, *parts])
+        else:  # from pkg import models
+            dotted = '.'.join(
+                [part for part in (ref.module, ref.name, *parts) if part])
+        target = self._module_file(path, dotted, ref.level)
+        if target is None:
+            return None
+        return self._find(target, node.attr)
+
+    def _explain_missing(self, path: str, name: str) -> None:
+        """Raises a reason that names the file to add, when it is clear."""
+        ref = self._imports.get(path, {}).get(name)
+        if ref is None or ref.name is None:
+            return
+        if self._module_file(path, ref.module, ref.level) is not None:
+            return
+        first = ref.module.split('.')[0]
+        if ref.level == 0 and first not in self._segments:
+            return  # Probably a library, not part of this upload.
+        written = '.' * ref.level + ref.module
+        raise typehints.UnsupportedTypeError(
+            f"{name}: imported from '{written}', which is not in the upload")
 
     def _resolve(
             self, path: str, node: ast.expr) -> dict[str, Any] | None:
-        if not isinstance(node, ast.Name):
-            return None
-        located = self._find(path, node.id)
-        if located is None:
-            return None
-        return self._schema(*located)
+        if isinstance(node, ast.Name):
+            located = self._find(path, node.id)
+            if located is None:
+                self._explain_missing(path, node.id)
+                return None
+            return self._schema(*located)
+        if isinstance(node, ast.Attribute):
+            located = self._find_attribute(path, node)
+            if located is not None:
+                return self._schema(*located)
+        return None
 
     # --- Kinds ---
 
