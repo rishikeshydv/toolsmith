@@ -27,6 +27,7 @@ export interface McpUpstreamOptions {
   call?: (
     name: string,
     args: Record<string, unknown>,
+    headers: http.IncomingHttpHeaders,
   ) => UpstreamReply | Promise<UpstreamReply>;
 }
 
@@ -50,7 +51,11 @@ export async function startMcpUpstream(options: McpUpstreamOptions) {
     mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
       const args = (request.params.arguments ?? {}) as Record<string, unknown>;
       if (options.call) {
-        return (await options.call(request.params.name, args)) as never;
+        return (await options.call(
+          request.params.name,
+          args,
+          req.headers,
+        )) as never;
       }
       return {
         content: [

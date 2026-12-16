@@ -7,12 +7,15 @@ import { AppError } from "./errors";
 import { listUpstreamTools } from "./execution/mcp";
 import type { RestOptions } from "./execution/rest";
 import type { ImportReport, SkippedItem } from "./importers/report";
+import { resolveSecret } from "./secrets-service";
 import { getServer, importTools, type Caller } from "./services";
 
 /** What a person gives to import from an upstream MCP server. */
 export interface UpstreamInput {
   /** The server's address (Streamable HTTP). */
   url: string;
+  /** The name of a vault secret to send as the credential, if the server needs one. */
+  secret?: string;
 }
 
 /**
@@ -28,7 +31,7 @@ export async function importFromUpstream(
   options: RestOptions = {},
 ): Promise<ImportReport> {
   // Membership first, so a stranger cannot make Toolsmith call anywhere.
-  await getServer(db, caller, serverId);
+  const server = await getServer(db, caller, serverId);
   if (typeof input?.url !== "string" || input.url.trim() === "") {
     throw new AppError(
       400,
@@ -38,7 +41,15 @@ export async function importFromUpstream(
     );
   }
   const url = input.url.trim();
-  const listed = await listUpstreamTools(url, null, {
+  const authRef =
+    typeof input.secret === "string" && input.secret.trim() !== ""
+      ? `secret:${input.secret.trim()}`
+      : null;
+  // The credential is read from the vault here and never leaves this call.
+  const secret = authRef
+    ? await resolveSecret(db, server.workspaceId, authRef)
+    : null;
+  const listed = await listUpstreamTools(url, secret, {
     ...options,
     owner: caller.userId,
   });
@@ -50,7 +61,7 @@ export async function importFromUpstream(
       description: tool.description.trim() || `Calls ${tool.name}.`,
       inputSchema: tool.inputSchema,
       executionType: "mcp",
-      authRef: null,
+      authRef,
       source: { kind: "mcp", upstreamUrl: url, upstreamTool: tool.name },
     });
     if (parsed.success) {

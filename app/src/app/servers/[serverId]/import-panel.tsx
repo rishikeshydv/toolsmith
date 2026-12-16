@@ -24,9 +24,12 @@ async function send(serverId: string, kind: Kind, body: unknown) {
 export function ImportPanel({
   serverId,
   onImported,
+  secrets = [],
 }: {
   serverId: string;
   onImported: () => void;
+  /** Names of the workspace's vault secrets, for an MCP server that needs one. */
+  secrets?: { name: string }[];
 }) {
   const [kind, setKind] = useState<Kind>("openapi");
   const [spec, setSpec] = useState("");
@@ -36,6 +39,7 @@ export function ImportPanel({
   const [repoUrl, setRepoUrl] = useState("");
   const [repoPath, setRepoPath] = useState("");
   const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpSecret, setMcpSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
@@ -65,7 +69,7 @@ export function ImportPanel({
           : kind === "python"
             ? { files: pyFiles }
             : kind === "mcp"
-              ? { url: mcpUrl }
+              ? { url: mcpUrl, ...(mcpSecret ? { secret: mcpSecret } : {}) }
               : { url: repoUrl, path: repoPath };
       setReport(await send(serverId, kind, body));
       onImported();
@@ -131,6 +135,21 @@ export function ImportPanel({
             onChange={(e) => setMcpUrl(e.target.value)}
             aria-label="MCP server address"
           />
+          <label>
+            Credential:{" "}
+            <select
+              value={mcpSecret}
+              onChange={(e) => setMcpSecret(e.target.value)}
+              aria-label="Credential for the MCP server"
+            >
+              <option value="">None</option>
+              {secrets.map((secret) => (
+                <option key={secret.name} value={secret.name}>
+                  {secret.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <p className="muted">
             Toolsmith lists the server&apos;s tools and imports them all. Calls
             are forwarded to that server; its code is not hosted here.

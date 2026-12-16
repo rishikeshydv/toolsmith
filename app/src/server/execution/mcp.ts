@@ -1,6 +1,9 @@
 import net from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import { fetch as undiciFetch } from "undici";
 import type { ToolDefinition } from "../../shared/tool-definition";
@@ -166,6 +169,16 @@ function failure(e: unknown, sawBlocked: boolean): AppError {
   if (sawBlocked) return blockedError();
   if (e instanceof AppError) return e;
   const name = (e as Error).name;
+  if (
+    name === "UnauthorizedError" ||
+    (e as Error).constructor?.name === "UnauthorizedError"
+  ) {
+    return new AppError(
+      502,
+      "upstream_unauthorized",
+      "the upstream refused the credential (HTTP 401)",
+    );
+  }
   if (name === "TimeoutError" || name === "AbortError") {
     return new AppError(
       502,
@@ -174,7 +187,7 @@ function failure(e: unknown, sawBlocked: boolean): AppError {
     );
   }
   const code = (e as { code?: number }).code;
-  if (name === "StreamableHTTPError" && typeof code === "number") {
+  if (e instanceof StreamableHTTPError && typeof code === "number") {
     if (code === 401 || code === 403) {
       return new AppError(
         502,
@@ -207,9 +220,10 @@ async function withClient<T>(
   const allowPrivate =
     options.allowPrivate ?? process.env["ALLOW_PRIVATE_UPSTREAMS"] === "1";
   const url = checkAddress(address, allowPrivate);
+  const headers = headersFor(secret);
   const { agent, state } = makeAgent(allowPrivate);
   const transport = new StreamableHTTPClientTransport(url, {
-    requestInit: { headers: headersFor(secret) },
+    requestInit: { headers },
     fetch: guardedFetch(agent) as never,
   });
   const client = new Client(CLIENT_INFO);

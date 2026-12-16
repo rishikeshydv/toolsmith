@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { AppError } from "../src/server/errors";
 import { callTool } from "../src/server/execution/call";
 import { importFromUpstream } from "../src/server/mcp-service";
+import { createSecret } from "../src/server/secrets-service";
 import { createServer, listTools } from "../src/server/services";
 import { SAMPLE_TOOLS, startMcpUpstream } from "./helpers-mcp";
 import { makeEnv } from "./helpers";
@@ -162,5 +163,237 @@ describe("M8-T1 import an MCP server's tools and call one", () => {
       local,
     ).catch((e: unknown) => e);
     expect((error as AppError).status).toBe(404);
+  });
+});
+
+describe("M8-T2 the credential for the upstream", () => {
+  const TOKEN = "tok_abcdefghijklmnop0123456789XYZ";
+
+  /** An upstream that needs a bearer token and echoes what it was sent. */
+  async function protectedUpstream(
+    needs: (h: Record<string, unknown>) => boolean,
+  ) {
+    return startMcpUpstream({
+      tools: SAMPLE_TOOLS,
+      call: (_name, args, headers) =>
+        needs(headers)
+          ? {
+              content: [
+                {
+                  type: "text",
+                  text: `authorization was ${headers["authorization"] ?? headers["x-api-key"]} for ${JSON.stringify(args)}`,
+                },
+              ],
+            }
+          : { content: [{ type: "text", text: "no" }], isError: true },
+    });
+  }
+
+  async function withSecret(label: string, secret: unknown) {
+    const c = await newServer(label);
+    await createSecret(env.db, c.caller, c.workspaceId, {
+      name: "upstream",
+      secret,
+    });
+    return c;
+  }
+
+  test("test_M8_T2_a_bearer_secret_is_sent_on_the_listing_and_on_every_call", async () => {
+    const guarded = await protectedUpstream(
+      (h) => h["authorization"] === `Bearer ${TOKEN}`,
+    );
+    try {
+      const c = await withSecret("m8-t2-a", { type: "bearer", token: TOKEN });
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: guarded.url, secret: "upstream" },
+        local,
+      );
+      const tools = await listTools(env.db, c.caller, c.server.id);
+      expect(
+        tools.every((t) => t.definition.authRef === "secret:upstream"),
+      ).toBe(true);
+      // Every request that reached the upstream carried the credential.
+      expect(
+        guarded.seen.every(
+          (r) => r.headers["authorization"] === `Bearer ${TOKEN}`,
+        ),
+      ).toBe(true);
+      const [echo] = tools.filter((t) => t.definition.name === "echo");
+      const result = await callTool(
+        env.db,
+        c.caller,
+        echo!.id,
+        { arguments: { message: "hi" } },
+        local,
+      );
+      expect(result.ok).toBe(true);
+    } finally {
+      await guarded.close();
+    }
+  });
+
+  test("test_M8_T2_basic_and_header_api_key_secrets_are_sent_as_headers", async () => {
+    const guarded = await protectedUpstream(
+      (h) =>
+        typeof h["authorization"] === "string" ||
+        typeof h["x-api-key"] === "string",
+    );
+    try {
+      const basic = await withSecret("m8-t2-b", {
+        type: "basic",
+        username: "bot",
+        password: "p4ssw0rd-long-enough",
+      });
+      await importFromUpstream(
+        env.db,
+        basic.caller,
+        basic.server.id,
+        { url: guarded.url, secret: "upstream" },
+        local,
+      );
+      expect(guarded.seen.at(-1)!.headers["authorization"]).toBe(
+        "Basic " + Buffer.from("bot:p4ssw0rd-long-enough").toString("base64"),
+      );
+      const key = await withSecret("m8-t2-c", {
+        type: "apiKey",
+        name: "X-Api-Key",
+        in: "header",
+        value: "key_0123456789abcdef",
+      });
+      await importFromUpstream(
+        env.db,
+        key.caller,
+        key.server.id,
+        { url: guarded.url, secret: "upstream" },
+        local,
+      );
+      expect(guarded.seen.at(-1)!.headers["x-api-key"]).toBe(
+        "key_0123456789abcdef",
+      );
+    } finally {
+      await guarded.close();
+    }
+  });
+
+  test("test_M8_T2_a_query_string_api_key_is_refused_and_nothing_is_saved", async () => {
+    const c = await withSecret("m8-t2-d", {
+      type: "apiKey",
+      name: "api_key",
+      in: "query",
+      value: "key_0123456789abcdef",
+    });
+    const error = await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, secret: "upstream" },
+      local,
+    ).catch((e: unknown) => e);
+    expect((error as AppError).code).toBe("unsupported_secret");
+    expect(await listTools(env.db, c.caller, c.server.id)).toEqual([]);
+  });
+
+  test("test_M8_T2_a_secret_that_does_not_exist_is_refused", async () => {
+    const c = await newServer("m8-t2-e");
+    const error = await importFromUpstream(
+      env.db,
+      c.caller,
+      c.server.id,
+      { url: upstream.url, secret: "nope" },
+      local,
+    ).catch((e: unknown) => e);
+    expect((error as AppError).status).toBe(404);
+    expect(await listTools(env.db, c.caller, c.server.id)).toEqual([]);
+  });
+
+  test("test_M8_T2_a_reply_that_echoes_the_credential_is_scrubbed_in_every_spelling", async () => {
+    const leaky = await startMcpUpstream({
+      tools: SAMPLE_TOOLS,
+      call: (_name, _args, headers) => {
+        const auth = String(headers["authorization"]);
+        const token = auth.replace(/^Bearer /, "");
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `plain ${token}`,
+                `header ${auth}`,
+                `encoded ${encodeURIComponent(token)}`,
+                `base64 ${Buffer.from(token).toString("base64")}`,
+                `json ${JSON.stringify(token)}`,
+              ].join("\n"),
+            },
+          ],
+        };
+      },
+    });
+    try {
+      const c = await withSecret("m8-t2-f", { type: "bearer", token: TOKEN });
+      await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: leaky.url, secret: "upstream" },
+        local,
+      );
+      const [echo] = (await listTools(env.db, c.caller, c.server.id)).filter(
+        (t) => t.definition.name === "echo",
+      );
+      const result = await callTool(
+        env.db,
+        c.caller,
+        echo!.id,
+        { arguments: { message: "hi" } },
+        local,
+      );
+      const everything = JSON.stringify(result);
+      for (const spelling of [
+        TOKEN,
+        encodeURIComponent(TOKEN),
+        Buffer.from(TOKEN).toString("base64"),
+        Buffer.from(TOKEN).toString("base64url"),
+      ]) {
+        expect(everything).not.toContain(spelling);
+      }
+      expect(result.body).toContain("[redacted]");
+      // What the trace shows of the request names the header, not its value.
+      expect(result.request!.headers["authorization"]).toBe("[redacted]");
+    } finally {
+      await leaky.close();
+    }
+  });
+
+  test("test_M8_T2_an_upstream_that_refuses_the_credential_gives_a_clear_error", async () => {
+    const strict = await startMcpUpstream({ tools: SAMPLE_TOOLS });
+    strict.seen.length = 0;
+    // A server that answers 401 to everything.
+    const http = await import("node:http");
+    const refusing = http.createServer((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end('{"error":"bad token"}');
+    });
+    await new Promise<void>((r) => refusing.listen(0, "127.0.0.1", () => r()));
+    const port = (refusing.address() as { port: number }).port;
+    try {
+      const c = await withSecret("m8-t2-g", { type: "bearer", token: TOKEN });
+      const error = await importFromUpstream(
+        env.db,
+        c.caller,
+        c.server.id,
+        { url: `http://127.0.0.1:${port}/mcp`, secret: "upstream" },
+        local,
+      ).catch((e: unknown) => e);
+      expect((error as AppError).code).toBe("upstream_unauthorized");
+      expect(JSON.stringify(error)).not.toContain(TOKEN);
+      expect((error as AppError).message).not.toContain(String(port));
+    } finally {
+      refusing.closeAllConnections();
+      refusing.close();
+      await strict.close();
+    }
   });
 });

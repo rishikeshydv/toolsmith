@@ -321,7 +321,11 @@ export default function ServerPage() {
         </>
       )}
 
-      <ImportPanel serverId={serverId} onImported={refresh} />
+      <ImportPanel
+        serverId={serverId}
+        onImported={refresh}
+        secrets={secrets.data ?? []}
+      />
     </>
   );
 }
