@@ -56,20 +56,20 @@ Tests import the generators (`tests/m6-export-score.test.ts`, `tests/m2-isolated
 
 Read from the process environment; none are required for local development.
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `DATABASE_URL` | unset (PGlite) | Postgres connection string. |
-| `PGLITE_DIR` | unset (in memory) | Folder where PGlite keeps data. |
-| `BETTER_AUTH_SECRET` | built-in dev value | Session signing secret. Required when `DATABASE_URL` or `PGLITE_DIR` is set (`openssl rand -base64 32`). |
-| `BETTER_AUTH_URL` | `http://localhost:3000` | Public URL of the app; also the allowed origin for same-origin checks. |
-| `VAULT_MASTER_KEY` | random per start, with a warning | Key for stored secrets: 32 bytes, base64. Required when `DATABASE_URL` or `PGLITE_DIR` is set. |
-| `GATEWAY_TOKEN` | unset (internal gateway routes return 404) | Shared secret the gateway sends. |
-| `GATEWAY_PUBLIC_URL` | `http://localhost:8080` | Base URL shown as the endpoint of published MCP servers. |
-| `SANDBOX_URL` / `SANDBOX_TOKEN` | `http://localhost:8082` / unset | Sandbox worker address and shared secret. |
-| `IMPORTER_URL` / `IMPORTER_TOKEN` | `http://localhost:8081` / unset | Importer address and shared secret. |
-| `ANTHROPIC_API_KEY` | unset | Enables Try Chat and suggestions. |
-| `ALLOW_PRIVATE_UPSTREAMS` | unset | Set to `1` to let tools call private or local addresses (otherwise blocked). |
-| `NEXT_DIST_DIR` | `.next` | Build folder, so a second dev server can run beside the first. |
+| Variable                          | Default                                    | Purpose                                                                                                  |
+| --------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                    | unset (PGlite)                             | Postgres connection string.                                                                              |
+| `PGLITE_DIR`                      | unset (in memory)                          | Folder where PGlite keeps data.                                                                          |
+| `BETTER_AUTH_SECRET`              | built-in dev value                         | Session signing secret. Required when `DATABASE_URL` or `PGLITE_DIR` is set (`openssl rand -base64 32`). |
+| `BETTER_AUTH_URL`                 | `http://localhost:3000`                    | Public URL of the app; also the allowed origin for same-origin checks.                                   |
+| `VAULT_MASTER_KEY`                | random per start, with a warning           | Key for stored secrets: 32 bytes, base64. Required when `DATABASE_URL` or `PGLITE_DIR` is set.           |
+| `GATEWAY_TOKEN`                   | unset (internal gateway routes return 404) | Shared secret the gateway sends.                                                                         |
+| `GATEWAY_PUBLIC_URL`              | `http://localhost:8080`                    | Base URL shown as the endpoint of published MCP servers.                                                 |
+| `SANDBOX_URL` / `SANDBOX_TOKEN`   | `http://localhost:8082` / unset            | Sandbox worker address and shared secret.                                                                |
+| `IMPORTER_URL` / `IMPORTER_TOKEN` | `http://localhost:8081` / unset            | Importer address and shared secret.                                                                      |
+| `ANTHROPIC_API_KEY`               | unset                                      | Enables Try Chat and suggestions.                                                                        |
+| `ALLOW_PRIVATE_UPSTREAMS`         | unset                                      | Set to `1` to let tools call private or local addresses (otherwise blocked).                             |
+| `NEXT_DIST_DIR`                   | `.next`                                    | Build folder, so a second dev server can run beside the first.                                           |
 
 The container image is built from `Dockerfile` (build context `app/`); it runs migrations on start and needs `DATABASE_URL`, `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`.
 
